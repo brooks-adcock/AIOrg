@@ -1,0 +1,7 @@
+# Official minio/minio images were removed from Docker Hub (2026).
+# pgsty/silo is a maintained MinIO community fork with the same S3 API/CLI.
+FROM pgsty/silo:latest
+
+EXPOSE 9000 9001
+
+CMD ["server", "/data", "--console-address", ":9001"]

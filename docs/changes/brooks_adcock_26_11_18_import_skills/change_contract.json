@@ -1,0 +1,36 @@
+{
+  "branch": "brooks_adcock_26_11_18_import_skills",
+  "created": "2026-11-18",
+  "goal": "Bring the prd and groom skills from the dotfiles repo into this template, pointed at docs/prd and docs/architecture and the services layout.",
+  "non_goals": [
+    "Import the rest of the dotfiles command set",
+    "Run a PRD or grooming session",
+    "Change the service scaffold"
+  ],
+  "constraints": [
+    "Source is ~/Documents/Projects_OLD/dotfiles",
+    "This repo has no develop branch, so the daily branch starts from main"
+  ],
+  "acceptance_checks": [
+    ".cursor/skills/prd/SKILL.md and .cursor/skills/groom/SKILL.md exist",
+    "Both skills write under docs/prd and docs/architecture",
+    "Groom's file layout matches services/, not the old root-level component layout",
+    "The change is committed on brooks_adcock_26_11_18_import_skills"
+  ],
+  "touch_list": {
+    "modify": [".AGENTS"],
+    "create": [
+      ".cursor/skills/prd/SKILL.md",
+      ".cursor/skills/groom/SKILL.md",
+      "docs/changes/brooks_adcock_26_11_18_import_skills/change_contract.json",
+      "docs/changes/brooks_adcock_26_11_18_import_skills/decision_log.md",
+      "docs/changes/brooks_adcock_26_11_18_import_skills/testing_plan.md",
+      "docs/changes/brooks_adcock_26_11_18_import_skills/notes.md"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Service source stays in services/<service>/code/",
+    "Secrets stay out of the repo"
+  ]
+}
