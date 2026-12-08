@@ -1,0 +1,61 @@
+import type { Meta, StoryObj } from '@storybook/react-vite'
+import { ReactFlow, ReactFlowProvider } from '@xyflow/react'
+import '@xyflow/react/dist/style.css'
+
+import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node'
+
+const nodeTypes = { graphNode: GraphNodeCard }
+
+/** One node kind, rendered inside a real (static) ReactFlow so handles mount. */
+function NodePreview({ node }: { node: GraphFlowNode }) {
+  return (
+    <div className="h-48 w-72">
+      <ReactFlowProvider>
+        <ReactFlow
+          nodes={[node]}
+          edges={[]}
+          nodeTypes={nodeTypes}
+          fitView
+          nodesDraggable={false}
+          panOnDrag={false}
+          zoomOnScroll={false}
+          proOptions={{ hideAttribution: true }}
+        />
+      </ReactFlowProvider>
+    </div>
+  )
+}
+
+const meta = {
+  title: 'Graph/GraphNode',
+  component: GraphNodeCard,
+  tags: ['autodocs'],
+} satisfies Meta<typeof GraphNodeCard>
+
+export default meta
+// Showcase stories render a wrapper (ReactFlow context), so they don't take the
+// component's own props — use the loose StoryObj rather than StoryObj<typeof meta>.
+type Story = StoryObj
+
+const base = (id: string, data: GraphFlowNode['data']): GraphFlowNode => ({
+  id,
+  type: 'graphNode',
+  position: { x: 0, y: 0 },
+  data,
+})
+
+export const Connector: Story = {
+  render: () => <NodePreview node={base('c', { kind: 'connector', title: 'Gong Sync', subtitle: 'Pulls call transcripts', status: 'succeeded' })} />,
+}
+
+export const Collection: Story = {
+  render: () => <NodePreview node={base('col', { kind: 'collection', title: 'Prospect Calls', subtitle: 'raw/calls · prospect' })} />,
+}
+
+export const Agent: Story = {
+  render: () => <NodePreview node={base('a', { kind: 'agent-llm', title: 'Product Researcher', subtitle: 'Gaps, win/loss reasons', status: 'running' })} />,
+}
+
+export const Document: Story = {
+  render: () => <NodePreview node={base('d', { kind: 'document', title: 'Product Gaps', subtitle: 'research/product-gaps' })} />,
+}

@@ -1,5 +1,10 @@
-function App() {
-  return <main>hello world</main>
-}
+import { AppShell } from '@/components/app-shell'
+import { OrgGraph } from '@/components/graph/org-graph'
 
-export default App
+export default function App() {
+  return (
+    <AppShell>
+      <OrgGraph />
+    </AppShell>
+  )
+}
