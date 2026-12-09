@@ -10,9 +10,22 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
+
+/** Tavus stock faces — Studio looks for neutral backdrops (Phoenix-4.5 where available). */
+const STOCK_FACES: { id: string; label: string }[] = [
+  { id: 'r3eedfad2a2f', label: 'Celine — Studio (neutral)' },
+  { id: 'r3f4182ef554', label: 'Lucas — Studio (neutral)' },
+  { id: 'rd9b169b334e', label: 'Lucy — Studio (neutral)' },
+  { id: 'r4b03c679d42', label: 'Joyce — default stock' },
+  { id: 'rc9cff32ceba', label: 'Anna — Casual' },
+  { id: 'r5d40691d88d', label: 'Celine — Casual' },
+]
+
+const CUSTOM_FACE = '__custom__'
 
 type VariantConfig = {
   label?: string
@@ -20,6 +33,7 @@ type VariantConfig = {
   prompt?: string
   replica_id?: string
   greeting?: string
+  tts_speed?: number
 }
 
 type AgentConfigResponse = {
@@ -53,6 +67,7 @@ export function SdrInspector({
   const [config, setConfig] = useState<AgentConfigResponse | null>(null)
   const [variantA, setVariantA] = useState<VariantConfig>({})
   const [variantB, setVariantB] = useState<VariantConfig>({})
+  const [activeTab, setActiveTab] = useState('A')
 
   useEffect(() => {
     if (!open || !agentId) return
@@ -68,6 +83,7 @@ export function SdrInspector({
         setConfig(data)
         setVariantA(data.config?.variants?.A || {})
         setVariantB(data.config?.variants?.B || {})
+        setActiveTab('A')
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -124,7 +140,7 @@ export function SdrInspector({
         <SheetHeader>
           <SheetTitle>Inbound SDR</SheetTitle>
           <SheetDescription>
-            Edit Variant A/B prompts and traffic weights. Saving creates a new agent version.
+            Edit variant prompts, face look, and speech pace. Saving creates a new agent version.
           </SheetDescription>
         </SheetHeader>
 
@@ -138,8 +154,24 @@ export function SdrInspector({
                 {config.name} · v{config.version_num} · {config.handler_ref}
               </p>
 
-              <VariantEditor title="Variant A" value={variantA} onChange={setVariantA} />
-              <VariantEditor title="Variant B" value={variantB} onChange={setVariantB} />
+              <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+                <TabsList className="w-full">
+                  <TabsTrigger value="A" className="flex-1">
+                    Variant A
+                    {variantA.label ? ` · ${variantA.label}` : ''}
+                  </TabsTrigger>
+                  <TabsTrigger value="B" className="flex-1">
+                    Variant B
+                    {variantB.label ? ` · ${variantB.label}` : ''}
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value="A" className="mt-3">
+                  <VariantEditor value={variantA} onChange={setVariantA} />
+                </TabsContent>
+                <TabsContent value="B" className="mt-3">
+                  <VariantEditor value={variantB} onChange={setVariantB} />
+                </TabsContent>
+              </Tabs>
 
               <div className="space-y-2">
                 <Label>Embed snippet</Label>
@@ -158,17 +190,18 @@ export function SdrInspector({
 }
 
 function VariantEditor({
-  title,
   value,
   onChange,
 }: {
-  title: string
   value: VariantConfig
   onChange: (next: VariantConfig) => void
 }) {
+  const faceId = value.replica_id || ''
+  const known = STOCK_FACES.some((f) => f.id === faceId)
+  const selectValue = !faceId ? STOCK_FACES[0].id : known ? faceId : CUSTOM_FACE
+
   return (
     <div className="space-y-3 rounded-lg border border-border p-3">
-      <p className="text-sm font-medium">{title}</p>
       <div className="grid gap-2">
         <Label>Label</Label>
         <Input
@@ -185,11 +218,51 @@ function VariantEditor({
         />
       </div>
       <div className="grid gap-2">
-        <Label>Replica / face id</Label>
+        <Label>Face / backdrop</Label>
+        <select
+          className="h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+          value={selectValue}
+          onChange={(e) => {
+            const next = e.target.value
+            if (next === CUSTOM_FACE) {
+              onChange({ ...value, replica_id: faceId && !known ? faceId : '' })
+              return
+            }
+            onChange({ ...value, replica_id: next })
+          }}
+        >
+          {STOCK_FACES.map((face) => (
+            <option key={face.id} value={face.id}>
+              {face.label}
+            </option>
+          ))}
+          <option value={CUSTOM_FACE}>Custom face id…</option>
+        </select>
+        <p className="text-xs text-muted-foreground">
+          Prefer Studio faces for a neutral backdrop instead of a home/office room.
+        </p>
+      </div>
+      {selectValue === CUSTOM_FACE ? (
+        <div className="grid gap-2">
+          <Label>Custom face id</Label>
+          <Input
+            value={value.replica_id || ''}
+            placeholder="r…"
+            onChange={(e) => onChange({ ...value, replica_id: e.target.value })}
+          />
+        </div>
+      ) : null}
+      <div className="grid gap-2">
+        <Label>Speech pace ({(value.tts_speed ?? 1.15).toFixed(2)})</Label>
         <Input
-          value={value.replica_id || ''}
-          onChange={(e) => onChange({ ...value, replica_id: e.target.value })}
+          type="range"
+          min={0.7}
+          max={1.2}
+          step={0.05}
+          value={value.tts_speed ?? 1.15}
+          onChange={(e) => onChange({ ...value, tts_speed: Number(e.target.value) })}
         />
+        <p className="text-xs text-muted-foreground">0.7 slowest · 1.0 default · 1.2 fastest</p>
       </div>
       <div className="grid gap-2">
         <Label>Greeting</Label>

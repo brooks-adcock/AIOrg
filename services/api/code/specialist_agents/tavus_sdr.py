@@ -62,18 +62,27 @@ class TavusSdrHandler:
                 variant_key=variant_key,
             )
 
-        face_id = variant.get("replica_id") or DEFAULT_FACE_ID
+        face_id = (variant.get("replica_id") or "").strip() or DEFAULT_FACE_ID
+        tts_speed = _clamp_tts_speed(variant.get("tts_speed"))
         if cached_pal:
             pal_id = cached_pal
         else:
+            pal_body: dict[str, Any] = {
+                "pal_name": f"AIOrg SDR {variant_key} {str(version['id'])[:8]}",
+                "system_prompt": variant.get("prompt") or "You are an inbound SDR.",
+                "default_face_id": face_id,
+                "layers": {
+                    "tts": {
+                        "voice_settings": {
+                            "speed": tts_speed,
+                        }
+                    }
+                },
+            }
             created = await _tavus_request(
                 "POST",
                 "/pals",
-                json={
-                    "pal_name": f"AIOrg SDR {variant_key} {str(version['id'])[:8]}",
-                    "system_prompt": variant.get("prompt") or "You are an inbound SDR.",
-                    "default_face_id": face_id,
-                },
+                json=pal_body,
             )
             pal_id = created.get("pal_id") or created.get("persona_id")
             if not pal_id:
@@ -328,6 +337,14 @@ def verify_tavus_signature(body: bytes, signature: str | None) -> bool:
         return False
     digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(digest, signature.lower())
+
+
+def _clamp_tts_speed(raw: Any) -> float:
+    try:
+        speed = float(raw if raw is not None else 1.15)
+    except (TypeError, ValueError):
+        speed = 1.15
+    return max(0.7, min(1.2, speed))
 
 
 def _select_variant(config: dict[str, Any], override: str | None) -> tuple[str, dict[str, Any]]:

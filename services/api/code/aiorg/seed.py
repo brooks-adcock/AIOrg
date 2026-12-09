@@ -43,6 +43,9 @@ Engineering, and CX.
 - "Security": tenant isolation via Postgres RLS; blobs content-addressed per tenant
 """
 
+# Celine — Studio (Phoenix-4.5): neutral backdrop, not a home/office room.
+DEFAULT_STUDIO_FACE_ID = "r3eedfad2a2f"
+
 VARIANT_A_PROMPT = """You are an inbound SDR for AIOrg using the SPICED methodology
 (Situation, Pain, Impact, Critical Event, Decision).
 
@@ -54,6 +57,7 @@ Goals:
 5. Understand Decision process and who else is involved.
 6. If qualified, offer to book a deeper demo with an AE; if not, leave a graceful exit.
 
+Speak briskly with short turns — keep energy up and avoid long monologues.
 Stay conversational, not interrogative. Use the enablement context for product facts.
 Never invent pricing beyond the enablement context. Keep the call under 5 minutes.
 """
@@ -68,6 +72,7 @@ Goals:
 4. Lock Timeline / next step.
 5. Book a demo if BANT is mostly positive; otherwise capture contact and close politely.
 
+Speak briskly with short turns — keep energy up and avoid long monologues.
 Be direct and efficient. Use the enablement context for product facts.
 Never invent pricing beyond the enablement context. Keep the call under 5 minutes.
 """
@@ -244,14 +249,16 @@ def _ensure_sdr_agent(
                 "label": "SPICED consultative",
                 "weight": 50,
                 "prompt": VARIANT_A_PROMPT,
-                "replica_id": "",
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.15,
                 "greeting": "Hi! Thanks for checking out AIOrg — I'm the inbound SDR. What brought you here today?",
             },
             "B": {
                 "label": "BANT direct",
                 "weight": 50,
                 "prompt": VARIANT_B_PROMPT,
-                "replica_id": "",
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.15,
                 "greeting": "Hey there — quick chat to see if AIOrg is a fit. What's the main problem you're trying to solve?",
             },
         },

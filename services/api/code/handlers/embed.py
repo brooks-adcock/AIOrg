@@ -32,6 +32,7 @@ class SdrVariantConfig(BaseModel):
     prompt: str
     replica_id: str = ""
     greeting: str = ""
+    tts_speed: float = Field(default=1.15, ge=0.7, le=1.2)
 
     @field_validator("prompt")
     @classmethod
