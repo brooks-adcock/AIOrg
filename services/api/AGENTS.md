@@ -1,5 +1,10 @@
 # API
 
-This service leans toward a Python web framework. Tornado is the preferred one.
+Python FastAPI control plane on port 8888. Application source lives in `code/`.
 
-Skip it when the project serves its API from the web app itself, such as Next.js.
+- **Local:** `uvicorn` via `start.sh` (`python main.py`).
+- **AWS:** same ASGI app behind API Gateway → Lambda (adapter such as Mangum when wired in CDK).
+- **Stack:** FastAPI + Pydantic, `psycopg`, `boto3` (MinIO/S3), `httpx` for outbound providers (Tavus).
+- Shared domain code lives in `code/aiorg/` (also mounted into `services/worker`).
+
+Verify with `curl http://localhost:8888/healthz` after `./dev_start.sh`.

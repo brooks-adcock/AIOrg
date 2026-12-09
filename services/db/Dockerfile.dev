@@ -1,1 +1,4 @@
 FROM pgvector/pgvector:pg17
+
+COPY migrations/001_initial_schema.sql /docker-entrypoint-initdb.d/001_initial_schema.sql
+COPY migrations/002_rls_lookups.sql /docker-entrypoint-initdb.d/002_rls_lookups.sql

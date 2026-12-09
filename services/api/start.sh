@@ -1,3 +1,5 @@
 #!/bin/sh
-echo "No application code is deployed yet."
-exit 0
+set -e
+cd /app/code
+export PYTHONPATH="/app/code${PYTHONPATH:+:$PYTHONPATH}"
+exec python main.py

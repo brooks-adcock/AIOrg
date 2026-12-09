@@ -9,7 +9,7 @@
  * class with `bg-${x}` — add the full literal to a map here instead.
  */
 
-export type NodeKind = 'document' | 'collection' | 'agent-llm' | 'connector'
+export type NodeKind = 'document' | 'collection' | 'agent-llm' | 'agent-custom' | 'connector'
 
 export type RunStatus =
   | 'pending'
@@ -23,6 +23,7 @@ export const NODE_KIND_LABEL: Record<NodeKind, string> = {
   document: 'Document',
   collection: 'Collection',
   'agent-llm': 'Agent',
+  'agent-custom': 'Custom Agent',
   connector: 'Connector',
 }
 
@@ -31,6 +32,11 @@ export const NODE_KIND_CLASS: Record<NodeKind, { border: string; text: string; d
   document: { border: 'border-node-document/60', text: 'text-node-document', dot: 'bg-node-document' },
   collection: { border: 'border-node-collection/60', text: 'text-node-collection', dot: 'bg-node-collection' },
   'agent-llm': { border: 'border-node-agent-llm/60', text: 'text-node-agent-llm', dot: 'bg-node-agent-llm' },
+  'agent-custom': {
+    border: 'border-node-agent-custom/60',
+    text: 'text-node-agent-custom',
+    dot: 'bg-node-agent-custom',
+  },
   connector: { border: 'border-node-connector/60', text: 'text-node-connector', dot: 'bg-node-connector' },
 }
 

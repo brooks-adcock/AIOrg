@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useMemo, type MouseEvent } from 'react'
 import {
   addEdge,
   Background,
@@ -17,14 +17,20 @@ import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node
 
 const nodeTypes = { graphNode: GraphNodeCard }
 
+export type OrgGraphProps = {
+  onSelectNode?: (node: GraphFlowNode) => void
+}
+
 /**
  * Starter org graph — the shipped default from docs/prd/early_thoughts.md.
  * This is the canonical reference for the canvas: custom node type, token
  * colors, left→right DAG flow, Background/Controls/MiniMap chrome.
  */
 const initialNodes: GraphFlowNode[] = [
+  { id: 'enablement', type: 'graphNode', position: { x: 0, y: -200 }, data: { kind: 'document', title: 'SDR Enablement', subtitle: 'sales/sdr-enablement · mocked' } },
+  { id: 'sdr', type: 'graphNode', position: { x: 300, y: -200 }, data: { kind: 'agent-custom', title: 'Inbound SDR', subtitle: 'custom.tavus_sdr · A/B', status: 'succeeded' } },
   { id: 'gong', type: 'graphNode', position: { x: 0, y: 40 }, data: { kind: 'connector', title: 'Gong Sync', subtitle: 'Pulls call transcripts', status: 'succeeded' } },
-  { id: 'prospect', type: 'graphNode', position: { x: 300, y: -60 }, data: { kind: 'collection', title: 'Prospect Calls', subtitle: 'raw/calls · prospect' } },
+  { id: 'prospect', type: 'graphNode', position: { x: 300, y: -60 }, data: { kind: 'collection', title: 'Prospect Calls', subtitle: 'raw/prospect-calls' } },
   { id: 'customer', type: 'graphNode', position: { x: 300, y: 160 }, data: { kind: 'collection', title: 'Customer Calls', subtitle: 'raw/calls · customer' } },
   { id: 'researcher', type: 'graphNode', position: { x: 620, y: -60 }, data: { kind: 'agent-llm', title: 'Product Researcher', subtitle: 'Gaps, win/loss reasons', status: 'running' } },
   { id: 'cx', type: 'graphNode', position: { x: 620, y: 160 }, data: { kind: 'agent-llm', title: 'CX Evangelist', subtitle: 'Top customer pain points', status: 'pending' } },
@@ -35,6 +41,8 @@ const initialNodes: GraphFlowNode[] = [
 ]
 
 const initialEdges: Edge[] = [
+  { id: 'e-enablement-sdr', source: 'enablement', target: 'sdr' },
+  { id: 'e-sdr-prospect', source: 'sdr', target: 'prospect', animated: true },
   { id: 'e-gong-prospect', source: 'gong', target: 'prospect', animated: true },
   { id: 'e-gong-customer', source: 'gong', target: 'customer', animated: true },
   { id: 'e-prospect-researcher', source: 'prospect', target: 'researcher' },
@@ -47,13 +55,20 @@ const initialEdges: Edge[] = [
   { id: 'e-pm-prds', source: 'pm', target: 'prds' },
 ]
 
-export function OrgGraph() {
+export function OrgGraph({ onSelectNode }: OrgGraphProps) {
   const [nodes, , onNodesChange] = useNodesState(initialNodes)
   const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges)
 
   const onConnect = useCallback(
     (params: Connection) => setEdges((eds) => addEdge(params, eds)),
     [setEdges],
+  )
+
+  const onNodeClick = useCallback(
+    (_: MouseEvent, node: GraphFlowNode) => {
+      onSelectNode?.(node)
+    },
+    [onSelectNode],
   )
 
   const defaultEdgeOptions = useMemo(
@@ -69,6 +84,7 @@ export function OrgGraph() {
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onConnect={onConnect}
+      onNodeClick={onNodeClick}
       defaultEdgeOptions={defaultEdgeOptions}
       fitView
       proOptions={{ hideAttribution: true }}

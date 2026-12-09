@@ -53,6 +53,7 @@
   --node-document: oklch(0.6 0.118 220);
   --node-collection: oklch(0.65 0.12 180);
   --node-agent-llm: var(--brand);
+  --node-agent-custom: oklch(0.62 0.14 320);
   --node-connector: oklch(0.7 0.17 70);
 
   /* Run statuses (agent_runs.status) */
@@ -109,6 +110,7 @@
   --node-document: oklch(0.68 0.12 220);
   --node-collection: oklch(0.72 0.12 180);
   --node-agent-llm: var(--brand);
+  --node-agent-custom: oklch(0.72 0.12 320);
   --node-connector: oklch(0.75 0.16 70);
 
   --status-pending: oklch(0.78 0.14 85);
@@ -167,6 +169,7 @@
   --color-node-document: var(--node-document);
   --color-node-collection: var(--node-collection);
   --color-node-agent-llm: var(--node-agent-llm);
+  --color-node-agent-custom: var(--node-agent-custom);
   --color-node-connector: var(--node-connector);
 
   --color-status-pending: var(--status-pending);

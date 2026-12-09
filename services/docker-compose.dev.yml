@@ -15,6 +15,21 @@ services:
       - CHOKIDAR_USEPOLLING=true
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
+  website:
+  # profiles: ["disabled"] # Uncomment to turn off
+    build:
+      context: ./website
+      dockerfile: Dockerfile.dev
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./website/code:/app
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - VITE_API_BASE_URL=${VITE_API_BASE_URL}
+      - VITE_SDR_EMBED_KEY=${VITE_SDR_EMBED_KEY}
+
   api:
   # profiles: ["disabled"] # Uncomment to turn off
     build:
@@ -26,7 +41,18 @@ services:
       - ./api/code:/app/code
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - TAVUS_API_KEY=${TAVUS_API_KEY}
+      - TAVUS_WEBHOOK_SECRET=${TAVUS_WEBHOOK_SECRET}
+      - TAVUS_DEFAULT_FACE_ID=${TAVUS_DEFAULT_FACE_ID}
+      - PUBLIC_API_BASE_URL=${PUBLIC_API_BASE_URL}
+      - SEED_DOGFOOD=${SEED_DOGFOOD}
+      - API_PORT=${API_PORT}
+      - APP_ENV=${APP_ENV}
+      - AUTH_MODE=${AUTH_MODE}
+      - DEFAULT_TENANT_SLUG=${DEFAULT_TENANT_SLUG}
+      - ALLOW_UNSIGNED_WEBHOOKS=${ALLOW_UNSIGNED_WEBHOOKS}
       - DATABASE_URL=${DATABASE_URL}
+      - ADMIN_DATABASE_URL=${ADMIN_DATABASE_URL}
       - S3_ENDPOINT_URL=${S3_ENDPOINT_URL}
       - S3_BUCKET=${S3_BUCKET}
       - S3_REGION=${S3_REGION}
@@ -35,6 +61,7 @@ services:
     depends_on:
       - db
       - minio
+      - minio-init
 
   worker:
   # profiles: ["disabled"] # Uncomment to turn off
@@ -43,8 +70,10 @@ services:
       dockerfile: Dockerfile.dev
     volumes:
       - ./worker/code:/app/code
+      - ./api/code/aiorg:/app/shared/aiorg
     environment:
       - DATABASE_URL=${DATABASE_URL}
+      - ADMIN_DATABASE_URL=${ADMIN_DATABASE_URL}
       - S3_ENDPOINT_URL=${S3_ENDPOINT_URL}
       - S3_BUCKET=${S3_BUCKET}
       - S3_REGION=${S3_REGION}

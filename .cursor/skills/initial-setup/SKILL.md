@@ -58,7 +58,7 @@ References are safe to commit in `devops/<environment>/.env`:
 Ask before changing services. Suggest these defaults:
 
 - Simple app: Next.js only, in `services/ui`. No separate API.
-- Complex AI work: Next.js UI plus a Python API in `services/api`. Tornado is the preferred Python framework.
+- Complex AI work: Next.js UI plus a Python API in `services/api`. FastAPI is the preferred Python framework.
 - Database: Postgres in `services/db`, unless they want Supabase or another database.
 - Mobile: `services/ui_mobile` only if they want a Capacitor build.
 

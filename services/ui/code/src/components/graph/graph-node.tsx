@@ -1,5 +1,5 @@
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
-import { BotIcon, FileTextIcon, LayersIcon, PlugIcon, type LucideIcon } from 'lucide-react'
+import { BotIcon, FileTextIcon, LayersIcon, PlugIcon, SparklesIcon, type LucideIcon } from 'lucide-react'
 
 import { StatusBadge } from '@/components/graph/status-badge'
 import { cn } from '@/lib/utils'
@@ -11,6 +11,7 @@ const KIND_ICON: Record<NodeKind, LucideIcon> = {
   document: FileTextIcon,
   collection: LayersIcon,
   'agent-llm': BotIcon,
+  'agent-custom': SparklesIcon,
   connector: PlugIcon,
 }
 

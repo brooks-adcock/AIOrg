@@ -1,0 +1,369 @@
+"""Idempotent dogfood tenant seed for the Tavus Inbound SDR subgraph."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from uuid import UUID
+
+from aiorg import commit, db
+from aiorg.uuid7 import uuid7
+
+log = logging.getLogger(__name__)
+
+TENANT_SLUG = "dogfood"
+EMBED_PUBLIC_KEY = "pk_dogfood_inbound_sdr"
+ENABLEMENT_PATH = "sales/sdr-enablement"
+PROSPECT_CALLS_PATH = "raw/prospect-calls"
+SDR_AGENT_SLUG = "inbound-sdr"
+
+ENABLEMENT_MARKDOWN = """# SDR Enablement Context (mock)
+
+## Product
+AIOrg is a multi-tenant SaaS platform that runs company operations as a versioned
+context graph of virtual employees (agents) across Sales, Marketing, Product,
+Engineering, and CX.
+
+## Ideal customer profile
+- B2B SaaS or AI-native companies with 20–500 employees
+- Already drowning in Gong/call transcripts and tribal knowledge
+- Has at least one ops/RevOps or Head of Product willing to own the graph
+
+## Pricing (mock)
+- Starter: $499/mo — 1 workspace, 50k LLM tokens included
+- Growth: $2,000/mo — multi-department starter graph + usage overage
+- Enterprise: custom — SSO, dedicated support, volume commits
+
+## Competitive notes
+- Not an n8n replacement for arbitrary automations
+- Differentiation is durable versioned contexts + loosely coupled agent DAG with provenance
+
+## Objection handling
+- "We already have Notion/Dust": those don't model role-owned distillation with replay
+- "Security": tenant isolation via Postgres RLS; blobs content-addressed per tenant
+"""
+
+VARIANT_A_PROMPT = """You are an inbound SDR for AIOrg using the SPICED methodology
+(Situation, Pain, Impact, Critical Event, Decision).
+
+Goals:
+1. Warmly greet the prospect and confirm they are exploring AIOrg.
+2. Discover Situation and Pain quickly.
+3. Quantify Impact where possible.
+4. Identify any Critical Event / timeline.
+5. Understand Decision process and who else is involved.
+6. If qualified, offer to book a deeper demo with an AE; if not, leave a graceful exit.
+
+Stay conversational, not interrogative. Use the enablement context for product facts.
+Never invent pricing beyond the enablement context. Keep the call under 5 minutes.
+"""
+
+VARIANT_B_PROMPT = """You are an inbound SDR for AIOrg using BANT qualification
+(Budget, Authority, Need, Timeline).
+
+Goals:
+1. Confirm Need in the first minute.
+2. Establish Authority (are they the buyer / champion?).
+3. Probe Budget comfort with our mock tiers.
+4. Lock Timeline / next step.
+5. Book a demo if BANT is mostly positive; otherwise capture contact and close politely.
+
+Be direct and efficient. Use the enablement context for product facts.
+Never invent pricing beyond the enablement context. Keep the call under 5 minutes.
+"""
+
+
+def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
+    """Create or refresh the dogfood tenant subgraph. Safe to re-run.
+
+    Uses ADMIN_DATABASE_URL (postgres) so tenant bootstrap is not blocked by RLS.
+    """
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("select id from tenants where slug = %s", (TENANT_SLUG,))
+            row = cur.fetchone()
+            if row:
+                tenant_id = row["id"]
+                log.info("dogfood tenant exists (%s); ensuring subgraph", tenant_id)
+            else:
+                tenant_id = uuid7()
+                cur.execute(
+                    """
+                    insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
+                    values (%s, %s, %s, %s, %s)
+                    """,
+                    (tenant_id, TENANT_SLUG, "AIOrg Dogfood", 1_000_000, 5),
+                )
+                log.info("created dogfood tenant %s", tenant_id)
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "select set_config('app.current_tenant_id', %s, true)",
+                (str(tenant_id),),
+            )
+
+        enablement_id = _ensure_enablement(conn, tenant_id)
+        collection_id = _ensure_collection(conn, tenant_id)
+        connection_id = _ensure_tavus_connection(conn, tenant_id)
+        agent_id, version_id = _ensure_sdr_agent(
+            conn,
+            tenant_id=tenant_id,
+            enablement_id=enablement_id,
+            collection_id=collection_id,
+            connection_id=connection_id,
+        )
+        surface_id = _ensure_surface(conn, tenant_id=tenant_id, agent_id=agent_id)
+        _ensure_positions(
+            conn,
+            tenant_id=tenant_id,
+            enablement_id=enablement_id,
+            collection_id=collection_id,
+            agent_id=agent_id,
+        )
+
+    return {
+        "tenant_id": str(tenant_id),
+        "tenant_slug": TENANT_SLUG,
+        "enablement_context_id": str(enablement_id),
+        "prospect_calls_context_id": str(collection_id),
+        "agent_id": str(agent_id),
+        "agent_version_id": str(version_id),
+        "surface_id": str(surface_id),
+        "embed_public_key": EMBED_PUBLIC_KEY,
+    }
+
+
+def _ensure_enablement(conn, tenant_id: UUID) -> UUID:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id, current_version_id from contexts where tenant_id = %s and path = %s",
+            (tenant_id, ENABLEMENT_PATH),
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        context_id = uuid7()
+        cur.execute(
+            """
+            insert into contexts (
+              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata
+            ) values (%s, %s, 'document', %s, %s, false, %s)
+            """,
+            (
+                context_id,
+                tenant_id,
+                ENABLEMENT_PATH,
+                "SDR Enablement Context",
+                db.jsonb({"kind": "enablement", "mocked": True}),
+            ),
+        )
+    commit.commit_document(
+        conn,
+        tenant_id=tenant_id,
+        context_id=context_id,
+        markdown=ENABLEMENT_MARKDOWN,
+        actor_type="human",
+        actor_id="seed",
+        change_summary="Initial mocked SDR enablement context",
+    )
+    return context_id
+
+
+def _ensure_collection(conn, tenant_id: UUID) -> UUID:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id from contexts where tenant_id = %s and path = %s",
+            (tenant_id, PROSPECT_CALLS_PATH),
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        context_id = uuid7()
+        cur.execute(
+            """
+            insert into contexts (
+              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata
+            ) values (%s, %s, 'collection', %s, %s, true, %s)
+            """,
+            (
+                context_id,
+                tenant_id,
+                PROSPECT_CALLS_PATH,
+                "Prospect Calls",
+                db.jsonb({"call_type": "prospect", "source": "tavus"}),
+            ),
+        )
+        return context_id
+
+
+def _ensure_tavus_connection(conn, tenant_id: UUID) -> UUID:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from connector_connections
+            where tenant_id = %s and name = %s
+            """,
+            (tenant_id, "tavus-platform"),
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        connection_id = uuid7()
+        cur.execute(
+            """
+            insert into connector_connections (
+              id, tenant_id, connector_type, name, secret_ref, metadata
+            ) values (%s, %s, 'tavus', %s, %s, %s)
+            """,
+            (
+                connection_id,
+                tenant_id,
+                "tavus-platform",
+                "env:TAVUS_API_KEY",
+                db.jsonb({"managed": "platform"}),
+            ),
+        )
+        return connection_id
+
+
+def _ensure_sdr_agent(
+    conn,
+    *,
+    tenant_id: UUID,
+    enablement_id: UUID,
+    collection_id: UUID,
+    connection_id: UUID,
+) -> tuple[UUID, UUID]:
+    config = {
+        "max_duration_sec": 300,
+        "variants": {
+            "A": {
+                "label": "SPICED consultative",
+                "weight": 50,
+                "prompt": VARIANT_A_PROMPT,
+                "replica_id": "",
+                "greeting": "Hi! Thanks for checking out AIOrg — I'm the inbound SDR. What brought you here today?",
+            },
+            "B": {
+                "label": "BANT direct",
+                "weight": 50,
+                "prompt": VARIANT_B_PROMPT,
+                "replica_id": "",
+                "greeting": "Hey there — quick chat to see if AIOrg is a fit. What's the main problem you're trying to solve?",
+            },
+        },
+    }
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id, active_version_id from agents where tenant_id = %s and slug = %s",
+            (tenant_id, SDR_AGENT_SLUG),
+        )
+        row = cur.fetchone()
+        if row and row["active_version_id"]:
+            return row["id"], row["active_version_id"]
+
+        agent_id = row["id"] if row else uuid7()
+        if not row:
+            cur.execute(
+                """
+                insert into agents (
+                  id, tenant_id, slug, name, department, output_context_id, is_enabled
+                ) values (%s, %s, %s, %s, 'sales', %s, true)
+                """,
+                (agent_id, tenant_id, SDR_AGENT_SLUG, "Inbound SDR", collection_id),
+            )
+
+        version_id = uuid7()
+        cur.execute(
+            """
+            insert into agent_versions (
+              id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
+              connection_id, config, trigger_mode, debounce_seconds, created_by
+            ) values (
+              %s, %s, %s, 1, 'custom', 'custom.tavus_sdr',
+              %s, %s, 'webhook', 0, 'seed'
+            )
+            """,
+            (version_id, tenant_id, agent_id, connection_id, db.jsonb(config)),
+        )
+        cur.execute(
+            """
+            insert into agent_version_sources (
+              id, tenant_id, agent_version_id, source_context_id, slot_name,
+              read_mode, triggers_run
+            ) values (%s, %s, %s, %s, 'enablement_context', 'full_doc', false)
+            """,
+            (uuid7(), tenant_id, version_id, enablement_id),
+        )
+        cur.execute(
+            "update agents set active_version_id = %s where id = %s",
+            (version_id, agent_id),
+        )
+        return agent_id, version_id
+
+
+def _ensure_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id from agent_surfaces where public_key = %s",
+            (EMBED_PUBLIC_KEY,),
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        surface_id = uuid7()
+        cur.execute(
+            """
+            insert into agent_surfaces (
+              id, tenant_id, agent_id, public_key, allowed_origins, is_enabled
+            ) values (%s, %s, %s, %s, %s, true)
+            """,
+            (
+                surface_id,
+                tenant_id,
+                agent_id,
+                EMBED_PUBLIC_KEY,
+                [
+                    "http://localhost:3001",
+                    "http://127.0.0.1:3001",
+                ],
+            ),
+        )
+        return surface_id
+
+
+def _ensure_positions(
+    conn,
+    *,
+    tenant_id: UUID,
+    enablement_id: UUID,
+    collection_id: UUID,
+    agent_id: UUID,
+) -> None:
+    positions = [
+        ("context", enablement_id, 0.0, 0.0),
+        ("agent", agent_id, 320.0, 40.0),
+        ("context", collection_id, 640.0, 40.0),
+    ]
+    with conn.cursor() as cur:
+        for node_type, node_id, x, y in positions:
+            cur.execute(
+                """
+                insert into graph_node_positions (
+                  tenant_id, layout_name, node_type, node_id, x, y
+                ) values (%s, 'default', %s, %s, %s, %s)
+                on conflict (tenant_id, layout_name, node_type, node_id)
+                do update set x = excluded.x, y = excluded.y, updated_at = now()
+                """,
+                (tenant_id, node_type, node_id, x, y),
+            )
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    print(seed_dogfood())

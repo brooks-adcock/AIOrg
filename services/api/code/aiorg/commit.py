@@ -1,0 +1,287 @@
+"""ACID context commit + glitch-free wave marking."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from aiorg import blobs, db
+from aiorg.uuid7 import uuid7
+
+
+def commit_document(
+    conn,
+    *,
+    tenant_id: UUID,
+    context_id: UUID,
+    markdown: str,
+    actor_type: str,
+    actor_id: str,
+    change_summary: str = "",
+    agent_version_id: UUID | None = None,
+    run_id: UUID | None = None,
+    source_version_ids: list[UUID] | None = None,
+    content_type: str = "text/markdown",
+    metadata_patch: dict[str, Any] | None = None,
+) -> UUID:
+    """Create a new context_version for an existing document context and mark the wave."""
+    stored = blobs.put_blob(
+        conn,
+        tenant_id=tenant_id,
+        payload=markdown.encode("utf-8"),
+        content_type=content_type,
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, parent_context_id, current_version_id, metadata, node_kind
+            from contexts
+            where tenant_id = %s and id = %s
+            for update
+            """,
+            (tenant_id, context_id),
+        )
+        ctx = cur.fetchone()
+        if not ctx:
+            raise ValueError(f"context not found: {context_id}")
+        if ctx["node_kind"] != "document":
+            raise ValueError("commit_document requires a document context")
+
+        parent_version_id = ctx["current_version_id"]
+        version_num = 1
+        if parent_version_id:
+            cur.execute(
+                "select version_num from context_versions where id = %s",
+                (parent_version_id,),
+            )
+            parent = cur.fetchone()
+            version_num = int(parent["version_num"]) + 1
+
+        version_id = uuid7()
+        cur.execute(
+            """
+            insert into context_versions (
+              id, tenant_id, context_id, version_num, parent_version_id, blob_sha256,
+              actor_type, actor_id, agent_version_id, run_id, change_summary
+            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                version_id,
+                tenant_id,
+                context_id,
+                version_num,
+                parent_version_id,
+                stored.sha256,
+                actor_type,
+                actor_id,
+                agent_version_id,
+                run_id,
+                change_summary,
+            ),
+        )
+
+        wave_metadata = dict(ctx["metadata"] or {})
+        if metadata_patch:
+            wave_metadata.update(metadata_patch)
+            cur.execute(
+                """
+                update contexts
+                set current_version_id = %s,
+                    metadata = metadata || %s::jsonb,
+                    updated_at = now()
+                where tenant_id = %s and id = %s
+                  and current_version_id is not distinct from %s
+                """,
+                (
+                    version_id,
+                    db.jsonb(metadata_patch),
+                    tenant_id,
+                    context_id,
+                    parent_version_id,
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                update contexts
+                set current_version_id = %s, updated_at = now()
+                where tenant_id = %s and id = %s
+                  and current_version_id is not distinct from %s
+                """,
+                (version_id, tenant_id, context_id, parent_version_id),
+            )
+        if cur.rowcount != 1:
+            raise RuntimeError("optimistic concurrency failure updating context head")
+
+        for source_version_id in source_version_ids or []:
+            cur.execute(
+                """
+                insert into version_sources (tenant_id, context_version_id, source_version_id)
+                values (%s, %s, %s)
+                on conflict do nothing
+                """,
+                (tenant_id, version_id, source_version_id),
+            )
+
+        _mark_wave(
+            cur,
+            tenant_id=tenant_id,
+            context_id=context_id,
+            parent_context_id=ctx["parent_context_id"],
+            metadata=wave_metadata,
+        )
+
+    return version_id
+
+
+def create_collection_child_document(
+    conn,
+    *,
+    tenant_id: UUID,
+    parent_collection_id: UUID,
+    path: str,
+    title: str,
+    markdown: str,
+    actor_type: str,
+    actor_id: str,
+    change_summary: str = "",
+    agent_version_id: UUID | None = None,
+    source_version_ids: list[UUID] | None = None,
+    metadata: dict[str, Any] | None = None,
+    index_for_retrieval: bool = True,
+) -> tuple[UUID, UUID]:
+    """Insert a new document under a collection and commit its first version."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, node_kind from contexts
+            where tenant_id = %s and id = %s
+            for update
+            """,
+            (tenant_id, parent_collection_id),
+        )
+        parent = cur.fetchone()
+        if not parent or parent["node_kind"] != "collection":
+            raise ValueError("parent must be a collection context")
+
+        context_id = uuid7()
+        cur.execute(
+            """
+            insert into contexts (
+              id, tenant_id, parent_context_id, node_kind, path, title,
+              index_for_retrieval, metadata
+            ) values (%s, %s, %s, 'document', %s, %s, %s, %s)
+            """,
+            (
+                context_id,
+                tenant_id,
+                parent_collection_id,
+                path,
+                title,
+                index_for_retrieval,
+                db.jsonb(metadata or {}),
+            ),
+        )
+
+    version_id = commit_document(
+        conn,
+        tenant_id=tenant_id,
+        context_id=context_id,
+        markdown=markdown,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        change_summary=change_summary,
+        agent_version_id=agent_version_id,
+        source_version_ids=source_version_ids,
+    )
+    return context_id, version_id
+
+
+def _mark_wave(
+    cur,
+    *,
+    tenant_id: UUID,
+    context_id: UUID,
+    parent_context_id: UUID | None,
+    metadata: dict[str, Any],
+) -> None:
+    cur.execute(
+        """
+        with recursive direct_agents as (
+          select distinct a.id as agent_id
+          from agents a
+          join agent_versions av on av.id = a.active_version_id
+          join agent_version_sources avs on avs.agent_version_id = av.id
+          where a.tenant_id = %s
+            and a.is_enabled = true
+            and av.trigger_mode = 'reactive'
+            and avs.triggers_run = true
+            and avs.source_context_id in (%s, coalesce(%s, %s))
+            and %s::jsonb @> avs.metadata_filter
+        ),
+        wave as (
+          select agent_id, true as is_direct from direct_agents
+          union
+          select d.downstream_agent_id, false as is_direct
+          from wave w
+          join agent_dependencies d
+            on d.tenant_id = %s and d.upstream_agent_id = w.agent_id
+        ),
+        deduped_wave as (
+          select agent_id, bool_or(is_direct) as is_direct
+          from wave
+          group by agent_id
+        )
+        select
+          a.id as agent_id,
+          a.active_version_id,
+          dw.is_direct,
+          av.debounce_seconds,
+          av.max_wait_seconds
+        from deduped_wave dw
+        join agents a on a.id = dw.agent_id and a.is_enabled = true
+        join agent_versions av on av.id = a.active_version_id
+        where av.trigger_mode = 'reactive'
+        """,
+        (
+            tenant_id,
+            context_id,
+            parent_context_id,
+            context_id,
+            db.jsonb(metadata),
+            tenant_id,
+        ),
+    )
+    for row in cur.fetchall():
+        cur.execute(
+            """
+            insert into agent_runs (
+              id, tenant_id, agent_id, agent_version_id, status, trigger_reason,
+              has_direct_change, run_after, first_marked_at
+            ) values (
+              %s, %s, %s, %s, 'pending',
+              case when %s then 'commit' else 'upstream_wave' end,
+              %s,
+              now() + make_interval(secs => %s),
+              now()
+            )
+            on conflict (tenant_id, agent_id) where (status = 'pending')
+            do update set
+              has_direct_change = agent_runs.has_direct_change or excluded.has_direct_change,
+              run_after = least(
+                greatest(agent_runs.run_after, excluded.run_after),
+                agent_runs.first_marked_at + make_interval(secs => %s)
+              )
+            """,
+            (
+                uuid7(),
+                tenant_id,
+                row["agent_id"],
+                row["active_version_id"],
+                row["is_direct"],
+                row["is_direct"],
+                int(row["debounce_seconds"]),
+                int(row["max_wait_seconds"]),
+            ),
+        )
