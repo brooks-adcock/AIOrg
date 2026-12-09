@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 import anyio
@@ -14,8 +15,8 @@ from aiorg.jsonutil import jsonable
 from aiorg.ratelimit import embed_session_limiter
 from aiorg.seed import seed_dogfood
 from aiorg.uuid7 import uuid7
-from custom_agents.registry import get_handler
-from custom_agents.tavus_sdr import verify_tavus_signature
+from specialist_agents.registry import get_handler
+from specialist_agents.tavus_sdr import verify_tavus_signature
 
 router = APIRouter(tags=["embed"])
 
@@ -88,6 +89,24 @@ async def embed_options(
     return response
 
 
+def _tavus_callback_url() -> str | None:
+    """Return a webhook URL only when Tavus can reach it (not loopback)."""
+    callback_base = (
+        os.environ.get("PUBLIC_API_BASE_URL")
+        or os.environ.get("VITE_API_BASE_URL")
+        or ""
+    ).rstrip("/")
+    if not callback_base:
+        return None
+    parsed = urlparse(callback_base)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        return None
+    return f"{callback_base}/v1/webhooks/tavus"
+
+
 @router.post("/v1/embed/sessions")
 async def create_embed_session(
     body: EmbedSessionRequest,
@@ -95,10 +114,7 @@ async def create_embed_session(
     response: Response,
     origin: str | None = Header(default=None, alias="Origin"),
 ) -> dict[str, Any]:
-    callback_base = os.environ.get("PUBLIC_API_BASE_URL") or os.environ.get(
-        "VITE_API_BASE_URL", "http://localhost:8888"
-    )
-    callback_url = f"{callback_base.rstrip('/')}/v1/webhooks/tavus"
+    callback_url = _tavus_callback_url()
 
     try:
         tenant_id = await anyio.to_thread.run_sync(_resolve_surface_tenant, body.embed_key)
@@ -310,7 +326,7 @@ def put_agent_config(
                 raise HTTPException(status_code=404, detail="agent not found")
 
             config = body.config
-            if agent["handler_ref"] == "custom.tavus_sdr":
+            if agent["handler_ref"] == "specialist.tavus_sdr":
                 try:
                     config = SdrAgentConfig.model_validate(config).model_dump()
                 except Exception as exc:  # noqa: BLE001
@@ -507,6 +523,6 @@ def _resolve_surface(conn, embed_key: str) -> tuple[dict[str, Any], dict[str, An
             raise ValueError("agent disabled or missing")
         cur.execute("select * from agent_versions where id = %s", (agent["active_version_id"],))
         version = cur.fetchone()
-        if not version or version["executor_kind"] != "custom":
-            raise ValueError("active version is not a custom agent")
+        if not version or version["executor_kind"] != "specialist":
+            raise ValueError("active version is not a specialist agent")
         return surface, agent, version

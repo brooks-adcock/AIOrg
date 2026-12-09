@@ -284,7 +284,7 @@ def _ensure_sdr_agent(
               id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
               connection_id, config, trigger_mode, debounce_seconds, created_by
             ) values (
-              %s, %s, %s, 1, 'custom', 'custom.tavus_sdr',
+              %s, %s, %s, 1, 'specialist', 'specialist.tavus_sdr',
               %s, %s, 'webhook', 0, 'seed'
             )
             """,

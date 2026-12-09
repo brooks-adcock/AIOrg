@@ -1,7 +1,7 @@
 {
   "branch": "26_12_09_bdr",
   "created": "2026-12-09",
-  "goal": "Add a reusable custom-agent executor (first instance: Tavus.io Inbound SDR with built-in A/B prompt variants), unified tenant usage metering, an embeddable Web Component dogfooded on services/website, and graph UI support so a prospect can talk to an AI SDR that reads mocked enablement context and emits a transcript into a collection.",
+  "goal": "Add a reusable specialist-agent executor (first instance: Tavus.io Inbound SDR with built-in A/B prompt variants), unified tenant usage metering, an embeddable Web Component dogfooded on services/website, and graph UI support so a prospect can talk to an AI SDR that reads mocked enablement context and emits a transcript into a collection.",
   "non_goals": [
     "Full billing/invoicing UI or payment provider integration (UsageMeter enforcement stays stubbed)",
     "Per-tenant BYOK Tavus credentials (platform-managed key via Dashlane for now)",
@@ -14,16 +14,16 @@
     "Follow docs/architecture/data_architecture.md: Postgres 17 + pgvector, S3/MinIO zstd blobs, UUIDv7, RLS",
     "UI tokens only — no raw colors; npm run lint token check must pass",
     "Enablement -> SDR edge uses triggers_run=false to keep agent_dependencies acyclic",
-    "A and B SDR variants live inside one custom node config, not duplicate canvas nodes",
+    "A and B SDR variants live inside one specialist node config (agent-specialist), not duplicate canvas nodes",
     "Build in the phased sequence: schema/API seed -> Tavus handler -> embed/website -> UI inspector -> worker"
   ],
   "acceptance_checks": [
-    "docs/architecture/data_architecture.md and docs/decisions.md document custom executor_kind, agent_surfaces, agent_sessions, usage_events",
+    "docs/architecture/data_architecture.md and docs/decisions.md document specialist executor_kind, agent_surfaces, agent_sessions, usage_events",
     "services/db migration applies; dogfood tenant seed creates enablement doc, prospect-calls collection, Inbound SDR A/B agent, and embed surface",
     "POST /v1/embed/sessions creates a Tavus conversation for Variant A or B and pins enablement context version",
     "Webhook or completion poll commits a transcript child document into raw/prospect-calls with version_sources and usage_events",
     "services/website hosts <aiorg-sdr> and can complete a live call against local API",
-    "services/ui shows agent-custom node, SDR subgraph, and A/B prompt inspector; npm run lint and npm run build pass",
+    "services/ui shows agent-specialist node, SDR subgraph, and A/B prompt inspector; npm run lint and npm run build pass",
     "Worker SKIP LOCKED loop shares metering core and can mark downstream agents pending on transcript commit"
   ],
   "touch_list": {
@@ -64,6 +64,6 @@
     "Secrets never committed as raw values",
     "Service source stays in services/<service>/code/",
     "Context commits remain ACID (blob + context_version + wave mark in one transaction)",
-    "Custom agents emit transcripts as collection children; they do not silently mutate enablement docs"
+    "Specialist agents emit transcripts as collection children; they do not silently mutate enablement docs"
   ]
 }

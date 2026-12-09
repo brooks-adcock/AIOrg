@@ -47,8 +47,10 @@ map it under `@theme inline`), not a literal in a component.
 - **shadcn base:** `--background`, `--foreground`, `--card`, `--muted`,
   `--border`, etc. (light in `:root`, dark in `.dark`).
 - **Domain — node kinds:** `--node-document`, `--node-collection`,
-  `--node-agent-llm`, `--node-connector`. Mirror `contexts.node_kind` /
-  `executor_kind`. Use via `NODE_KIND_CLASS` in `src/lib/graph-types.ts`.
+  `--node-agent-llm`, `--node-agent-specialist`, `--node-connector`. Mirror
+  `contexts.node_kind` / `executor_kind` (specialist agents use
+  `agent-specialist` and label "Specialist Agent"). Use via `NODE_KIND_CLASS` in
+  `src/lib/graph-types.ts`.
 - **Domain — run statuses:** `--status-pending|running|succeeded|skipped|failed|blocked`.
   Mirror `agent_runs.status`. Use via `STATUS_DOT` / `StatusBadge`.
 - **Canvas:** `--canvas`, `--canvas-grid` for the graph surface.

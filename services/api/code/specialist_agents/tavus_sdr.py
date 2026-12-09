@@ -1,4 +1,4 @@
-"""Tavus Inbound SDR custom agent (A/B variants)."""
+"""Tavus Inbound SDR specialist agent (A/B variants)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import httpx
 from aiorg import blobs, commit, db
 from aiorg.metering import UsageEvent, usage_meter
 from aiorg.uuid7 import uuid7
-from custom_agents.registry import register_handler
+from specialist_agents.registry import register_handler
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ DEFAULT_FACE_ID = os.environ.get("TAVUS_DEFAULT_FACE_ID", "r4b03c679d42")
 
 
 class TavusSdrHandler:
-    handler_ref = "custom.tavus_sdr"
+    handler_ref = "specialist.tavus_sdr"
 
     async def start_session(
         self,

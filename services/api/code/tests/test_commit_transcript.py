@@ -6,7 +6,7 @@ from uuid import UUID
 from aiorg import commit, db
 from aiorg.seed import PROSPECT_CALLS_PATH, seed_dogfood
 from aiorg.uuid7 import uuid7
-from custom_agents.tavus_sdr import TavusSdrHandler
+from specialist_agents.tavus_sdr import TavusSdrHandler
 
 
 def test_empty_transcript_defers_without_lockout() -> None:

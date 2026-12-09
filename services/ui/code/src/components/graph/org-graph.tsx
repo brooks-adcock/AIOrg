@@ -28,7 +28,7 @@ export type OrgGraphProps = {
  */
 const initialNodes: GraphFlowNode[] = [
   { id: 'enablement', type: 'graphNode', position: { x: 0, y: -200 }, data: { kind: 'document', title: 'SDR Enablement', subtitle: 'sales/sdr-enablement · mocked' } },
-  { id: 'sdr', type: 'graphNode', position: { x: 300, y: -200 }, data: { kind: 'agent-custom', title: 'Inbound SDR', subtitle: 'custom.tavus_sdr · A/B', status: 'succeeded' } },
+  { id: 'sdr', type: 'graphNode', position: { x: 300, y: -200 }, data: { kind: 'agent-specialist', title: 'Inbound SDR', subtitle: 'specialist.tavus_sdr · A/B', status: 'succeeded' } },
   { id: 'gong', type: 'graphNode', position: { x: 0, y: 40 }, data: { kind: 'connector', title: 'Gong Sync', subtitle: 'Pulls call transcripts', status: 'succeeded' } },
   { id: 'prospect', type: 'graphNode', position: { x: 300, y: -60 }, data: { kind: 'collection', title: 'Prospect Calls', subtitle: 'raw/prospect-calls' } },
   { id: 'customer', type: 'graphNode', position: { x: 300, y: 160 }, data: { kind: 'collection', title: 'Customer Calls', subtitle: 'raw/calls · customer' } },

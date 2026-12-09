@@ -12,9 +12,9 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 |---|---|---|
 | **Context model** | Unified `contexts` tree (`node_kind`: `document` or `collection`, linked via `parent_context_id`) | One abstraction for raw streams (`raw/calls`), singleton living docs (`research/product-gaps`), and multi-doc collections (`product/prds` → child PRDs); separate concerns become separate contexts (no section-block CAS). |
 | **Graph-editor wiring** | Auto-provisioned `agents.output_context_id` (nullable for pure outbound sinks); edges bind by stable `source_context_id` FK | User drops nodes, connects inputs, writes prompts or attaches Python connectors — renaming nodes never breaks DAG edges. |
-| **Executors** | Unified `agents` / `agent_versions` supporting `executor_kind`: `llm`, `python_connector`, or `custom` | LLM agents, Python connectors (Gong/Salesforce/Jira), and interactive custom agents (e.g. Tavus Inbound SDR via `handler_ref`) share the same DAG, canvas, and lineage; credentials live behind `connector_connections.secret_ref` or platform env secrets outside versioned config. |
-| **Custom agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive custom agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
-| **Usage metering** | Append-only `usage_events` ledger shared by LLM runs and custom sessions | Tenant billing needs one place for `llm_*_tokens`, `video_seconds`, etc.; enforcement (`UsageMeter.check_allowance`) can stub while recording stays real. |
+| **Executors** | Unified `agents` / `agent_versions` supporting `executor_kind`: `llm`, `python_connector`, or `specialist` (`custom` reserved for future customer-built agents) | LLM agents, Python connectors (Gong/Salesforce/Jira), and interactive specialist agents (e.g. Tavus Inbound SDR via `handler_ref` `specialist.tavus_sdr`) share the same DAG, canvas, and lineage; credentials live behind `connector_connections.secret_ref` or platform env secrets outside versioned config. |
+| **Specialist agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive specialist agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
+| **Usage metering** | Append-only `usage_events` ledger shared by LLM runs and specialist sessions | Tenant billing needs one place for `llm_*_tokens`, `video_seconds`, etc.; enforcement (`UsageMeter.check_allowance`) can stub while recording stays real. |
 | **Canvas layout** | Separate `graph_node_positions` table | Moving boxes on the canvas persists layout without creating new `agent_versions` or triggering runs. |
 | **Versioning & lineage** | Append-only `context_versions` + normalized `version_sources` (no branching) | Full time-travel, diffs, blame, and replay in simple relational tables without reinventing Git branching/merging. |
 | **Blob storage** | Immutable `zstd`-compressed full snapshots in S3 keyed by `sha256` | O(1) reads, tiny cost for right-sized whole docs, keeps Postgres lean; `storage_mode` allows transparent background delta compaction later if needed. |
@@ -37,13 +37,13 @@ tenants
  │         ├── version_citations (source_version_id, chunk_id, quote)
  │         └── context_chunks (content, tsv, embedding, metadata)
  ├── agents (output_context_id ──► contexts.id [nullable], active_version_id)
- │    ├── agent_versions (executor_kind: llm|python_connector|custom, prompt/model OR handler_ref/config, trigger_policy)
+ │    ├── agent_versions (executor_kind: llm|python_connector|specialist, prompt/model OR handler_ref/config, trigger_policy)
  │    │    └── agent_version_sources (source_context_id, slot_name, metadata_filter, read_mode, triggers_run)
  │    ├── agent_dependencies (upstream_agent_id ──► downstream_agent_id)  [validated acyclic]
  │    ├── agent_runs (pending | running | succeeded | skipped_noop | failed | blocked_upstream)
- │    ├── agent_surfaces (public_key, allowed_origins)  [embed / public entrypoints for custom agents]
+ │    ├── agent_surfaces (public_key, allowed_origins)  [embed / public entrypoints for specialist agents]
  │    └── agent_sessions (variant_key, external_session_id, pinned_source_version_ids)
- ├── usage_events (provider, meter_kind, quantity, cost_usd, metadata)  [LLM + custom]
+ ├── usage_events (provider, meter_kind, quantity, cost_usd, metadata)  [LLM + specialist]
  ├── connector_connections (secret_ref ──► AWS Secrets Manager / platform env)
  │    ├── connector_cursors (polling checkpoints)
  │    └── external_object_links (context_id ◄──► external_system/external_id, last_synced_version_id)
@@ -114,7 +114,7 @@ create index contexts_tenant_metadata_gin_idx
   on contexts using gin (metadata jsonb_path_ops);
 
 -- ============================================================================
--- 3. Connector Connections, Agents (LLM, Python Connectors, Custom) & DAG Edges
+-- 3. Connector Connections, Agents (LLM, Python Connectors, Specialist) & DAG Edges
 -- ============================================================================
 
 -- Stores credential references (e.g. AWS Secrets Manager ARN), never raw secrets,
@@ -159,12 +159,12 @@ create table agent_versions (
   tenant_id uuid not null references tenants(id) on delete cascade,
   agent_id uuid not null references agents(id) on delete cascade,
   version_num integer not null check (version_num > 0),
-  executor_kind text not null default 'llm' check (executor_kind in ('llm', 'python_connector', 'custom')),
+  executor_kind text not null default 'llm' check (executor_kind in ('llm', 'python_connector', 'specialist')),
   -- LLM executor fields
   prompt text,
   model text,
-  -- Python connector / custom agent handler fields
-  handler_ref text, -- e.g. 'connectors.gong.sync_calls' or 'custom.tavus_sdr'
+  -- Python connector / specialist agent handler fields
+  handler_ref text, -- e.g. 'connectors.gong.sync_calls' or 'specialist.tavus_sdr'
   connection_id uuid references connector_connections(id) on delete restrict,
   config jsonb not null default '{}'::jsonb, -- non-secret config (filters, A/B variants, field mappings)
   trigger_mode text not null default 'reactive' check (trigger_mode in ('reactive', 'scheduled', 'webhook', 'manual')),
@@ -176,7 +176,7 @@ create table agent_versions (
   unique (tenant_id, agent_id, version_num),
   check (
     (executor_kind = 'llm' and prompt is not null and model is not null)
-    or (executor_kind in ('python_connector', 'custom') and handler_ref is not null)
+    or (executor_kind in ('python_connector', 'specialist') and handler_ref is not null)
   )
 );
 
@@ -199,7 +199,7 @@ create table agent_version_sources (
   tenant_id uuid not null references tenants(id) on delete cascade,
   agent_version_id uuid not null references agent_versions(id) on delete cascade,
   source_context_id uuid not null references contexts(id) on delete restrict,
-  slot_name text, -- named input role for custom/LLM agents, e.g. 'enablement_context'
+  slot_name text, -- named input role for specialist/LLM agents, e.g. 'enablement_context'
   metadata_filter jsonb not null default '{}'::jsonb, -- JSONB containment (@>) filter for collection children
   read_mode text not null default 'full_doc' check (read_mode in ('full_doc', 'retrieval')),
   triggers_run boolean not null default true, -- false for static refs / feedback-loop reads (e.g. SDR enablement)
@@ -287,7 +287,7 @@ create index agent_runs_blocked_by_idx
   on agent_runs (blocked_by_run_id)
   where blocked_by_run_id is not null;
 
--- Public embed / webhook entrypoints for interactive custom agents.
+-- Public embed / webhook entrypoints for interactive specialist agents.
 create table agent_surfaces (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
@@ -307,14 +307,14 @@ create index agent_surfaces_agent_idx
 create unique index agent_surfaces_public_key_idx
   on agent_surfaces (public_key);
 
--- Live interactive sessions for custom agents (e.g. Tavus conversations).
+-- Live interactive sessions for specialist agents (e.g. Tavus conversations).
 create table agent_sessions (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
   agent_id uuid not null references agents(id) on delete cascade,
   agent_version_id uuid not null references agent_versions(id),
   surface_id uuid references agent_surfaces(id) on delete set null,
-  variant_key text, -- e.g. 'A' | 'B' for A/B custom agents
+  variant_key text, -- e.g. 'A' | 'B' for A/B specialist agents
   external_session_id text, -- provider conversation/session id
   pinned_source_version_ids jsonb not null default '[]'::jsonb,
   status text not null default 'pending' check (
@@ -333,7 +333,7 @@ create unique index agent_sessions_external_idx
   on agent_sessions (tenant_id, external_session_id)
   where external_session_id is not null;
 
--- Unified usage ledger for LLM runs and custom sessions (billing / caps).
+-- Unified usage ledger for LLM runs and specialist sessions (billing / caps).
 create table usage_events (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,

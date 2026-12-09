@@ -105,12 +105,12 @@ create table agent_versions (
   tenant_id uuid not null references tenants(id) on delete cascade,
   agent_id uuid not null references agents(id) on delete cascade,
   version_num integer not null check (version_num > 0),
-  executor_kind text not null default 'llm' check (executor_kind in ('llm', 'python_connector', 'custom')),
+  executor_kind text not null default 'llm' check (executor_kind in ('llm', 'python_connector', 'specialist')),
   -- LLM executor fields
   prompt text,
   model text,
   -- Python connector / custom agent handler fields
-  handler_ref text, -- e.g. 'connectors.gong.sync_calls' or 'custom.tavus_sdr'
+  handler_ref text, -- e.g. 'connectors.gong.sync_calls' or 'specialist.tavus_sdr'
   connection_id uuid references connector_connections(id) on delete restrict,
   config jsonb not null default '{}'::jsonb, -- non-secret config (filters, A/B variants, field mappings)
   trigger_mode text not null default 'reactive' check (trigger_mode in ('reactive', 'scheduled', 'webhook', 'manual')),
@@ -122,7 +122,7 @@ create table agent_versions (
   unique (tenant_id, agent_id, version_num),
   check (
     (executor_kind = 'llm' and prompt is not null and model is not null)
-    or (executor_kind in ('python_connector', 'custom') and handler_ref is not null)
+    or (executor_kind in ('python_connector', 'specialist') and handler_ref is not null)
   )
 );
 

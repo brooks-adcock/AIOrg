@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from custom_agents.registry import load_builtin_handlers
+from specialist_agents.registry import load_builtin_handlers
 from handlers import embed, health
 
 

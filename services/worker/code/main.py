@@ -23,7 +23,7 @@ def claim_ready_runs(limit: int = 5) -> list[dict]:
 
 
 def handle_run(run: dict) -> None:
-    """Custom interactive agents are webhook-driven; batch LLM executor comes later."""
+    """Specialist interactive agents are webhook-driven; batch LLM executor comes later."""
     with db.connect(tenant_id=run["tenant_id"]) as conn:
         with conn.cursor() as cur:
             if not run.get("has_direct_change"):

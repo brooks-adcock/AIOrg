@@ -7,7 +7,7 @@ from aiorg import db
 from aiorg.metering import UsageEvent, usage_meter
 from aiorg.seed import TENANT_SLUG
 from aiorg.uuid7 import uuid7
-from custom_agents.tavus_sdr import _extract_duration_sec
+from specialist_agents.tavus_sdr import _extract_duration_sec
 
 
 def test_record_inserts_usage_event() -> None:

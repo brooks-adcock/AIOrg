@@ -5,14 +5,15 @@
 
 ## Context
 
-We need a first interactive custom agent: an Inbound SDR powered by Tavus.io. Prospects start a live video call from an embed on the marketing site; the SDR reads mocked enablement context, qualifies using a configurable methodology, and emits a transcript into a collection that feeds the existing DAG. This also forces the platform abstractions for many future custom agents (voice support, Slack bots, etc.) and for tenant usage metering/billing.
+We need a first interactive specialist agent: an Inbound SDR powered by Tavus.io. Prospects start a live video call from an embed on the marketing site; the SDR reads mocked enablement context, qualifies using a configurable methodology, and emits a transcript into a collection that feeds the existing DAG. This also forces the platform abstractions for many future specialist agents (voice support, Slack bots, etc.) and for tenant usage metering/billing.
 
 ## Decisions Made
 
-- Add `executor_kind = 'custom'` with `handler_ref` (first handler: `custom.tavus_sdr`) rather than a one-off Tavus table model.
+- Rename interactive executor kind from `custom` / "Custom Agent" to `specialist` / "Specialist Agent"; reserve `executor_kind = 'custom'` for future customer-built agents.
+- Add `executor_kind = 'specialist'` with `handler_ref` (first handler: `specialist.tavus_sdr`) rather than a one-off Tavus table model.
 - Keep Variant A and Variant B inside one node via `agent_versions.config.variants`; each variant's `prompt` doubles as methodology + conversational variation.
-- Add `agent_surfaces` (public embed keys) and `agent_sessions` (live interactive correlation) as shared custom-agent primitives.
-- Add append-only `usage_events` shared by LLM runs and custom sessions; stub `UsageMeter.check_allowance` to always allow for now.
+- Add `agent_surfaces` (public embed keys) and `agent_sessions` (live interactive correlation) as shared specialist-agent primitives.
+- Add append-only `usage_events` shared by LLM runs and specialist sessions; stub `UsageMeter.check_allowance` to always allow for now.
 - Platform-managed Tavus API key via Dashlane `dl://` refs in `devops/<env>/.env` (BYOK later via `connector_connections`).
 - Wire enablement -> SDR with `triggers_run = false` so feedback loops stay acyclic in `agent_dependencies`.
 - Support production Tavus webhooks plus a local-dev `POST /v1/embed/sessions/{id}/complete` poll fallback.
@@ -40,11 +41,11 @@ We need a first interactive custom agent: an Inbound SDR powered by Tavus.io. Pr
 | Tavus credentials | Platform key in Dashlane; `dl://` in devops env files |
 | Usage / billing | Unified `usage_events` ledger; enforcement stubbed |
 | Methodology | Configurable; always ship A and B variants per tenant; prompt carries methodology + variation |
-| A/B shape | Same custom node, not two canvas nodes |
+| A/B shape | Same specialist node (`agent-specialist`), not two canvas nodes |
 
 ## References
 
-- Plan: Custom Tavus SDR Node (session plan, 2026-12-09)
+- Plan: Tavus SDR Specialist Node (session plan, 2026-12-09)
 - `docs/architecture/data_architecture.md`
 - `docs/architecture/early_architecture.md`
 - `docs/prd/early_thoughts.md`

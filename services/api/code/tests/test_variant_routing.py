@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from custom_agents.tavus_sdr import _select_variant
+from specialist_agents.tavus_sdr import _select_variant
 from handlers.embed import SdrAgentConfig
 
 

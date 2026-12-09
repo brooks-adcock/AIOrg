@@ -116,23 +116,26 @@ if [[ "$is_any_dashlane" -eq 1 ]]; then
         exit 1
     fi
 
+    # Prefer `dcli read` over `dcli exec -- bash -c …`. Current dcli wraps the
+    # latter in `sh -c` without quoting, which breaks multi-statement scripts.
     index=0
     while [[ "$index" -lt "${#keys[@]}" ]]; do
-        export "${keys[$index]}"="${values[$index]}"
+        value="${values[$index]}"
+        if isDashlaneValue "$value"; then
+            if ! resolved="$(dcli read "$value")"; then
+                echo "Failed to resolve Dashlane reference for ${keys[$index]}: $value" >&2
+                exit 1
+            fi
+            # Trim trailing whitespace/newlines from dcli output.
+            resolved="${resolved%"${resolved##*[![:space:]]}"}"
+            if [[ -z "$resolved" || "$resolved" == dl://* ]]; then
+                echo "Dashlane reference unresolved for ${keys[$index]}: $value" >&2
+                exit 1
+            fi
+            values[$index]="$resolved"
+        fi
         index=$((index + 1))
     done
-
-    keys_word_list="${keys[*]}"
-
-    printer_script="for key in $keys_word_list; do val=\"\${!key}\"; case \"\$val\" in dl://*) exit 1;; esac; printf 'export %s=%q\n' \"\$key\" \"\$val\"; done"
-
-    resolved_exports=""
-    if ! resolved_exports="$(dcli exec -- bash -c "$printer_script")"; then
-        exit 1
-    fi
-
-    printf '%s' "$resolved_exports"
-    exit 0
 fi
 
 index=0

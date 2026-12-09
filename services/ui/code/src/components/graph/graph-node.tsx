@@ -11,7 +11,7 @@ const KIND_ICON: Record<NodeKind, LucideIcon> = {
   document: FileTextIcon,
   collection: LayersIcon,
   'agent-llm': BotIcon,
-  'agent-custom': SparklesIcon,
+  'agent-specialist': SparklesIcon,
   connector: PlugIcon,
 }
 
