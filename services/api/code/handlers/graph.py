@@ -55,7 +55,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             cur.execute(
                 """
                 select c.id, c.node_kind, c.title, c.path, c.metadata, c.schema_ref,
-                       p.x, p.y
+                       c.department, p.x, p.y
                 from contexts c
                 left join graph_node_positions p
                   on p.tenant_id = c.tenant_id
@@ -74,7 +74,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
 
             cur.execute(
                 """
-                select a.id, a.slug, a.name, a.output_context_id, a.is_enabled,
+                select a.id, a.slug, a.name, a.department, a.output_context_id, a.is_enabled,
                        av.executor_kind, av.handler_ref, av.config,
                        p.x, p.y
                 from agents a
@@ -125,6 +125,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             "kind": row["node_kind"],
             "title": row["title"],
             "subtitle": metadata.get("canvas_subtitle") or row["path"],
+            "department": row["department"],
             "x": float(row["x"] if row["x"] is not None else 0),
             "y": float(row["y"] if row["y"] is not None else 0),
         }
@@ -143,6 +144,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             "slug": row["slug"],
             "title": row["name"],
             "subtitle": config.get("canvas_subtitle") or row["handler_ref"] or row["slug"],
+            "department": row["department"],
             "x": float(row["x"] if row["x"] is not None else 0),
             "y": float(row["y"] if row["y"] is not None else 0),
         }

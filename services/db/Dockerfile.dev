@@ -5,3 +5,4 @@ COPY migrations/002_rls_lookups.sql /docker-entrypoint-initdb.d/002_rls_lookups.
 COPY migrations/003_graph_edge_routes.sql /docker-entrypoint-initdb.d/003_graph_edge_routes.sql
 COPY migrations/004_guidance_node_kind.sql /docker-entrypoint-initdb.d/004_guidance_node_kind.sql
 COPY migrations/005_crm_specialist_contexts.sql /docker-entrypoint-initdb.d/005_crm_specialist_contexts.sql
+COPY migrations/006_context_department.sql /docker-entrypoint-initdb.d/006_context_department.sql

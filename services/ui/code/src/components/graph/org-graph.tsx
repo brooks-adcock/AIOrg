@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   addEdge,
@@ -20,8 +20,14 @@ import { BroomSparklesIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import '@xyflow/react/dist/style.css'
 
+import {
+  DepartmentLanes,
+  laneDepartmentKey,
+  type LaneBoundaryDragContext,
+  type LaneExtra,
+} from '@/components/graph/department-lanes'
 import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node'
-import { layoutGraph } from '@/components/graph/layout-graph'
+import { GRID, LANE_GAP, layoutGraph } from '@/components/graph/layout-graph'
 import {
   RoutedStepEdge,
   type EdgeSlot,
@@ -56,6 +62,7 @@ type GraphApiNode = {
   subtitle?: string
   status?: RunStatus
   schema_ref?: string | null
+  department?: string
   x: number
   y: number
 }
@@ -92,6 +99,7 @@ function toFlowNodes(nodes: GraphApiNode[]): GraphFlowNode[] {
       subtitle: node.subtitle,
       status: node.status,
       schemaRef: node.schema_ref ?? undefined,
+      department: node.department,
       nodeType: node.node_type,
       slug: node.slug,
     },
@@ -119,6 +127,145 @@ function toFlowEdges(
   }))
 }
 
+const LANE_EXTRA_STORAGE_KEY = 'aiorg:lane-extra:default'
+
+function loadLaneExtra(): LaneExtra {
+  try {
+    const raw = window.localStorage.getItem(LANE_EXTRA_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object') return {}
+    const result: LaneExtra = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== 'object') continue
+      const entry = value as { top?: unknown; bottom?: unknown }
+      const top = typeof entry.top === 'number' && Number.isFinite(entry.top) && entry.top > 0 ? entry.top : 0
+      const bottom =
+        typeof entry.bottom === 'number' && Number.isFinite(entry.bottom) && entry.bottom > 0 ? entry.bottom : 0
+      if (top > 0 || bottom > 0) result[key] = { top, bottom }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+function saveLaneExtra(extra: LaneExtra) {
+  try {
+    const cleaned: LaneExtra = {}
+    for (const [key, value] of Object.entries(extra)) {
+      const top = Math.max(0, value.top ?? 0)
+      const bottom = Math.max(0, value.bottom ?? 0)
+      if (top > 0 || bottom > 0) cleaned[key] = { top, bottom }
+    }
+    if (Object.keys(cleaned).length === 0) {
+      window.localStorage.removeItem(LANE_EXTRA_STORAGE_KEY)
+    } else {
+      window.localStorage.setItem(LANE_EXTRA_STORAGE_KEY, JSON.stringify(cleaned))
+    }
+  } catch {
+    // Ignore storage errors (private browsing / quota).
+  }
+}
+
+type BoundaryDragSnapshot = {
+  nodes: GraphFlowNode[]
+  edges: RoutedStepFlowEdge[]
+  laneExtra: LaneExtra
+}
+
+function computeBoundaryDrag(
+  snapshot: BoundaryDragSnapshot,
+  ctx: LaneBoundaryDragContext,
+  rawDeltaY: number,
+) {
+  const snappedDy = Math.round(rawDeltaY / GRID) * GRID
+  const lane = ctx.lanes[ctx.laneIndex]
+  if (!lane) {
+    return {
+      appliedDy: 0,
+      nodes: snapshot.nodes,
+      edges: snapshot.edges,
+      laneExtra: snapshot.laneExtra,
+      shiftedNodeIds: new Set<string>(),
+      shiftedEdgePairs: new Set<string>(),
+    }
+  }
+
+  let appliedDy = 0
+  let shiftedLanes = new Set<string>()
+  const nextExtra: LaneExtra = { ...snapshot.laneExtra }
+  const currentLaneExtra = snapshot.laneExtra[ctx.laneId] ?? {}
+
+  if (ctx.edge === 'bottom') {
+    const startBottom = lane.y + lane.height
+    const startExtraBottom = Math.max(0, startBottom - lane.contentBottom)
+    const nextLane = ctx.lanes[ctx.laneIndex + 1]
+    const gapPull = nextLane
+      ? Math.ceil((lane.contentBottom + LANE_GAP - nextLane.y) / GRID) * GRID
+      : 0
+    const minDy = Math.min(-startExtraBottom, gapPull)
+    appliedDy = Math.max(minDy, snappedDy)
+    const nextBottomExtra = Math.max(0, startExtraBottom + appliedDy)
+    nextExtra[ctx.laneId] = { ...currentLaneExtra, bottom: nextBottomExtra }
+    shiftedLanes = new Set(ctx.lanes.slice(ctx.laneIndex + 1).map((item) => item.id))
+  } else {
+    const startTop = lane.y
+    const startExtraTop = Math.max(0, lane.contentTop - startTop)
+    const prevLane = ctx.lanes[ctx.laneIndex - 1]
+    const prevBottom = prevLane ? prevLane.y + prevLane.height : null
+    const gapPull =
+      prevBottom !== null
+        ? Math.floor((lane.contentTop - LANE_GAP - prevBottom) / GRID) * GRID
+        : 0
+    const maxDy = Math.max(startExtraTop, gapPull)
+    appliedDy = Math.min(maxDy, snappedDy)
+    const nextTopExtra = Math.max(0, startExtraTop - appliedDy)
+    nextExtra[ctx.laneId] = { ...currentLaneExtra, top: nextTopExtra }
+    shiftedLanes = new Set(ctx.lanes.slice(0, ctx.laneIndex).map((item) => item.id))
+  }
+
+  const shiftedNodeIds = new Set<string>()
+  const nextNodes =
+    appliedDy === 0 || shiftedLanes.size === 0
+      ? snapshot.nodes
+      : snapshot.nodes.map((node) => {
+          if (!shiftedLanes.has(laneDepartmentKey(node))) return node
+          shiftedNodeIds.add(node.id)
+          return {
+            ...node,
+            position: { x: node.position.x, y: node.position.y + appliedDy },
+          }
+        })
+
+  const shiftedEdgePairs = new Set<string>()
+  const nextEdges =
+    appliedDy === 0 || shiftedNodeIds.size === 0
+      ? snapshot.edges
+      : snapshot.edges.map((edge) => {
+          const pts = edge.data?.points
+          if (!pts?.length) return edge
+          if (!shiftedNodeIds.has(edge.source) || !shiftedNodeIds.has(edge.target)) return edge
+          shiftedEdgePairs.add(`${edge.source}:${edge.target}`)
+          return {
+            ...edge,
+            data: {
+              ...edge.data,
+              points: pts.map((point) => ({ x: point.x, y: point.y + appliedDy })),
+            },
+          }
+        })
+
+  return {
+    appliedDy,
+    nodes: nextNodes,
+    edges: nextEdges,
+    laneExtra: nextExtra,
+    shiftedNodeIds,
+    shiftedEdgePairs,
+  }
+}
+
 /**
  * Starter org graph loaded from the tenant database.
  * Custom node type, token colors, left→right DAG flow, Background/Controls/MiniMap chrome.
@@ -128,8 +275,10 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
   const graphQuery = useQuery({ queryKey: ['graph'], queryFn: loadGraph })
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<RoutedStepFlowEdge>([])
+  const [laneExtra, setLaneExtra] = useState<LaneExtra>(() => loadLaneExtra())
   const [layingOut, setLayingOut] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const boundaryDragRef = useRef<BoundaryDragSnapshot | null>(null)
   const { fitView, getNodes } = useReactFlow<GraphFlowNode>()
 
   const onRouteCommit = useCallback(
@@ -210,6 +359,103 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
     [queryClient],
   )
 
+  const onBoundaryDragStart = useCallback(() => {
+    boundaryDragRef.current = {
+      nodes,
+      edges,
+      laneExtra,
+    }
+  }, [edges, laneExtra, nodes])
+
+  const onBoundaryDrag = useCallback(
+    (ctx: LaneBoundaryDragContext, deltaY: number) => {
+      const snapshot = boundaryDragRef.current
+      if (!snapshot) return
+      const result = computeBoundaryDrag(snapshot, ctx, deltaY)
+      setNodes(result.nodes)
+      setEdges(result.edges)
+      setLaneExtra(result.laneExtra)
+    },
+    [setEdges, setNodes],
+  )
+
+  const onBoundaryDragEnd = useCallback(
+    (ctx: LaneBoundaryDragContext, deltaY: number) => {
+      const snapshot = boundaryDragRef.current
+      boundaryDragRef.current = null
+      if (!snapshot) return
+
+      const result = computeBoundaryDrag(snapshot, ctx, deltaY)
+      setNodes(result.nodes)
+      setEdges(result.edges)
+      setLaneExtra(result.laneExtra)
+      saveLaneExtra(result.laneExtra)
+
+      if (result.appliedDy === 0 || result.shiftedNodeIds.size === 0) return
+
+      const positions = result.nodes.flatMap((node) => {
+        if (!result.shiftedNodeIds.has(node.id)) return []
+        const nodeType = node.data.nodeType
+        if (nodeType !== 'context' && nodeType !== 'agent') return []
+        return [{ node_type: nodeType, node_id: node.id, x: node.position.x, y: node.position.y }]
+      })
+      const routes = result.edges.flatMap((edge) => {
+        if (!result.shiftedEdgePairs.has(`${edge.source}:${edge.target}`)) return []
+        return [{ source: edge.source, target: edge.target, points: edge.data?.points ?? [] }]
+      })
+
+      void Promise.all([
+        positions.length
+          ? fetch(`${apiBase}/v1/graph/positions`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ positions }),
+            })
+          : Promise.resolve(null),
+        routes.length
+          ? fetch(`${apiBase}/v1/graph/routes`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ routes }),
+            })
+          : Promise.resolve(null),
+      ])
+        .then(([positionsRes, routesRes]) => {
+          if ((positionsRes && !positionsRes.ok) || (routesRes && !routesRes.ok)) {
+            toast.error('Lane resized, but saving positions failed')
+            return
+          }
+          queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+            if (!current) return current
+            const byId = new Map(
+              result.nodes
+                .filter((node) => result.shiftedNodeIds.has(node.id))
+                .map((node) => [node.id, node.position]),
+            )
+            const byPair = new Map(
+              result.edges
+                .filter((edge) => result.shiftedEdgePairs.has(`${edge.source}:${edge.target}`))
+                .map((edge) => [`${edge.source}:${edge.target}`, edge.data?.points ?? []]),
+            )
+            return {
+              nodes: current.nodes.map((node) => {
+                const pos = byId.get(node.id)
+                return pos ? { ...node, x: pos.x, y: pos.y } : node
+              }),
+              edges: current.edges.map((edge) => {
+                const pts = byPair.get(`${edge.source}:${edge.target}`)
+                return pts ? { ...edge, points: pts } : edge
+              }),
+            }
+          })
+        })
+        .catch(() => {
+          toast.error('Lane resized, but saving positions failed')
+        })
+    },
+    [queryClient, setEdges, setNodes],
+  )
+
   const onFengShui = useCallback(async () => {
     if (layingOut || nodes.length === 0) return
     setLayingOut(true)
@@ -222,6 +468,8 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
       const laidOut = await layoutGraph(sourceNodes, edges)
       setNodes(laidOut.nodes)
       setEdges(laidOut.edges)
+      setLaneExtra({})
+      saveLaneExtra({})
 
       const positions = laidOut.nodes.flatMap((node) => {
         const nodeType = node.data.nodeType
@@ -370,6 +618,13 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
       proOptions={{ hideAttribution: true }}
       className="bg-canvas"
     >
+      <DepartmentLanes
+        nodes={nodes}
+        laneExtra={laneExtra}
+        onBoundaryDragStart={onBoundaryDragStart}
+        onBoundaryDrag={onBoundaryDrag}
+        onBoundaryDragEnd={onBoundaryDragEnd}
+      />
       <Panel position="top-right" className="mt-3 mr-3">
         <Button
           type="button"
@@ -397,7 +652,7 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
         <DialogHeader>
           <DialogTitle>Auto-arrange the graph?</DialogTitle>
           <DialogDescription>
-            This repositions every node and reroutes its connectors, replacing the current layout.
+            This repositions every node into department lanes and resets connector routes, replacing the current layout.
             It can&rsquo;t be undone.
           </DialogDescription>
         </DialogHeader>

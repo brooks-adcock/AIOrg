@@ -306,8 +306,8 @@ def ensure_crm_collections(conn, tenant_id: UUID) -> dict[str, UUID]:
                 """
                 insert into contexts (
                   id, tenant_id, node_kind, path, title, index_for_retrieval,
-                  metadata, schema_ref
-                ) values (%s, %s, 'collection', %s, %s, false, %s, %s)
+                  metadata, schema_ref, department
+                ) values (%s, %s, 'collection', %s, %s, false, %s, %s, %s)
                 """,
                 (
                     context_id,
@@ -316,6 +316,7 @@ def ensure_crm_collections(conn, tenant_id: UUID) -> dict[str, UUID]:
                     title,
                     db.jsonb(metadata),
                     schema_ref,
+                    "sales",
                 ),
             )
             out[key] = context_id

@@ -159,7 +159,7 @@ def create_collection_child_document(
     with conn.cursor() as cur:
         cur.execute(
             """
-            select id, node_kind from contexts
+            select id, node_kind, department from contexts
             where tenant_id = %s and id = %s
             for update
             """,
@@ -174,8 +174,8 @@ def create_collection_child_document(
             """
             insert into contexts (
               id, tenant_id, parent_context_id, node_kind, path, title,
-              index_for_retrieval, metadata, schema_ref
-            ) values (%s, %s, %s, 'document', %s, %s, %s, %s, %s)
+              index_for_retrieval, metadata, schema_ref, department
+            ) values (%s, %s, %s, 'document', %s, %s, %s, %s, %s, %s)
             """,
             (
                 context_id,
@@ -186,6 +186,7 @@ def create_collection_child_document(
                 index_for_retrieval,
                 db.jsonb(metadata or {}),
                 schema_ref,
+                parent["department"] or "unassigned",
             ),
         )
 

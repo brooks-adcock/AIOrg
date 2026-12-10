@@ -77,6 +77,10 @@
   /* Canvas surface for the graph editor */
   --canvas: oklch(0.985 0 0);
   --canvas-grid: oklch(0.9 0 0);
+
+  --lane-band-a: oklch(0.95 0.004 265 / 55%);
+  --lane-band-b: oklch(0.915 0.006 265 / 45%);
+  --lane-border: oklch(0.86 0.005 265 / 70%);
 }
 
 .dark {
@@ -133,6 +137,10 @@
 
   --canvas: oklch(0.14 0.004 265);
   --canvas-grid: oklch(0.28 0.004 265);
+
+  --lane-band-a: oklch(0.22 0.006 265 / 55%);
+  --lane-band-b: oklch(0.175 0.006 265 / 45%);
+  --lane-border: oklch(1 0 0 / 12%);
 }
 
 @theme inline {
@@ -185,6 +193,10 @@
   --color-canvas: var(--canvas);
   --color-canvas-grid: var(--canvas-grid);
 
+  --color-lane-band-a: var(--lane-band-a);
+  --color-lane-band-b: var(--lane-band-b);
+  --color-lane-border: var(--lane-border);
+
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -205,6 +217,19 @@
 }
 
 .react-flow__edge-routedStep .react-flow__edge-interaction {
+  pointer-events: none;
+}
+
+.react-flow__edge-routedStep .react-flow__edge-path {
+  transition: stroke 120ms ease, stroke-width 120ms ease;
+}
+
+.react-flow__edges > svg:has([data-edge-active="true"]) {
+  z-index: 1000 !important;
+}
+
+.react-flow__viewport-portal {
+  z-index: -1;
   pointer-events: none;
 }
 

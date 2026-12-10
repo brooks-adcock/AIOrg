@@ -145,6 +145,51 @@ def test_graph_seed_and_positions_persist() -> None:
     escalation_router = next(node for node in graph["nodes"] if node["title"] == "Escalation Router")
     assert escalation_router["kind"] == "agent-llm"
 
+    assert all(node.get("department") for node in graph["nodes"])
+    assert all(node["department"] != "unassigned" for node in graph["nodes"])
+    expected_departments = {
+        ("Inbound SDR", None): "sales",
+        ("Gong Sync", None): "sales",
+        ("Account & Prospect Conversations", None): "sales",
+        ("SDR Enablement", "document"): "sales",
+        ("SDR Enablement", "agent-llm"): "sales",
+        ("Accounts", None): "sales",
+        ("Opportunities", None): "sales",
+        ("Pricing & Packaging", None): "sales",
+        ("Competitive Researcher", None): "marketing",
+        ("Competitive Intelligence", None): "marketing",
+        ("Objection Handling", None): "marketing",
+        ("Battlecards", None): "marketing",
+        ("Positioning & Tone", None): "marketing",
+        ("Product Researcher", None): "product",
+        ("Product Gaps", None): "product",
+        ("PRDs", None): "product",
+        ("Product Documentation", None): "product",
+        ("Product Strategy", None): "product",
+        ("CX Evangelist", None): "cx",
+        ("CX Pain Points", None): "cx",
+        ("Customer Issues", None): "cx",
+        ("Escalations", None): "cx",
+        ("Support Agent", None): "cx",
+        ("Bug Triage", None): "engineering",
+        ("Bugs", None): "engineering",
+        ("Stories", None): "engineering",
+        ("Architecture Standards", None): "engineering",
+        ("Release Notes", "collection"): "engineering",
+        ("Release Notes", "agent-llm"): "engineering",
+        ("Meeting Transcripts", None): "operations",
+        ("Agent Supervisor", None): "operations",
+        ("Zoom Sync", None): "operations",
+    }
+    for (title, kind), department in expected_departments.items():
+        matches = [
+            node
+            for node in graph["nodes"]
+            if node["title"] == title and (kind is None or node["kind"] == kind)
+        ]
+        assert len(matches) == 1, title
+        assert matches[0]["department"] == department, title
+
     by_title = {}
     for node in graph["nodes"]:
         by_title.setdefault(node["title"], []).append(node)
@@ -198,7 +243,13 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Opportunities"), node_id("Salesforce Opportunity Updater")) in edges
     assert (node_id("Salesforce Account Updater"), node_id("Salesforce")) in edges
     assert (node_id("Salesforce Opportunity Updater"), node_id("Salesforce")) in edges
-    assert (node_id("Salesforce"), node_id("Salesforce Sync")) in edges
+    assert (node_id("Salesforce"), node_id("Salesforce Sync")) not in edges
+    assert (node_id("Salesforce Sync"), node_id("Salesforce")) not in edges
+    connector_ids = {node["id"] for node in graph["nodes"] if node["kind"] == "connector"}
+    assert not any(
+        edge["source"] in connector_ids and edge["target"] in connector_ids
+        for edge in graph["edges"]
+    )
     assert (node_id("Salesforce Sync"), node_id("Accounts")) in edges
     assert (node_id("Salesforce Sync"), node_id("Opportunities")) in edges
     assert (node_id("Meeting Transcripts"), node_id("Agent Supervisor")) in edges

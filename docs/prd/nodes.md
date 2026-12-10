@@ -32,10 +32,6 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Responsibility:** Ingest external prospect and customer call transcripts from Gong into the shared conversation corpus.
 - **Inputs → Output:** Gong → `Account & Prospect Conversations`.
 
-### Zoom Sync (`python_connector` — Starter)
-- **Responsibility:** Ingest internal meeting transcripts from Zoom.
-- **Inputs → Output:** Zoom → `Meeting Transcripts`.
-
 ### SDR Enablement (`llm` — Starter)
 - **Responsibility:** Keep inbound SDR talking points, product facts, pricing, and objection guidance current as product docs and messaging evolve.
 - **Inputs → Output:** `Product Documentation`, `Positioning & Tone`, `Objection Handling`, `Pricing & Packaging` → `SDR Enablement`.
@@ -56,11 +52,11 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ### Salesforce (`python_connector` — Starter)
 - **Responsibility:** Provide authenticated boundary/MCP access to Salesforce for inbound sync and outbound updates.
-- **Inputs → Output:** Bidirectional boundary used by `Salesforce Sync`, `Salesforce Account Updater`, and `Salesforce Opportunity Updater`.
+- **Inputs → Output:** Outbound boundary used by `Salesforce Account Updater` and `Salesforce Opportunity Updater`.
 
 ### Salesforce Sync (`python_connector` — Starter)
 - **Responsibility:** Pull authoritative commercial account and opportunity fields from Salesforce into AIOrg CRM specialist contexts without overwriting AIOrg operational narrative.
-- **Inputs → Output:** `Salesforce` → `Accounts`, `Opportunities`.
+- **Inputs → Output:** Salesforce → `Accounts`, `Opportunities`.
 
 ### Salesforce Account Updater (`llm` — Starter)
 - **Responsibility:** Mirror AIOrg-owned operational account context back into Salesforce while avoiding sync loops on commercial-only commits.
@@ -194,6 +190,10 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 ---
 
 ## Operations
+
+### Zoom Sync (`python_connector` — Starter)
+- **Responsibility:** Ingest internal meeting transcripts from Zoom.
+- **Inputs → Output:** Zoom → `Meeting Transcripts`.
 
 ### Agent Supervisor (`specialist` — Starter)
 - **Responsibility:** Review internal meeting transcripts and flag drift from company direction or strategy for human attention.

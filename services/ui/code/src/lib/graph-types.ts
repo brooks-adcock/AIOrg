@@ -61,11 +61,80 @@ export const STATUS_DOT: Record<RunStatus, string> = {
   blocked: 'bg-status-blocked',
 }
 
+export const DEPARTMENT_ORDER = [
+  'sales',
+  'marketing',
+  'cx',
+  'product',
+  'engineering',
+  'operations',
+] as const
+
+export const DEPARTMENT_LABEL: Record<string, string> = {
+  sales: 'Sales',
+  marketing: 'Marketing',
+  cx: 'CX',
+  product: 'Product',
+  engineering: 'Engineering',
+  operations: 'Operations',
+  unassigned: 'Unassigned',
+}
+
+const DEPARTMENT_ORDER_INDEX = new Map<string, number>(
+  DEPARTMENT_ORDER.map((key, index) => [key, index]),
+)
+
+export function departmentLabel(department?: string): string {
+  if (department === undefined || department.trim() === '') {
+    return 'Unassigned'
+  }
+  const key = department.trim().toLowerCase()
+  if (key in DEPARTMENT_LABEL) {
+    return DEPARTMENT_LABEL[key]
+  }
+  const titled = department
+    .trim()
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ')
+  return titled || 'Unassigned'
+}
+
+export function sortDepartments(departments: Iterable<string>): string[] {
+  const unique = [...new Set(departments)]
+  const rest = unique.filter((d) => d !== 'unassigned')
+  const hasUnassigned = unique.includes('unassigned')
+
+  rest.sort((a, b) => {
+    const ia = DEPARTMENT_ORDER_INDEX.get(a)
+    const ib = DEPARTMENT_ORDER_INDEX.get(b)
+    const aKnown = ia !== undefined
+    const bKnown = ib !== undefined
+    if (aKnown && bKnown) {
+      return ia - ib
+    }
+    if (aKnown) {
+      return -1
+    }
+    if (bKnown) {
+      return 1
+    }
+    return a.localeCompare(b)
+  })
+
+  if (hasUnassigned) {
+    rest.push('unassigned')
+  }
+  return rest
+}
+
 export interface GraphNodeData {
   kind: NodeKind
   title: string
   subtitle?: string
   status?: RunStatus
   schemaRef?: string
+  department?: string
   [key: string]: unknown
 }

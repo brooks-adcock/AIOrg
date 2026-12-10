@@ -31,7 +31,7 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 ```
 tenants
  ├── blobs (tenant_id, sha256) ──────────────────────────► S3: <tenant_id>/blobs/<sha256>.zst
- ├── contexts (node_kind: document|collection|guidance, parent_context_id, current_version_id, schema_ref, index_for_retrieval)
+ ├── contexts (node_kind: document|collection|guidance, parent_context_id, current_version_id, schema_ref, department, index_for_retrieval)
  │    ├── context_versions (version_num, blob_sha256, actor, run_id, change_summary, reviewed_at)
  │    ├── crm_accounts | crm_opportunities | crm_contacts (context_id PK/FK, tenant-scoped projections)
  │    └── context_entity_links (source_context_id → account/opportunity context for revenue rollups)
@@ -98,6 +98,7 @@ create table contexts (
   node_kind text not null check (node_kind in ('document', 'collection', 'guidance')),
   path text not null, -- human-readable slug/path, e.g. 'raw/calls', 'research/product-gaps', 'product/prds/billing'
   title text not null,
+  department text not null default 'unassigned', -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx', 'operations'
   index_for_retrieval boolean not null default false,
   metadata jsonb not null default '{}'::jsonb, -- e.g. {"call_type": "prospect", "account": "acme", "source": "gong"}
   schema_ref text, -- e.g. 'specialist.crm_account'; null for generic contexts
@@ -224,7 +225,7 @@ create table agents (
   tenant_id uuid not null references tenants(id) on delete cascade,
   slug text not null, -- e.g. 'gong-sync', 'product-researcher', 'jira-story-writer'
   name text not null,
-  department text not null, -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx'
+  department text not null, -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx', 'operations'
   -- Auto-provisioned for LLM agents and inbound connectors ('document' or 'collection').
   -- Nullable for pure outbound sink connectors (e.g. push to Salesforce/Jira).
   output_context_id uuid references contexts(id),

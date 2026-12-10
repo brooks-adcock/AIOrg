@@ -270,15 +270,42 @@ export function RoutedStepEdge({
 
   const hasCustomRoute = stored.length > 0
   const resetAnchor = midpoint(corners)
+  const activeMarkerId = `edge-arrow-active-${id}`
+  const edgeStyle = showHandles
+    ? { ...style, stroke: 'var(--primary)', strokeWidth: 2.5 }
+    : style
 
   return (
     <>
+      {showHandles && markerEnd ? (
+        <defs>
+          <marker
+            id={activeMarkerId}
+            className="react-flow__arrowhead"
+            markerWidth={16}
+            markerHeight={16}
+            viewBox="-10 -10 20 20"
+            markerUnits="strokeWidth"
+            orient="auto-start-reverse"
+            refX={0}
+            refY={0}
+          >
+            <polyline
+              className="arrowclosed"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              points="-5,-4 0,0 -5,4 -5,-4"
+              style={{ strokeWidth: 1, stroke: 'var(--primary)', fill: 'var(--primary)' }}
+            />
+          </marker>
+        </defs>
+      ) : null}
       <BaseEdge
         id={id}
         path={path}
-        markerEnd={markerEnd}
+        markerEnd={showHandles && markerEnd ? `url(#${activeMarkerId})` : markerEnd}
         markerStart={markerStart}
-        style={style}
+        style={edgeStyle}
         interactionWidth={interactionWidth}
       />
       <path
@@ -286,6 +313,7 @@ export function RoutedStepEdge({
         fill="none"
         stroke="transparent"
         strokeWidth={18}
+        data-edge-active={showHandles ? 'true' : undefined}
         className="nodrag nopan"
         style={{ pointerEvents: 'stroke' }}
         onMouseEnter={reveal}
@@ -302,7 +330,7 @@ export function RoutedStepEdge({
                 aria-label="Adjust connector"
                 data-segment={segment.index}
                 data-axis={segment.horizontal ? 'horizontal' : 'vertical'}
-                className="nodrag nopan absolute size-2.5 rounded-full border border-background bg-muted-foreground"
+                className="nodrag nopan absolute size-2.5 rounded-full border border-background bg-primary"
                 style={{
                   transform: `translate(-50%, -50%) translate(${segment.x}px, ${segment.y}px)`,
                   pointerEvents: 'all',

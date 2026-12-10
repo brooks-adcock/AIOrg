@@ -22,6 +22,36 @@ ENABLEMENT_PATH = "sales/sdr-enablement"
 PROSPECT_CALLS_PATH = "raw/prospect-calls"
 SDR_AGENT_SLUG = "inbound-sdr"
 
+# Home department for each starter-graph context path. Collection children inherit this.
+CONTEXT_DEPARTMENT_BY_PATH = {
+    "sales/sdr-enablement": "sales",
+    "raw/prospect-calls": "sales",
+    "research/product-gaps": "product",
+    "research/cx-pains": "cx",
+    "product/prds": "product",
+    "raw/customer-issues": "cx",
+    "research/competitive-intelligence": "marketing",
+    "raw/meeting-transcripts": "operations",
+    "engineering/architecture-standards": "engineering",
+    "engineering/stories": "engineering",
+    "product/documentation": "product",
+    "engineering/release-notes": "engineering",
+    "product/strategy": "product",
+    "product/positioning-tone": "marketing",
+    "sales/account-manager-guidance": "sales",
+    "sales/ae-enablement": "sales",
+    "sales/closed-won-handoffs": "sales",
+    "sales/account-actions": "sales",
+    "marketing/objection-handling": "marketing",
+    "marketing/battlecards": "marketing",
+    "sales/pricing-packaging": "sales",
+    "cx/escalations": "cx",
+    "engineering/bugs": "engineering",
+    "crm/accounts": "sales",
+    "crm/opportunities": "sales",
+    "crm/contacts": "sales",
+}
+
 ENABLEMENT_MARKDOWN = """# SDR Enablement Context (mock)
 
 ## Product
@@ -157,8 +187,8 @@ def _ensure_enablement(conn, tenant_id: UUID) -> UUID:
         cur.execute(
             """
             insert into contexts (
-              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata
-            ) values (%s, %s, 'document', %s, %s, false, %s)
+              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata, department
+            ) values (%s, %s, 'document', %s, %s, false, %s, %s)
             """,
             (
                 context_id,
@@ -166,6 +196,7 @@ def _ensure_enablement(conn, tenant_id: UUID) -> UUID:
                 ENABLEMENT_PATH,
                 "SDR Enablement Context",
                 db.jsonb({"kind": "enablement", "mocked": True}),
+                CONTEXT_DEPARTMENT_BY_PATH[ENABLEMENT_PATH],
             ),
         )
     commit.commit_document(
@@ -194,8 +225,8 @@ def _ensure_collection(conn, tenant_id: UUID) -> UUID:
         cur.execute(
             """
             insert into contexts (
-              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata
-            ) values (%s, %s, 'collection', %s, %s, true, %s)
+              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata, department
+            ) values (%s, %s, 'collection', %s, %s, true, %s, %s)
             """,
             (
                 context_id,
@@ -203,6 +234,7 @@ def _ensure_collection(conn, tenant_id: UUID) -> UUID:
                 PROSPECT_CALLS_PATH,
                 "Prospect Calls",
                 db.jsonb({"call_type": "prospect", "source": "tavus"}),
+                CONTEXT_DEPARTMENT_BY_PATH[PROSPECT_CALLS_PATH],
             ),
         )
         return context_id
@@ -276,6 +308,10 @@ def _ensure_sdr_agent(
         )
         row = cur.fetchone()
         if row and row["active_version_id"]:
+            cur.execute(
+                "update agents set department = %s where id = %s",
+                ("sales", row["id"]),
+            )
             return row["id"], row["active_version_id"]
 
         agent_id = row["id"] if row else uuid7()
@@ -457,6 +493,7 @@ def _ensure_canvas_stubs(
             node_kind=node_kind,
             title=title,
             subtitle=subtitle,
+            department=CONTEXT_DEPARTMENT_BY_PATH[path],
         )
 
     crm_collections = crm.ensure_crm_collections(conn, tenant_id)
@@ -606,7 +643,7 @@ def _ensure_canvas_stubs(
             "key": "zoom",
             "slug": "zoom",
             "name": "Zoom Sync",
-            "department": "sales",
+            "department": "operations",
             "executor_kind": "python_connector",
             "subtitle": "Pulls Zoom Transcripts",
             "status": "succeeded",
@@ -798,7 +835,7 @@ def _ensure_canvas_stubs(
             "output_key": None,
             "canvas_output_keys": ["accounts", "opportunities"],
             "source_keys": [],
-            "source_agent_keys": ["salesforce"],
+            "source_agent_keys": [],
         },
         {
             "key": "sf-account",
@@ -1088,10 +1125,11 @@ def _ensure_canvas_stubs(
     _remove_feature_analysis(conn, tenant_id)
     _remove_legacy_crm_nodes(conn, tenant_id)
     _ensure_dogfood_crm_data(conn, tenant_id=tenant_id, contexts=contexts)
+    _assign_context_departments(conn, tenant_id)
     for spec in agent_specs:
-        source_keys = spec.get("source_agent_keys") or []
-        if not source_keys:
+        if "source_agent_keys" not in spec:
             continue
+        source_keys = spec.get("source_agent_keys") or []
         _set_canvas_source_agents(
             conn,
             agent_id=agents[spec["key"]],
@@ -1198,6 +1236,7 @@ def _ensure_stub_context(
     node_kind: str,
     title: str,
     subtitle: str,
+    department: str,
 ) -> UUID:
     with conn.cursor() as cur:
         cur.execute(
@@ -1210,11 +1249,17 @@ def _ensure_stub_context(
                 """
                 update contexts
                 set node_kind = %s,
+                    department = %s,
                     metadata = metadata || %s::jsonb,
                     updated_at = now()
                 where id = %s
                 """,
-                (node_kind, db.jsonb({"stub": True, "canvas_subtitle": subtitle}), row["id"]),
+                (
+                    node_kind,
+                    department,
+                    db.jsonb({"stub": True, "canvas_subtitle": subtitle}),
+                    row["id"],
+                ),
             )
             return row["id"]
 
@@ -1222,8 +1267,8 @@ def _ensure_stub_context(
         cur.execute(
             """
             insert into contexts (
-              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata
-            ) values (%s, %s, %s, %s, %s, false, %s)
+              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata, department
+            ) values (%s, %s, %s, %s, %s, false, %s, %s)
             """,
             (
                 context_id,
@@ -1232,9 +1277,45 @@ def _ensure_stub_context(
                 path,
                 title,
                 db.jsonb({"stub": True, "canvas_subtitle": subtitle}),
+                department,
             ),
         )
         return context_id
+
+
+def _assign_context_departments(conn, tenant_id: UUID) -> None:
+    """Set starter-graph context departments and copy them onto collection children."""
+    with conn.cursor() as cur:
+        for path, department in CONTEXT_DEPARTMENT_BY_PATH.items():
+            cur.execute(
+                """
+                update contexts
+                set department = %s, updated_at = now()
+                where tenant_id = %s and path = %s
+                """,
+                (department, tenant_id, path),
+            )
+        cur.execute(
+            """
+            with recursive tree as (
+              select id, department
+              from contexts
+              where tenant_id = %s and parent_context_id is null
+              union all
+              select child.id, parent.department
+              from contexts child
+              join tree parent on child.parent_context_id = parent.id
+              where child.tenant_id = %s
+            )
+            update contexts as child
+            set department = tree.department, updated_at = now()
+            from tree
+            where child.id = tree.id
+              and child.parent_context_id is not null
+              and child.department is distinct from tree.department
+            """,
+            (tenant_id, tenant_id),
+        )
 
 
 def _ensure_stub_agent(
@@ -1268,8 +1349,12 @@ def _ensure_stub_agent(
         row = cur.fetchone()
         if row and row["active_version_id"]:
             cur.execute(
-                "update agents set name = %s, output_context_id = %s where id = %s",
-                (spec["name"], output_id, row["id"]),
+                """
+                update agents
+                set name = %s, department = %s, output_context_id = %s
+                where id = %s
+                """,
+                (spec["name"], spec["department"], output_id, row["id"]),
             )
             config_patch: dict[str, Any] = {"canvas_subtitle": spec["subtitle"]}
             if canvas_output_ids:
@@ -1394,11 +1479,12 @@ def _ensure_crm_collection_canvas_metadata(
                 update contexts
                 set title = %s,
                     schema_ref = %s,
+                    department = %s,
                     metadata = metadata || %s::jsonb,
                     updated_at = now()
                 where tenant_id = %s and id = %s
                 """,
-                (title, schema_ref, db.jsonb(metadata_patch), tenant_id, context_id),
+                (title, schema_ref, "sales", db.jsonb(metadata_patch), tenant_id, context_id),
             )
 
 

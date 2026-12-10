@@ -1,14 +1,23 @@
 import ELK from 'elkjs/lib/elk.bundled.js'
-import type { ElkExtendedEdge, ElkNode } from 'elkjs/lib/elk-api'
+import type { ElkNode } from 'elkjs/lib/elk-api'
 
 import type { GraphFlowNode } from '@/components/graph/graph-node'
-import type { RoutePoint, RoutedStepEdge } from '@/components/graph/routed-step-edge'
+import type { RoutedStepEdge } from '@/components/graph/routed-step-edge'
+import { sortDepartments } from '@/lib/graph-types'
 
 const elk = new ELK()
 
 const FALLBACK_WIDTH = 224
-const FALLBACK_HEIGHT = 88
-const MAX_ROUTE_POINTS = 80
+const FALLBACK_HEIGHT = 136
+
+export const GRID = 20
+export const LANE_LABEL_GUTTER = 180
+export const LANE_PAD_Y = 40
+export const ROW_GAP = 40
+export const LANE_GAP = 40
+export const NODE_H_GAP = 20
+
+const FIRST_LANE_TOP = 40
 
 export type LaidOutGraph = {
   nodes: GraphFlowNode[]
@@ -22,54 +31,40 @@ function nodeSize(node: GraphFlowNode) {
   }
 }
 
-function samePoint(a: RoutePoint, b: RoutePoint) {
-  return Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5
+function snapToGrid(value: number): number {
+  return Math.round(value / GRID) * GRID
 }
 
-function simplify(points: RoutePoint[]): RoutePoint[] {
-  const deduped: RoutePoint[] = []
-  for (const point of points) {
-    const prev = deduped[deduped.length - 1]
-    if (prev && samePoint(prev, point)) continue
-    deduped.push({ x: point.x, y: point.y })
-  }
-  const out: RoutePoint[] = []
-  for (let i = 0; i < deduped.length; i += 1) {
-    if (i === 0 || i === deduped.length - 1) {
-      out.push(deduped[i])
-      continue
+function departmentKey(node: GraphFlowNode): string {
+  const raw = (node.data.department || 'unassigned').trim().toLowerCase()
+  return raw || 'unassigned'
+}
+
+function fitsRow(snappedX: number, width: number, intervals: [number, number][]): boolean {
+  for (const [a, b] of intervals) {
+    if (!(snappedX + width + NODE_H_GAP <= a || snappedX >= b + NODE_H_GAP)) {
+      return false
     }
-    const prev = out[out.length - 1]
-    const curr = deduped[i]
-    const next = deduped[i + 1]
-    const collinear =
-      (Math.abs(prev.x - curr.x) < 0.5 && Math.abs(curr.x - next.x) < 0.5) ||
-      (Math.abs(prev.y - curr.y) < 0.5 && Math.abs(curr.y - next.y) < 0.5)
-    if (!collinear) out.push(curr)
   }
-  return out
+  return true
 }
 
-function routePoints(edge: ElkExtendedEdge | undefined): RoutePoint[] {
-  const sections = edge?.sections ?? []
-  const raw: RoutePoint[] = []
-  for (const section of sections) {
-    raw.push(section.startPoint, ...(section.bendPoints ?? []), section.endPoint)
-  }
-  const path = simplify(raw)
-  if (path.length < 3) return []
-  let interior = path.slice(1, -1)
-  if (interior.length === 1) {
-    const bend = interior[0]
-    const end = path[path.length - 1]
-    interior = [bend, { x: (bend.x + end.x) / 2, y: (bend.y + end.y) / 2 }]
-  }
-  return interior.slice(0, MAX_ROUTE_POINTS)
+type ElkPlacement = {
+  node: GraphFlowNode
+  elkY: number
+  snappedX: number
+  width: number
+  height: number
+}
+
+type PackedRow = {
+  intervals: [number, number][]
+  maxHeight: number
+  nodes: { node: GraphFlowNode; x: number }[]
 }
 
 /**
- * Layered left-to-right layout with orthogonal routes.
- * Positions nodes in columns and returns interior connector points.
+ * Global ELK columns, then department swimlanes with row packing.
  */
 export async function layoutGraph(nodes: GraphFlowNode[], edges: RoutedStepEdge[]): Promise<LaidOutGraph> {
   const ids = new Set(nodes.map((node) => node.id))
@@ -123,19 +118,101 @@ export async function layoutGraph(nodes: GraphFlowNode[], edges: RoutedStepEdge[
 
   const layouted = await elk.layout(graph)
   const placed = new Map((layouted.children ?? []).map((child) => [child.id, child]))
-  const routes = new Map((layouted.edges ?? []).map((edge) => [edge.id, edge as ElkExtendedEdge]))
+
+  const elkById = new Map<string, ElkPlacement>()
+  let minElkX = Number.POSITIVE_INFINITY
+
+  for (const node of nodes) {
+    const next = placed.get(node.id)
+    if (next?.x == null || next?.y == null || !Number.isFinite(next.x) || !Number.isFinite(next.y)) continue
+    minElkX = Math.min(minElkX, next.x)
+    const size = nodeSize(node)
+    elkById.set(node.id, {
+      node,
+      elkY: next.y,
+      snappedX: 0,
+      width: size.width,
+      height: size.height,
+    })
+  }
+
+  if (Number.isFinite(minElkX)) {
+    for (const placement of elkById.values()) {
+      const raw = placed.get(placement.node.id)!
+      placement.snappedX = snapToGrid(raw.x! - minElkX + LANE_LABEL_GUTTER)
+    }
+  }
+
+  const byDepartment = new Map<string, ElkPlacement[]>()
+  for (const placement of elkById.values()) {
+    const key = departmentKey(placement.node)
+    const list = byDepartment.get(key) ?? []
+    list.push(placement)
+    byDepartment.set(key, list)
+  }
+
+  const departmentOrder = sortDepartments(byDepartment.keys())
+  const positions = new Map<string, { x: number; y: number }>()
+
+  let laneTop = snapToGrid(FIRST_LANE_TOP)
+
+  for (const dept of departmentOrder) {
+    const deptNodes = byDepartment.get(dept)
+    if (!deptNodes?.length) continue
+
+    deptNodes.sort((a, b) => {
+      if (a.snappedX !== b.snappedX) return a.snappedX - b.snappedX
+      if (a.elkY !== b.elkY) return a.elkY - b.elkY
+      return (a.node.data.title ?? '').localeCompare(b.node.data.title ?? '')
+    })
+
+    const rows: PackedRow[] = []
+
+    for (const placement of deptNodes) {
+      const { node, snappedX, width, height } = placement
+      let row = rows.find((r) => fitsRow(snappedX, width, r.intervals))
+      if (!row) {
+        row = { intervals: [], maxHeight: 0, nodes: [] }
+        rows.push(row)
+      }
+      row.intervals.push([snappedX, snappedX + width])
+      row.maxHeight = Math.max(row.maxHeight, height)
+      row.nodes.push({ node, x: snappedX })
+    }
+
+    let rowY = snapToGrid(laneTop + LANE_PAD_Y)
+    let lastRowY = rowY
+    let lastRowMaxHeight = 0
+
+    for (const row of rows) {
+      lastRowY = rowY
+      lastRowMaxHeight = row.maxHeight
+      for (const entry of row.nodes) {
+        const x = snapToGrid(entry.x)
+        const y = snapToGrid(rowY)
+        positions.set(entry.node.id, { x, y })
+      }
+      rowY = snapToGrid(rowY + row.maxHeight + ROW_GAP)
+    }
+
+    const laneBottom = snapToGrid(lastRowY + lastRowMaxHeight + LANE_PAD_Y)
+    laneTop = snapToGrid(laneBottom + LANE_GAP)
+  }
 
   return {
     nodes: nodes.map((node) => {
-      const next = placed.get(node.id)
-      if (next?.x == null || next?.y == null) return node
-      return { ...node, position: { x: next.x, y: next.y } }
+      const pos = positions.get(node.id)
+      if (!pos) return node
+      const x = snapToGrid(pos.x)
+      const y = snapToGrid(pos.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return node
+      return { ...node, position: { x, y } }
     }),
     edges: edges.map((edge) => ({
       ...edge,
       data: {
         ...edge.data,
-        points: routePoints(routes.get(edge.id)),
+        points: [],
       },
     })),
   }
