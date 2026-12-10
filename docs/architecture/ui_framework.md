@@ -75,7 +75,15 @@ Keep these token sets in sync with the data model
 
 - **App layout:** `src/components/app-shell.tsx` — top bar + left rail + `<main>`.
 - **Graph canvas:** `src/components/graph/org-graph.tsx` — `ReactFlow` with
-  `Background`/`Controls`/`MiniMap`, token-colored edges, `fitView`.
+  `Background`/`Controls`/`MiniMap`, token-colored edges with `ArrowClosed`
+  markers, `fitView`. Because each node exposes a single source/target handle,
+  `org-graph` assigns every edge a per-side slot (grouping by shared source and
+  shared target, ordered by the opposite end's height) so connectors fan out
+  along a node's side instead of stacking on one point; the slot is recomputed
+  from live positions, so it holds during manual dragging.
+- **Custom edge:** `src/components/graph/routed-step-edge.tsx` — orthogonal
+  rounded step router with draggable segments; offsets its endpoints by the slot
+  above (`slotOffset`) to render the fan-out.
 - **Custom node:** `src/components/graph/graph-node.tsx` — one registered
   `nodeType`, color accent from `NODE_KIND_CLASS`, left target + right source
   handles, optional `StatusBadge`. Copy this shape for new node types.

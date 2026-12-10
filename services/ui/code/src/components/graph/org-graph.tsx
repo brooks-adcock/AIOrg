@@ -5,6 +5,7 @@ import {
   Background,
   BackgroundVariant,
   Controls,
+  MarkerType,
   MiniMap,
   Panel,
   ReactFlow,
@@ -23,6 +24,7 @@ import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node
 import { layoutGraph } from '@/components/graph/layout-graph'
 import {
   RoutedStepEdge,
+  type EdgeSlot,
   type RoutePoint,
   type RoutedStepEdge as RoutedStepFlowEdge,
 } from '@/components/graph/routed-step-edge'
@@ -280,9 +282,57 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
   }, [edges, fitView, getNodes, layingOut, nodes, queryClient, setEdges, setNodes])
 
   const defaultEdgeOptions = useMemo(
-    () => ({ style: { stroke: 'var(--muted-foreground)', strokeWidth: 2 } }),
+    () => ({
+      style: { stroke: 'var(--muted-foreground)', strokeWidth: 2 },
+      markerEnd: {
+        type: MarkerType.ArrowClosed,
+        color: 'var(--muted-foreground)',
+        width: 16,
+        height: 16,
+      },
+    }),
     [],
   )
+
+  // Fan each node's connectors out along its side instead of stacking them on
+  // the single handle: group edges by shared source and by shared target,
+  // order each group by the opposite end's height to reduce crossings, and
+  // hand every edge its slot so the renderer can offset the attach point.
+  const edgesWithSlots = useMemo(() => {
+    const centerY = new Map<string, number>()
+    for (const node of nodes) {
+      const height = node.measured?.height ?? node.height ?? 88
+      centerY.set(node.id, node.position.y + height / 2)
+    }
+    const bySource = new Map<string, RoutedStepFlowEdge[]>()
+    const byTarget = new Map<string, RoutedStepFlowEdge[]>()
+    for (const edge of edges) {
+      ;(bySource.get(edge.source) ?? bySource.set(edge.source, []).get(edge.source)!).push(edge)
+      ;(byTarget.get(edge.target) ?? byTarget.set(edge.target, []).get(edge.target)!).push(edge)
+    }
+    const slots = new Map<string, { sourceSlot?: EdgeSlot; targetSlot?: EdgeSlot }>()
+    for (const group of bySource.values()) {
+      group.sort((a, b) => (centerY.get(a.target) ?? 0) - (centerY.get(b.target) ?? 0))
+      group.forEach((edge, index) => {
+        const entry = slots.get(edge.id) ?? {}
+        entry.sourceSlot = { slot: index, count: group.length }
+        slots.set(edge.id, entry)
+      })
+    }
+    for (const group of byTarget.values()) {
+      group.sort((a, b) => (centerY.get(a.source) ?? 0) - (centerY.get(b.source) ?? 0))
+      group.forEach((edge, index) => {
+        const entry = slots.get(edge.id) ?? {}
+        entry.targetSlot = { slot: index, count: group.length }
+        slots.set(edge.id, entry)
+      })
+    }
+    return edges.map((edge) => {
+      const entry = slots.get(edge.id)
+      if (!entry) return edge
+      return { ...edge, data: { ...edge.data, ...entry } }
+    })
+  }, [edges, nodes])
 
   if (graphQuery.isLoading) {
     return <p className="p-4 text-sm text-muted-foreground">Loading graph…</p>
@@ -304,7 +354,7 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
     <>
     <ReactFlow
       nodes={nodes}
-      edges={edges}
+      edges={edgesWithSlots}
       nodeTypes={nodeTypes}
       edgeTypes={edgeTypes}
       onNodesChange={onNodesChange}

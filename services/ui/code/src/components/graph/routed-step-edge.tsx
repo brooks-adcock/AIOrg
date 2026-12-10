@@ -10,8 +10,13 @@ import { RotateCcwIcon } from 'lucide-react'
 
 export type RoutePoint = { x: number; y: number }
 
+/** Where this edge sits among the connectors sharing one side of a node. */
+export type EdgeSlot = { slot: number; count: number }
+
 export type RoutedStepEdgeData = {
   points?: RoutePoint[]
+  sourceSlot?: EdgeSlot
+  targetSlot?: EdgeSlot
   onRouteCommit?: (edgeId: string, source: string, target: string, points: RoutePoint[]) => void
 }
 
@@ -19,6 +24,13 @@ export type RoutedStepEdge = Edge<RoutedStepEdgeData, 'routedStep'>
 
 const CORNER_RADIUS = 8
 const STUB = 16
+const SLOT_GAP = 14
+
+/** Vertical offset that fans this edge out from the node's single handle. */
+function slotOffset(slot?: EdgeSlot): number {
+  if (!slot || slot.count <= 1) return 0
+  return (slot.slot - (slot.count - 1) / 2) * SLOT_GAP
+}
 
 function isHorizontal(a: RoutePoint, b: RoutePoint) {
   return Math.abs(a.y - b.y) <= Math.abs(a.x - b.x)
@@ -213,7 +225,9 @@ export function RoutedStepEdge({
   const [dragging, setDragging] = useState(false)
   const hideTimer = useRef<number | null>(null)
   const stored = data?.points ?? []
-  const corners = buildPolyline(sourceX, sourceY, targetX, targetY, stored)
+  const sY = sourceY + slotOffset(data?.sourceSlot)
+  const tY = targetY + slotOffset(data?.targetSlot)
+  const corners = buildPolyline(sourceX, sY, targetX, tY, stored)
   const path = roundedPath(corners, CORNER_RADIUS)
   const showHandles = hovered || dragging || selected
 
