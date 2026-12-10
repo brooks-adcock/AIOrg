@@ -13,18 +13,11 @@ export default function App() {
   const [agentId, setAgentId] = useState<string | null>(null)
 
   async function onSelectNode(node: GraphFlowNode) {
-    if (node.id !== 'sdr') return
+    if (node.data.slug !== 'inbound-sdr') return
     setInspectorOpen(true)
     if (agentId) return
-    try {
-      const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
-      const res = await fetch(`${apiBase}/v1/seed/dogfood`, { method: 'POST' })
-      const data = await res.json()
-      if (res.ok && data.agent_id) setAgentId(data.agent_id)
-    } catch {
-      // Inspector still opens; config fetch will surface the error.
-      void DOGFOOD_AGENT_HINT
-    }
+    setAgentId(node.id)
+    void DOGFOOD_AGENT_HINT
   }
 
   return (

@@ -118,7 +118,7 @@ def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
             connection_id=connection_id,
         )
         surface_id = _ensure_surface(conn, tenant_id=tenant_id, agent_id=agent_id)
-        _ensure_positions(
+        _ensure_canvas_stubs(
             conn,
             tenant_id=tenant_id,
             enablement_id=enablement_id,
@@ -344,7 +344,7 @@ def _ensure_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
         return surface_id
 
 
-def _ensure_positions(
+def _ensure_canvas_stubs(
     conn,
     *,
     tenant_id: UUID,
@@ -352,23 +352,367 @@ def _ensure_positions(
     collection_id: UUID,
     agent_id: UUID,
 ) -> None:
+    """Seed the provisional canvas graph. Existing arranged positions are kept."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update contexts
+            set title = %s,
+                metadata = metadata || %s::jsonb,
+                updated_at = now()
+            where id = %s
+            """,
+            (
+                "SDR Enablement",
+                db.jsonb({"canvas_subtitle": "sales/sdr-enablement · mocked"}),
+                enablement_id,
+            ),
+        )
+        cur.execute(
+            """
+            update contexts
+            set title = %s,
+                metadata = metadata || %s::jsonb,
+                updated_at = now()
+            where id = %s
+            """,
+            (
+                "Account & Prospect Conversations",
+                db.jsonb({"canvas_subtitle": "raw/account-prospect-conversations"}),
+                collection_id,
+            ),
+        )
+        cur.execute(
+            """
+            update agent_versions
+            set config = config || %s::jsonb
+            where id = (select active_version_id from agents where id = %s)
+            """,
+            (
+                db.jsonb(
+                    {
+                        "canvas_subtitle": "specialist.tavus_sdr · A/B",
+                        "canvas_status": "succeeded",
+                    }
+                ),
+                agent_id,
+            ),
+        )
+
+    contexts = {
+        "enablement": enablement_id,
+        "conversations": collection_id,
+    }
+    context_specs = [
+        ("gaps", "research/product-gaps", "document", "Product Gaps", "research/product-gaps"),
+        ("pains", "research/cx-pains", "document", "CX Pain Points", "research/cx-pains"),
+        ("prds", "product/prds", "collection", "PRDs", "product/prds"),
+        ("issues", "raw/customer-issues", "collection", "Customer Issues", "raw/customer-issues"),
+        ("intel", "research/competitive-intelligence", "document", "Competitive Intelligence", "research/competitive-intelligence"),
+        ("meetings", "raw/meeting-transcripts", "collection", "Meeting Transcripts", "raw/meeting-transcripts"),
+    ]
+    for key, path, node_kind, title, subtitle in context_specs:
+        contexts[key] = _ensure_stub_context(
+            conn,
+            tenant_id=tenant_id,
+            path=path,
+            node_kind=node_kind,
+            title=title,
+            subtitle=subtitle,
+        )
+
+    agents = {"sdr": agent_id}
+    agent_specs = [
+        {
+            "key": "gong",
+            "slug": "gong-sync",
+            "name": "Gong Sync",
+            "department": "sales",
+            "executor_kind": "python_connector",
+            "subtitle": "Pulls call transcripts",
+            "status": "succeeded",
+            "output_key": None,
+            "canvas_output_key": "conversations",
+            "source_keys": [],
+        },
+        {
+            "key": "researcher",
+            "slug": "product-researcher",
+            "name": "Product Researcher",
+            "department": "product",
+            "executor_kind": "llm",
+            "subtitle": "Gaps, win/loss reasons",
+            "status": "running",
+            "output_key": "gaps",
+            "canvas_output_key": None,
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "cx",
+            "slug": "cx-evangelist",
+            "name": "CX Evangelist",
+            "department": "cx",
+            "executor_kind": "llm",
+            "subtitle": "Top customer pain points",
+            "status": "pending",
+            "output_key": "pains",
+            "canvas_output_key": None,
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "pm",
+            "slug": "product-manager",
+            "name": "Product Manager",
+            "department": "product",
+            "executor_kind": "llm",
+            "subtitle": "Writes PRDs",
+            "status": "skipped",
+            "output_key": "prds",
+            "canvas_output_key": None,
+            "source_keys": ["gaps", "pains"],
+        },
+        {
+            "key": "zendesk",
+            "slug": "zendesk",
+            "name": "Zendesk",
+            "department": "cx",
+            "executor_kind": "python_connector",
+            "subtitle": "Pulls support tickets",
+            "status": "succeeded",
+            "output_key": None,
+            "canvas_output_key": "issues",
+            "source_keys": [],
+        },
+        {
+            "key": "support",
+            "slug": "in-app-ai-support",
+            "name": "In-App AI Support",
+            "department": "cx",
+            "executor_kind": "specialist",
+            "subtitle": "specialist stub",
+            "status": "succeeded",
+            "output_key": "issues",
+            "canvas_output_key": None,
+            "source_keys": [],
+        },
+        {
+            "key": "competitive",
+            "slug": "competitive-researcher",
+            "name": "Competitive Researcher",
+            "department": "marketing",
+            "executor_kind": "specialist",
+            "subtitle": "specialist stub",
+            "status": "succeeded",
+            "output_key": "intel",
+            "canvas_output_key": None,
+            "source_keys": [],
+        },
+        {
+            "key": "zoom",
+            "slug": "zoom",
+            "name": "Zoom",
+            "department": "sales",
+            "executor_kind": "python_connector",
+            "subtitle": "Pulls meeting transcripts",
+            "status": "succeeded",
+            "output_key": "meetings",
+            "canvas_output_key": None,
+            "source_keys": [],
+        },
+    ]
+    for spec in agent_specs:
+        agents[spec["key"]] = _ensure_stub_agent(
+            conn,
+            tenant_id=tenant_id,
+            spec=spec,
+            contexts=contexts,
+        )
+
     positions = [
-        ("context", enablement_id, 0.0, 0.0),
-        ("agent", agent_id, 320.0, 40.0),
-        ("context", collection_id, 640.0, 40.0),
+        ("context", enablement_id, 0.0, -200.0, (0.0, 0.0)),
+        ("agent", agent_id, 300.0, -200.0, (320.0, 40.0)),
+        ("context", collection_id, 300.0, 50.0, (640.0, 40.0)),
+        ("agent", agents["gong"], 0.0, 40.0, None),
+        ("agent", agents["researcher"], 620.0, -60.0, None),
+        ("agent", agents["cx"], 620.0, 160.0, None),
+        ("context", contexts["gaps"], 940.0, -60.0, None),
+        ("context", contexts["pains"], 940.0, 160.0, None),
+        ("agent", agents["pm"], 1260.0, 50.0, None),
+        ("context", contexts["prds"], 1580.0, 50.0, None),
+        ("agent", agents["zendesk"], 0.0, 320.0, None),
+        ("agent", agents["support"], 0.0, 460.0, None),
+        ("context", contexts["issues"], 300.0, 390.0, None),
+        ("agent", agents["competitive"], 620.0, 390.0, None),
+        ("context", contexts["intel"], 940.0, 390.0, None),
+        ("agent", agents["zoom"], 0.0, 640.0, None),
+        ("context", contexts["meetings"], 300.0, 640.0, None),
     ]
     with conn.cursor() as cur:
-        for node_type, node_id, x, y in positions:
+        for node_type, node_id, x, y, legacy in positions:
             cur.execute(
                 """
                 insert into graph_node_positions (
                   tenant_id, layout_name, node_type, node_id, x, y
                 ) values (%s, 'default', %s, %s, %s, %s)
                 on conflict (tenant_id, layout_name, node_type, node_id)
-                do update set x = excluded.x, y = excluded.y, updated_at = now()
+                do nothing
                 """,
                 (tenant_id, node_type, node_id, x, y),
             )
+            if legacy is not None:
+                cur.execute(
+                    """
+                    update graph_node_positions
+                    set x = %s, y = %s, updated_at = now()
+                    where tenant_id = %s
+                      and layout_name = 'default'
+                      and node_type = %s
+                      and node_id = %s
+                      and x = %s
+                      and y = %s
+                    """,
+                    (x, y, tenant_id, node_type, node_id, legacy[0], legacy[1]),
+                )
+
+
+def _ensure_stub_context(
+    conn,
+    *,
+    tenant_id: UUID,
+    path: str,
+    node_kind: str,
+    title: str,
+    subtitle: str,
+) -> UUID:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id from contexts where tenant_id = %s and path = %s",
+            (tenant_id, path),
+        )
+        row = cur.fetchone()
+        if row:
+            cur.execute(
+                """
+                update contexts
+                set metadata = metadata || %s::jsonb, updated_at = now()
+                where id = %s
+                """,
+                (db.jsonb({"stub": True, "canvas_subtitle": subtitle}), row["id"]),
+            )
+            return row["id"]
+
+        context_id = uuid7()
+        cur.execute(
+            """
+            insert into contexts (
+              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata
+            ) values (%s, %s, %s, %s, %s, false, %s)
+            """,
+            (
+                context_id,
+                tenant_id,
+                node_kind,
+                path,
+                title,
+                db.jsonb({"stub": True, "canvas_subtitle": subtitle}),
+            ),
+        )
+        return context_id
+
+
+def _ensure_stub_agent(
+    conn,
+    *,
+    tenant_id: UUID,
+    spec: dict[str, Any],
+    contexts: dict[str, UUID],
+) -> UUID:
+    output_id = contexts[spec["output_key"]] if spec["output_key"] else None
+    canvas_output_id = (
+        str(contexts[spec["canvas_output_key"]]) if spec["canvas_output_key"] else None
+    )
+    config = {
+        "stub": True,
+        "canvas_subtitle": spec["subtitle"],
+        "canvas_status": spec["status"],
+        "canvas_output_context_id": canvas_output_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id, active_version_id from agents where tenant_id = %s and slug = %s",
+            (tenant_id, spec["slug"]),
+        )
+        row = cur.fetchone()
+        if row and row["active_version_id"]:
+            return row["id"]
+
+        agent_id = row["id"] if row else uuid7()
+        if not row:
+            cur.execute(
+                """
+                insert into agents (
+                  id, tenant_id, slug, name, department, output_context_id, is_enabled
+                ) values (%s, %s, %s, %s, %s, %s, false)
+                """,
+                (
+                    agent_id,
+                    tenant_id,
+                    spec["slug"],
+                    spec["name"],
+                    spec["department"],
+                    output_id,
+                ),
+            )
+
+        version_id = uuid7()
+        if spec["executor_kind"] == "llm":
+            cur.execute(
+                """
+                insert into agent_versions (
+                  id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
+                  config, trigger_mode, debounce_seconds, created_by
+                ) values (%s, %s, %s, 1, 'llm', 'stub', 'stub', %s, 'manual', 0, 'seed')
+                """,
+                (version_id, tenant_id, agent_id, db.jsonb(config)),
+            )
+        else:
+            handler_ref = (
+                "specialist.stub"
+                if spec["executor_kind"] == "specialist"
+                else "connectors.stub"
+            )
+            cur.execute(
+                """
+                insert into agent_versions (
+                  id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
+                  config, trigger_mode, debounce_seconds, created_by
+                ) values (%s, %s, %s, 1, %s, %s, %s, 'manual', 0, 'seed')
+                """,
+                (
+                    version_id,
+                    tenant_id,
+                    agent_id,
+                    spec["executor_kind"],
+                    handler_ref,
+                    db.jsonb(config),
+                ),
+            )
+
+        for source_key in spec["source_keys"]:
+            cur.execute(
+                """
+                insert into agent_version_sources (
+                  id, tenant_id, agent_version_id, source_context_id, slot_name,
+                  read_mode, triggers_run
+                ) values (%s, %s, %s, %s, %s, 'full_doc', false)
+                """,
+                (uuid7(), tenant_id, version_id, contexts[source_key], source_key),
+            )
+        cur.execute(
+            "update agents set active_version_id = %s where id = %s",
+            (version_id, agent_id),
+        )
+        return agent_id
 
 
 if __name__ == "__main__":

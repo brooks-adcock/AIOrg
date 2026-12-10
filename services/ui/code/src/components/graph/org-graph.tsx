@@ -1,4 +1,5 @@
-import { useCallback, useMemo, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, type MouseEvent } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   addEdge,
   Background,
@@ -9,67 +10,140 @@ import {
   useEdgesState,
   useNodesState,
   type Connection,
-  type Edge,
+  type OnNodeDrag,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 
 import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node'
+import {
+  RoutedStepEdge,
+  type RoutePoint,
+  type RoutedStepEdge as RoutedStepFlowEdge,
+} from '@/components/graph/routed-step-edge'
+import type { NodeKind, RunStatus } from '@/lib/graph-types'
 
 const nodeTypes = { graphNode: GraphNodeCard }
+const edgeTypes = { routedStep: RoutedStepEdge }
+const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
 export type OrgGraphProps = {
   onSelectNode?: (node: GraphFlowNode) => void
 }
 
+type GraphApiNode = {
+  id: string
+  node_type: 'context' | 'agent'
+  kind: NodeKind
+  slug?: string
+  title: string
+  subtitle?: string
+  status?: RunStatus
+  x: number
+  y: number
+}
+
+type GraphApiEdge = {
+  id: string
+  source: string
+  target: string
+  animated?: boolean
+  points?: RoutePoint[]
+}
+
+type GraphApiResponse = {
+  nodes: GraphApiNode[]
+  edges: GraphApiEdge[]
+}
+
+async function loadGraph(): Promise<GraphApiResponse> {
+  await fetch(`${apiBase}/v1/seed/dogfood`, { method: 'POST' })
+  const res = await fetch(`${apiBase}/v1/graph`)
+  const data = (await res.json()) as GraphApiResponse & { detail?: string }
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+  return data
+}
+
+function toFlowNodes(nodes: GraphApiNode[]): GraphFlowNode[] {
+  return nodes.map((node) => ({
+    id: node.id,
+    type: 'graphNode',
+    position: { x: node.x, y: node.y },
+    data: {
+      kind: node.kind,
+      title: node.title,
+      subtitle: node.subtitle,
+      status: node.status,
+      nodeType: node.node_type,
+      slug: node.slug,
+    },
+  }))
+}
+
+function toFlowEdges(
+  edges: GraphApiEdge[],
+  onRouteCommit: RoutedStepFlowEdge['data'] extends infer Data
+    ? Data extends { onRouteCommit?: infer Commit }
+      ? Commit
+      : never
+    : never,
+): RoutedStepFlowEdge[] {
+  return edges.map((edge) => ({
+    id: edge.id,
+    source: edge.source,
+    target: edge.target,
+    animated: edge.animated,
+    type: 'routedStep',
+    data: {
+      points: edge.points ?? [],
+      onRouteCommit,
+    },
+  }))
+}
+
 /**
- * Starter org graph — the shipped default from docs/prd/early_thoughts.md.
- * This is the canonical reference for the canvas: custom node type, token
- * colors, left→right DAG flow, Background/Controls/MiniMap chrome.
+ * Starter org graph loaded from the tenant database.
+ * Custom node type, token colors, left→right DAG flow, Background/Controls/MiniMap chrome.
  */
-const initialNodes: GraphFlowNode[] = [
-  { id: 'enablement', type: 'graphNode', position: { x: 0, y: -200 }, data: { kind: 'document', title: 'SDR Enablement', subtitle: 'sales/sdr-enablement · mocked' } },
-  { id: 'sdr', type: 'graphNode', position: { x: 300, y: -200 }, data: { kind: 'agent-specialist', title: 'Inbound SDR', subtitle: 'specialist.tavus_sdr · A/B', status: 'succeeded' } },
-  { id: 'gong', type: 'graphNode', position: { x: 0, y: 40 }, data: { kind: 'connector', title: 'Gong Sync', subtitle: 'Pulls call transcripts', status: 'succeeded' } },
-  { id: 'conversations', type: 'graphNode', position: { x: 300, y: 50 }, data: { kind: 'collection', title: 'Account & Prospect Conversations', subtitle: 'raw/account-prospect-conversations' } },
-  { id: 'researcher', type: 'graphNode', position: { x: 620, y: -60 }, data: { kind: 'agent-llm', title: 'Product Researcher', subtitle: 'Gaps, win/loss reasons', status: 'running' } },
-  { id: 'cx', type: 'graphNode', position: { x: 620, y: 160 }, data: { kind: 'agent-llm', title: 'CX Evangelist', subtitle: 'Top customer pain points', status: 'pending' } },
-  { id: 'gaps', type: 'graphNode', position: { x: 940, y: -60 }, data: { kind: 'document', title: 'Product Gaps', subtitle: 'research/product-gaps' } },
-  { id: 'pains', type: 'graphNode', position: { x: 940, y: 160 }, data: { kind: 'document', title: 'CX Pain Points', subtitle: 'research/cx-pains' } },
-  { id: 'pm', type: 'graphNode', position: { x: 1260, y: 50 }, data: { kind: 'agent-llm', title: 'Product Manager', subtitle: 'Writes PRDs', status: 'skipped' } },
-  { id: 'prds', type: 'graphNode', position: { x: 1580, y: 50 }, data: { kind: 'collection', title: 'PRDs', subtitle: 'product/prds' } },
-  { id: 'zendesk', type: 'graphNode', position: { x: 0, y: 320 }, data: { kind: 'connector', title: 'Zendesk', subtitle: 'Pulls support tickets', status: 'succeeded' } },
-  { id: 'support', type: 'graphNode', position: { x: 0, y: 460 }, data: { kind: 'agent-specialist', title: 'In-App AI Support', subtitle: 'specialist stub', status: 'succeeded' } },
-  { id: 'issues', type: 'graphNode', position: { x: 300, y: 390 }, data: { kind: 'collection', title: 'Customer Issues', subtitle: 'raw/customer-issues' } },
-  { id: 'competitive', type: 'graphNode', position: { x: 620, y: 390 }, data: { kind: 'agent-specialist', title: 'Competitive Researcher', subtitle: 'specialist stub', status: 'succeeded' } },
-  { id: 'intel', type: 'graphNode', position: { x: 940, y: 390 }, data: { kind: 'document', title: 'Competitive Intelligence', subtitle: 'research/competitive-intelligence' } },
-  { id: 'zoom', type: 'graphNode', position: { x: 0, y: 640 }, data: { kind: 'connector', title: 'Zoom', subtitle: 'Pulls meeting transcripts', status: 'succeeded' } },
-  { id: 'meetings', type: 'graphNode', position: { x: 300, y: 640 }, data: { kind: 'collection', title: 'Meeting Transcripts', subtitle: 'raw/meeting-transcripts' } },
-]
-
-const initialEdges: Edge[] = [
-  { id: 'e-enablement-sdr', source: 'enablement', target: 'sdr' },
-  { id: 'e-sdr-conversations', source: 'sdr', target: 'conversations', animated: true },
-  { id: 'e-gong-conversations', source: 'gong', target: 'conversations', animated: true },
-  { id: 'e-conversations-researcher', source: 'conversations', target: 'researcher' },
-  { id: 'e-conversations-cx', source: 'conversations', target: 'cx' },
-  { id: 'e-researcher-gaps', source: 'researcher', target: 'gaps' },
-  { id: 'e-cx-pains', source: 'cx', target: 'pains' },
-  { id: 'e-gaps-pm', source: 'gaps', target: 'pm' },
-  { id: 'e-pains-pm', source: 'pains', target: 'pm' },
-  { id: 'e-pm-prds', source: 'pm', target: 'prds' },
-  { id: 'e-zendesk-issues', source: 'zendesk', target: 'issues', animated: true },
-  { id: 'e-support-issues', source: 'support', target: 'issues', animated: true },
-  { id: 'e-competitive-intel', source: 'competitive', target: 'intel' },
-  { id: 'e-zoom-meetings', source: 'zoom', target: 'meetings', animated: true },
-]
-
 export function OrgGraph({ onSelectNode }: OrgGraphProps) {
-  const [nodes, , onNodesChange] = useNodesState(initialNodes)
-  const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges)
+  const queryClient = useQueryClient()
+  const graphQuery = useQuery({ queryKey: ['graph'], queryFn: loadGraph })
+  const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
+  const [edges, setEdges, onEdgesChange] = useEdgesState<RoutedStepFlowEdge>([])
+
+  const onRouteCommit = useCallback(
+    (_edgeId: string, source: string, target: string, points: RoutePoint[]) => {
+      void fetch(`${apiBase}/v1/graph/routes`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          routes: [{ source, target, points }],
+        }),
+      }).then((res) => {
+        if (!res.ok) return
+        queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+          if (!current) return current
+          return {
+            ...current,
+            edges: current.edges.map((item) =>
+              item.source === source && item.target === target ? { ...item, points } : item,
+            ),
+          }
+        })
+      })
+    },
+    [queryClient],
+  )
+
+  useEffect(() => {
+    if (!graphQuery.data) return
+    setNodes(toFlowNodes(graphQuery.data.nodes))
+    setEdges(toFlowEdges(graphQuery.data.edges, onRouteCommit))
+  }, [graphQuery.data, onRouteCommit, setEdges, setNodes])
 
   const onConnect = useCallback(
-    (params: Connection) => setEdges((eds) => addEdge(params, eds)),
-    [setEdges],
+    (params: Connection) =>
+      setEdges((eds) => addEdge({ ...params, type: 'routedStep', data: { points: [], onRouteCommit } }, eds)),
+    [onRouteCommit, setEdges],
   )
 
   const onNodeClick = useCallback(
@@ -79,20 +153,71 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
     [onSelectNode],
   )
 
+  const onNodeDragStop = useCallback<OnNodeDrag<GraphFlowNode>>(
+    (_, node) => {
+      const nodeType = node.data.nodeType
+      if (nodeType !== 'context' && nodeType !== 'agent') return
+      void fetch(`${apiBase}/v1/graph/positions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          positions: [
+            {
+              node_type: nodeType,
+              node_id: node.id,
+              x: node.position.x,
+              y: node.position.y,
+            },
+          ],
+        }),
+      }).then((res) => {
+        if (!res.ok) return
+        queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+          if (!current) return current
+          return {
+            ...current,
+            nodes: current.nodes.map((item) =>
+              item.id === node.id ? { ...item, x: node.position.x, y: node.position.y } : item,
+            ),
+          }
+        })
+      })
+    },
+    [queryClient],
+  )
+
   const defaultEdgeOptions = useMemo(
     () => ({ style: { stroke: 'var(--border)', strokeWidth: 1.5 } }),
     [],
   )
+
+  if (graphQuery.isLoading) {
+    return <p className="p-4 text-sm text-muted-foreground">Loading graph…</p>
+  }
+
+  if (graphQuery.isError) {
+    return (
+      <p className="p-4 text-sm text-destructive">
+        {graphQuery.error instanceof Error ? graphQuery.error.message : 'Could not load graph'}
+      </p>
+    )
+  }
+
+  if (!graphQuery.data?.nodes.length) {
+    return <p className="p-4 text-sm text-muted-foreground">No graph nodes yet.</p>
+  }
 
   return (
     <ReactFlow
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
+      edgeTypes={edgeTypes}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onConnect={onConnect}
       onNodeClick={onNodeClick}
+      onNodeDragStop={onNodeDragStop}
       defaultEdgeOptions={defaultEdgeOptions}
       fitView
       proOptions={{ hideAttribution: true }}

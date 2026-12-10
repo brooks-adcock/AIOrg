@@ -1,0 +1,286 @@
+"""Provisional org graph read and layout persistence."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from aiorg import db
+from aiorg.auth import AuthContext, get_auth_context
+
+router = APIRouter(tags=["graph"])
+
+
+class PositionUpdate(BaseModel):
+    node_type: Literal["context", "agent"]
+    node_id: UUID
+    x: float
+    y: float
+
+
+class PositionsUpdate(BaseModel):
+    positions: list[PositionUpdate] = Field(min_length=1)
+
+
+class RoutePoint(BaseModel):
+    x: float
+    y: float
+
+
+class EdgeRouteUpdate(BaseModel):
+    source: UUID
+    target: UUID
+    points: list[RoutePoint] = Field(max_length=20)
+
+
+class EdgeRoutesUpdate(BaseModel):
+    routes: list[EdgeRouteUpdate] = Field(min_length=1)
+
+
+def _kind_for_agent(executor_kind: str) -> str:
+    if executor_kind == "python_connector":
+        return "connector"
+    if executor_kind == "specialist":
+        return "agent-specialist"
+    return "agent-llm"
+
+
+@router.get("/v1/graph")
+def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    with db.connect(tenant_id=auth.tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select c.id, c.node_kind, c.title, c.path, c.metadata,
+                       p.x, p.y
+                from contexts c
+                left join graph_node_positions p
+                  on p.tenant_id = c.tenant_id
+                 and p.layout_name = 'default'
+                 and p.node_type = 'context'
+                 and p.node_id = c.id
+                where c.tenant_id = %s
+                  and c.parent_context_id is null
+                  and not c.is_archived
+                order by c.path
+                """,
+                (auth.tenant_id,),
+            )
+            contexts = cur.fetchall()
+
+            cur.execute(
+                """
+                select a.id, a.slug, a.name, a.output_context_id, a.is_enabled,
+                       av.executor_kind, av.handler_ref, av.config,
+                       p.x, p.y
+                from agents a
+                join agent_versions av on av.id = a.active_version_id
+                left join graph_node_positions p
+                  on p.tenant_id = a.tenant_id
+                 and p.layout_name = 'default'
+                 and p.node_type = 'agent'
+                 and p.node_id = a.id
+                where a.tenant_id = %s
+                order by a.slug
+                """,
+                (auth.tenant_id,),
+            )
+            agents = cur.fetchall()
+
+            cur.execute(
+                """
+                select a.id as agent_id, avs.source_context_id
+                from agents a
+                join agent_version_sources avs on avs.agent_version_id = a.active_version_id
+                where a.tenant_id = %s
+                """,
+                (auth.tenant_id,),
+            )
+            sources = cur.fetchall()
+
+            cur.execute(
+                """
+                select source_node_id, target_node_id, points
+                from graph_edge_routes
+                where tenant_id = %s and layout_name = 'default'
+                """,
+                (auth.tenant_id,),
+            )
+            routes = {
+                (str(row["source_node_id"]), str(row["target_node_id"])): row["points"] or []
+                for row in cur.fetchall()
+            }
+
+    nodes: list[dict[str, Any]] = []
+    context_kinds: dict[str, str] = {}
+    for row in contexts:
+        context_id = str(row["id"])
+        context_kinds[context_id] = row["node_kind"]
+        metadata = row["metadata"] or {}
+        nodes.append(
+            {
+                "id": context_id,
+                "node_type": "context",
+                "kind": row["node_kind"],
+                "title": row["title"],
+                "subtitle": metadata.get("canvas_subtitle") or row["path"],
+                "x": float(row["x"] if row["x"] is not None else 0),
+                "y": float(row["y"] if row["y"] is not None else 0),
+            }
+        )
+
+    agent_kinds: dict[str, str] = {}
+    for row in agents:
+        agent_id = str(row["id"])
+        kind = _kind_for_agent(row["executor_kind"])
+        agent_kinds[agent_id] = kind
+        config = row["config"] or {}
+        node: dict[str, Any] = {
+            "id": agent_id,
+            "node_type": "agent",
+            "kind": kind,
+            "slug": row["slug"],
+            "title": row["name"],
+            "subtitle": config.get("canvas_subtitle") or row["handler_ref"] or row["slug"],
+            "x": float(row["x"] if row["x"] is not None else 0),
+            "y": float(row["y"] if row["y"] is not None else 0),
+        }
+        status = config.get("canvas_status")
+        if status:
+            node["status"] = status
+        nodes.append(node)
+
+    edges: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_edge(source: str, target: str) -> None:
+        key = (source, target)
+        if key in seen or source == target:
+            return
+        seen.add(key)
+        animated = agent_kinds.get(source) in {"connector", "agent-specialist"} and context_kinds.get(
+            target
+        ) == "collection"
+        edges.append(
+            {
+                "id": f"e-{source}-{target}",
+                "source": source,
+                "target": target,
+                "animated": animated,
+                "points": routes.get((source, target), []),
+            }
+        )
+
+    for row in sources:
+        add_edge(str(row["source_context_id"]), str(row["agent_id"]))
+
+    for row in agents:
+        agent_id = str(row["id"])
+        if row["output_context_id"]:
+            add_edge(agent_id, str(row["output_context_id"]))
+        canvas_output = (row["config"] or {}).get("canvas_output_context_id")
+        if canvas_output:
+            add_edge(agent_id, str(canvas_output))
+
+    return {"nodes": nodes, "edges": edges}
+
+
+@router.put("/v1/graph/positions")
+def put_graph_positions(
+    body: PositionsUpdate,
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    with db.connect(tenant_id=auth.tenant_id) as conn:
+        with conn.cursor() as cur:
+            for position in body.positions:
+                if position.node_type == "context":
+                    cur.execute(
+                        "select id from contexts where tenant_id = %s and id = %s",
+                        (auth.tenant_id, position.node_id),
+                    )
+                else:
+                    cur.execute(
+                        "select id from agents where tenant_id = %s and id = %s",
+                        (auth.tenant_id, position.node_id),
+                    )
+                if not cur.fetchone():
+                    raise HTTPException(status_code=404, detail="graph node not found")
+                cur.execute(
+                    """
+                    insert into graph_node_positions (
+                      tenant_id, layout_name, node_type, node_id, x, y
+                    ) values (%s, 'default', %s, %s, %s, %s)
+                    on conflict (tenant_id, layout_name, node_type, node_id)
+                    do update set x = excluded.x, y = excluded.y, updated_at = now()
+                    """,
+                    (
+                        auth.tenant_id,
+                        position.node_type,
+                        position.node_id,
+                        position.x,
+                        position.y,
+                    ),
+                )
+    return {"ok": True, "updated": len(body.positions)}
+
+
+def _graph_node_exists(cur: Any, tenant_id: UUID, node_id: UUID) -> bool:
+    cur.execute(
+        "select id from contexts where tenant_id = %s and id = %s",
+        (tenant_id, node_id),
+    )
+    if cur.fetchone():
+        return True
+    cur.execute(
+        "select id from agents where tenant_id = %s and id = %s",
+        (tenant_id, node_id),
+    )
+    return cur.fetchone() is not None
+
+
+@router.put("/v1/graph/routes")
+def put_graph_routes(
+    body: EdgeRoutesUpdate,
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    with db.connect(tenant_id=auth.tenant_id) as conn:
+        with conn.cursor() as cur:
+            for route in body.routes:
+                if route.source == route.target:
+                    raise HTTPException(status_code=400, detail="route endpoints must differ")
+                if not _graph_node_exists(cur, auth.tenant_id, route.source) or not _graph_node_exists(
+                    cur, auth.tenant_id, route.target
+                ):
+                    raise HTTPException(status_code=404, detail="graph node not found")
+                points = [{"x": point.x, "y": point.y} for point in route.points]
+                if not points:
+                    cur.execute(
+                        """
+                        delete from graph_edge_routes
+                        where tenant_id = %s
+                          and layout_name = 'default'
+                          and source_node_id = %s
+                          and target_node_id = %s
+                        """,
+                        (auth.tenant_id, route.source, route.target),
+                    )
+                    continue
+                cur.execute(
+                    """
+                    insert into graph_edge_routes (
+                      tenant_id, layout_name, source_node_id, target_node_id, points
+                    ) values (%s, 'default', %s, %s, %s)
+                    on conflict (tenant_id, layout_name, source_node_id, target_node_id)
+                    do update set points = excluded.points, updated_at = now()
+                    """,
+                    (
+                        auth.tenant_id,
+                        route.source,
+                        route.target,
+                        db.jsonb(points),
+                    ),
+                )
+    return {"ok": True, "updated": len(body.routes)}

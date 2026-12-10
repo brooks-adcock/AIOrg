@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+from uuid import UUID
+
+from aiorg import db
+from aiorg.seed import seed_dogfood
+from handlers.graph import (
+    EdgeRouteUpdate,
+    EdgeRoutesUpdate,
+    PositionUpdate,
+    PositionsUpdate,
+    RoutePoint,
+    get_graph,
+    put_graph_positions,
+    put_graph_routes,
+)
+from aiorg.auth import AuthContext
+
+
+def _auth(tenant_id: str) -> AuthContext:
+    return AuthContext(
+        tenant_id=UUID(tenant_id),
+        actor_id="test",
+        tenant_slug="dogfood",
+        mode="dev_bypass",
+    )
+
+
+def test_graph_seed_and_positions_persist() -> None:
+    seed = seed_dogfood()
+    graph = get_graph(_auth(seed["tenant_id"]))
+    titles = {node["title"] for node in graph["nodes"]}
+    assert "Account & Prospect Conversations" in titles
+    assert "Customer Issues" in titles
+    assert "Competitive Researcher" in titles
+    assert "Meeting Transcripts" in titles
+    assert "Prospect Calls" not in titles
+    assert "Customer Calls" not in titles
+
+    zoom = next(node for node in graph["nodes"] if node["title"] == "Zoom")
+    put_graph_positions(
+        PositionsUpdate(
+            positions=[
+                PositionUpdate(
+                    node_type="agent",
+                    node_id=UUID(zoom["id"]),
+                    x=42.0,
+                    y=84.0,
+                )
+            ]
+        ),
+        _auth(seed["tenant_id"]),
+    )
+    seed_dogfood()
+    moved = next(node for node in get_graph(_auth(seed["tenant_id"]))["nodes"] if node["title"] == "Zoom")
+    assert moved["x"] == 42.0
+    assert moved["y"] == 84.0
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select is_enabled from agents where tenant_id = %s and slug = %s",
+                (seed["tenant_id"], "product-researcher"),
+            )
+            row = cur.fetchone()
+    assert row["is_enabled"] is False
+
+
+def test_graph_edge_routes_persist() -> None:
+    seed = seed_dogfood()
+    graph = get_graph(_auth(seed["tenant_id"]))
+    edge = next(item for item in graph["edges"] if item["source"] and item["target"])
+    put_graph_routes(
+        EdgeRoutesUpdate(
+            routes=[
+                EdgeRouteUpdate(
+                    source=UUID(edge["source"]),
+                    target=UUID(edge["target"]),
+                    points=[RoutePoint(x=180.0, y=40.0)],
+                )
+            ]
+        ),
+        _auth(seed["tenant_id"]),
+    )
+    seed_dogfood()
+    saved = next(
+        item
+        for item in get_graph(_auth(seed["tenant_id"]))["edges"]
+        if item["source"] == edge["source"] and item["target"] == edge["target"]
+    )
+    assert saved["points"] == [{"x": 180.0, "y": 40.0}]
+    put_graph_routes(
+        EdgeRoutesUpdate(
+            routes=[
+                EdgeRouteUpdate(
+                    source=UUID(edge["source"]),
+                    target=UUID(edge["target"]),
+                    points=[],
+                )
+            ]
+        ),
+        _auth(seed["tenant_id"]),
+    )
+    cleared = next(
+        item
+        for item in get_graph(_auth(seed["tenant_id"]))["edges"]
+        if item["source"] == edge["source"] and item["target"] == edge["target"]
+    )
+    assert cleared["points"] == []
