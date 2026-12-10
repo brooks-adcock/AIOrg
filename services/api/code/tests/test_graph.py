@@ -32,6 +32,12 @@ def test_graph_seed_and_positions_persist() -> None:
     titles = {node["title"] for node in graph["nodes"]}
     assert "Account & Prospect Conversations" in titles
     assert "Customer Issues" in titles
+    assert "Zendesk Sync" in titles
+    zendesk_sync = next(node for node in graph["nodes"] if node["title"] == "Zendesk Sync")
+    assert zendesk_sync["kind"] == "agent-llm"
+    assert zendesk_sync["subtitle"] == "Pulls zendesk tickets"
+    gong = next(node for node in graph["nodes"] if node["title"] == "Gong Sync")
+    assert gong["subtitle"] == "Pulls Gong Transcripts"
     assert "Competitive Researcher" in titles
     assert "Meeting Transcripts" in titles
     assert "Architecture Standards" in titles
@@ -40,6 +46,15 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Engineering Planning" in titles
     assert "Stories" in titles
     assert "Jira" in titles
+    assert "Jira Updater" in titles
+    jira_updater = next(node for node in graph["nodes"] if node["title"] == "Jira Updater")
+    assert jira_updater["kind"] == "agent-llm"
+    assert "Notion Updater" in titles
+    notion_updater = next(node for node in graph["nodes"] if node["title"] == "Notion Updater")
+    assert notion_updater["kind"] == "agent-llm"
+    zoom_sync = next(node for node in graph["nodes"] if node["title"] == "Zoom Sync")
+    assert zoom_sync["subtitle"] == "Pulls Zoom Transcripts"
+    assert "Zoom" not in titles
     assert "Engineering Manager" in titles
     assert "Cursor" in titles
     assert "GitHub" in titles
@@ -51,6 +66,17 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Product Strategy" in titles
     strategy = next(node for node in graph["nodes"] if node["title"] == "Product Strategy")
     assert strategy["kind"] == "guidance"
+    assert "Positioning & Tone" in titles
+    positioning = next(node for node in graph["nodes"] if node["title"] == "Positioning & Tone")
+    assert positioning["kind"] == "guidance"
+    assert "Relationship Status Updater" in titles
+    assert "Relationship Statuses" in titles
+    statuses = next(node for node in graph["nodes"] if node["title"] == "Relationship Statuses")
+    assert statuses["kind"] == "collection"
+    assert "Account Manager Guidance" in titles
+    guidance = next(node for node in graph["nodes"] if node["title"] == "Account Manager Guidance")
+    assert guidance["kind"] == "collection"
+    assert "Account Manager" in titles
     assert "Salesforce Prospect Updater" in titles
     assert "Salesforce Account Updater" in titles
     assert "Salesforce" in titles
@@ -73,8 +99,16 @@ def test_graph_seed_and_positions_persist() -> None:
         assert len(matches) == 1
         return matches[0]["id"]
 
-    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Prospect Updater")) in edges
-    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Account Updater")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Relationship Status Updater")) in edges
+    assert (node_id("Relationship Status Updater"), node_id("Relationship Statuses")) in edges
+    assert (node_id("Relationship Statuses"), node_id("Account Manager")) in edges
+    assert (node_id("Relationship Statuses"), node_id("Product Researcher")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Account Manager")) in edges
+    assert (node_id("Account Manager"), node_id("Account Manager Guidance")) in edges
+    assert (node_id("Relationship Statuses"), node_id("Salesforce Prospect Updater")) in edges
+    assert (node_id("Relationship Statuses"), node_id("Salesforce Account Updater")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Prospect Updater")) not in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Account Updater")) not in edges
     assert (node_id("Salesforce Prospect Updater"), node_id("Salesforce")) in edges
     assert (node_id("Salesforce Account Updater"), node_id("Salesforce")) in edges
     assert (node_id("Meeting Transcripts"), node_id("Agent Supervisor")) in edges
@@ -82,19 +116,31 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Product Strategy"), node_id("Product Manager")) in edges
     assert (node_id("Product Documentation"), node_id("Competitive Researcher")) in edges
     assert (node_id("Product Strategy"), node_id("Competitive Researcher")) in edges
+    assert (node_id("Positioning & Tone"), node_id("SDR Enablement", "agent-llm")) in edges
+    assert (node_id("Positioning & Tone"), node_id("Documentarian")) in edges
+    assert (node_id("Positioning & Tone"), node_id("Release Notes", "agent-llm")) in edges
+    assert not any(edge["target"] == node_id("Positioning & Tone") for edge in graph["edges"])
     assert (node_id("PRDs"), node_id("Engineering Planning")) in edges
     assert (node_id("Architecture Standards"), node_id("Engineering Planning")) in edges
     assert not any(edge["target"] == node_id("Architecture Standards") for edge in graph["edges"])
     assert (node_id("Engineering Planning"), node_id("Stories")) in edges
-    assert (node_id("Stories"), node_id("Jira")) in edges
+    assert (node_id("Stories"), node_id("Jira Updater")) in edges
+    assert (node_id("Jira Updater"), node_id("Jira")) in edges
+    assert (node_id("Stories"), node_id("Jira")) not in edges
     assert (node_id("Stories"), node_id("Engineering Manager")) in edges
     assert (node_id("Engineering Manager"), node_id("Cursor")) in edges
     assert (node_id("GitHub"), node_id("Documentarian")) in edges
     assert (node_id("GitHub"), node_id("Release Notes", "agent-llm")) in edges
     assert (node_id("Release Notes", "agent-llm"), node_id("Release Notes", "collection")) in edges
     assert (node_id("Documentarian"), node_id("Product Documentation")) in edges
-    assert (node_id("Product Documentation"), node_id("Notion")) in edges
+    assert (node_id("Product Documentation"), node_id("Notion Updater")) in edges
+    assert (node_id("Notion Updater"), node_id("Notion")) in edges
+    assert (node_id("Product Documentation"), node_id("Notion")) not in edges
     assert (node_id("Product Documentation"), node_id("In-App AI Support")) in edges
+    assert (node_id("Zendesk"), node_id("Zendesk Sync")) in edges
+    assert (node_id("Zendesk Sync"), node_id("Customer Issues")) in edges
+    assert (node_id("Zendesk"), node_id("Customer Issues")) not in edges
+    assert (node_id("Customer Issues"), node_id("CX Evangelist")) in edges
     assert (node_id("Product Documentation"), node_id("SDR Enablement", "agent-llm")) in edges
     assert (node_id("SDR Enablement", "agent-llm"), node_id("SDR Enablement", "document")) in edges
     assert not any(
@@ -102,7 +148,7 @@ def test_graph_seed_and_positions_persist() -> None:
         for edge in graph["edges"]
     )
 
-    zoom = next(node for node in graph["nodes"] if node["title"] == "Zoom")
+    zoom = next(node for node in graph["nodes"] if node["title"] == "Zoom Sync")
     put_graph_positions(
         PositionsUpdate(
             positions=[
@@ -117,7 +163,7 @@ def test_graph_seed_and_positions_persist() -> None:
         _auth(seed["tenant_id"]),
     )
     seed_dogfood()
-    moved = next(node for node in get_graph(_auth(seed["tenant_id"]))["nodes"] if node["title"] == "Zoom")
+    moved = next(node for node in get_graph(_auth(seed["tenant_id"]))["nodes"] if node["title"] == "Zoom Sync")
     assert moved["x"] == 42.0
     assert moved["y"] == 84.0
 

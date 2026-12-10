@@ -364,7 +364,7 @@ def _ensure_canvas_stubs(
             """,
             (
                 "SDR Enablement",
-                db.jsonb({"canvas_subtitle": "sales/sdr-enablement · mocked"}),
+                db.jsonb({"canvas_subtitle": "Talking points the inbound SDR uses on calls"}),
                 enablement_id,
             ),
         )
@@ -378,7 +378,7 @@ def _ensure_canvas_stubs(
             """,
             (
                 "Account & Prospect Conversations",
-                db.jsonb({"canvas_subtitle": "raw/account-prospect-conversations"}),
+                db.jsonb({"canvas_subtitle": "Transcripts of prospect and customer calls"}),
                 collection_id,
             ),
         )
@@ -391,7 +391,7 @@ def _ensure_canvas_stubs(
             (
                 db.jsonb(
                     {
-                        "canvas_subtitle": "specialist.tavus_sdr · A/B",
+                        "canvas_subtitle": "Qualifies inbound prospects and saves the call",
                         "canvas_status": "succeeded",
                     }
                 ),
@@ -404,17 +404,20 @@ def _ensure_canvas_stubs(
         "conversations": collection_id,
     }
     context_specs = [
-        ("gaps", "research/product-gaps", "document", "Product Gaps", "research/product-gaps"),
-        ("pains", "research/cx-pains", "document", "CX Pain Points", "research/cx-pains"),
-        ("prds", "product/prds", "collection", "PRDs", "product/prds"),
-        ("issues", "raw/customer-issues", "collection", "Customer Issues", "raw/customer-issues"),
-        ("intel", "research/competitive-intelligence", "document", "Competitive Intelligence", "research/competitive-intelligence"),
-        ("meetings", "raw/meeting-transcripts", "collection", "Meeting Transcripts", "raw/meeting-transcripts"),
-        ("standards", "engineering/architecture-standards", "guidance", "Architecture Standards", "engineering/architecture-standards"),
-        ("stories", "engineering/stories", "collection", "Stories", "engineering/stories"),
-        ("docs", "product/documentation", "document", "Product Documentation", "product/documentation"),
-        ("releases", "engineering/release-notes", "collection", "Release Notes", "engineering/release-notes"),
-        ("strategy", "product/strategy", "guidance", "Product Strategy", "product/strategy"),
+        ("gaps", "research/product-gaps", "document", "Product Gaps", "Product gaps and win/loss reasons from calls"),
+        ("pains", "research/cx-pains", "document", "CX Pain Points", "Main problems existing customers report"),
+        ("prds", "product/prds", "collection", "PRDs", "Product requirements for upcoming work"),
+        ("issues", "raw/customer-issues", "collection", "Customer Issues", "Support tickets and in-app help requests"),
+        ("intel", "research/competitive-intelligence", "document", "Competitive Intelligence", "How competitors compare with our product"),
+        ("meetings", "raw/meeting-transcripts", "collection", "Meeting Transcripts", "Transcripts of internal team meetings"),
+        ("standards", "engineering/architecture-standards", "guidance", "Architecture Standards", "Steers how engineering plans work"),
+        ("stories", "engineering/stories", "collection", "Stories", "Engineering work items broken out of PRDs"),
+        ("docs", "product/documentation", "document", "Product Documentation", "Product docs kept current with the code"),
+        ("releases", "engineering/release-notes", "collection", "Release Notes", "Notes on what shipped, for customers and staff"),
+        ("strategy", "product/strategy", "guidance", "Product Strategy", "Steers product priorities and direction"),
+        ("positioning", "product/positioning-tone", "guidance", "Positioning & Tone", "Steers how we talk about product"),
+        ("statuses", "sales/relationship-statuses", "collection", "Relationship Statuses", "Current standing of each prospect and account"),
+        ("am-guidance", "sales/account-manager-guidance", "collection", "Account Manager Guidance", "How account managers should handle each relationship"),
     ]
     for key, path, node_kind, title, subtitle in context_specs:
         contexts[key] = _ensure_stub_context(
@@ -434,7 +437,7 @@ def _ensure_canvas_stubs(
             "name": "Gong Sync",
             "department": "sales",
             "executor_kind": "python_connector",
-            "subtitle": "Pulls call transcripts",
+            "subtitle": "Pulls Gong Transcripts",
             "status": "succeeded",
             "output_key": None,
             "canvas_output_key": "conversations",
@@ -446,11 +449,11 @@ def _ensure_canvas_stubs(
             "name": "Product Researcher",
             "department": "product",
             "executor_kind": "llm",
-            "subtitle": "Gaps, win/loss reasons",
+            "subtitle": "Finds product gaps and win/loss reasons in calls",
             "status": "running",
             "output_key": "gaps",
             "canvas_output_key": None,
-            "source_keys": ["conversations"],
+            "source_keys": ["conversations", "statuses"],
         },
         {
             "key": "cx",
@@ -458,11 +461,11 @@ def _ensure_canvas_stubs(
             "name": "CX Evangelist",
             "department": "cx",
             "executor_kind": "llm",
-            "subtitle": "Top customer pain points",
+            "subtitle": "Collects the top pain points from customer calls",
             "status": "pending",
             "output_key": "pains",
             "canvas_output_key": None,
-            "source_keys": ["conversations"],
+            "source_keys": ["conversations", "issues"],
         },
         {
             "key": "pm",
@@ -470,7 +473,7 @@ def _ensure_canvas_stubs(
             "name": "Product Manager",
             "department": "product",
             "executor_kind": "llm",
-            "subtitle": "Writes PRDs",
+            "subtitle": "Writes PRDs from research, pains, and strategy",
             "status": "skipped",
             "output_key": "prds",
             "canvas_output_key": None,
@@ -482,11 +485,24 @@ def _ensure_canvas_stubs(
             "name": "Zendesk",
             "department": "cx",
             "executor_kind": "python_connector",
-            "subtitle": "Pulls support tickets",
+            "subtitle": "Provides MCP Access",
+            "status": "succeeded",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+        },
+        {
+            "key": "zendesk-sync",
+            "slug": "zendesk-sync",
+            "name": "Zendesk Sync",
+            "department": "cx",
+            "executor_kind": "llm",
+            "subtitle": "Pulls zendesk tickets",
             "status": "succeeded",
             "output_key": None,
             "canvas_output_key": "issues",
             "source_keys": [],
+            "source_agent_keys": ["zendesk"],
         },
         {
             "key": "support",
@@ -494,7 +510,7 @@ def _ensure_canvas_stubs(
             "name": "In-App AI Support",
             "department": "cx",
             "executor_kind": "specialist",
-            "subtitle": "specialist stub",
+            "subtitle": "Answers customers in-app using product docs",
             "status": "succeeded",
             "output_key": "issues",
             "canvas_output_key": None,
@@ -506,7 +522,7 @@ def _ensure_canvas_stubs(
             "name": "Competitive Researcher",
             "department": "marketing",
             "executor_kind": "specialist",
-            "subtitle": "specialist stub",
+            "subtitle": "Compares competitors using docs and strategy",
             "status": "succeeded",
             "output_key": "intel",
             "canvas_output_key": None,
@@ -515,10 +531,10 @@ def _ensure_canvas_stubs(
         {
             "key": "zoom",
             "slug": "zoom",
-            "name": "Zoom",
+            "name": "Zoom Sync",
             "department": "sales",
             "executor_kind": "python_connector",
-            "subtitle": "Pulls meeting transcripts",
+            "subtitle": "Pulls Zoom Transcripts",
             "status": "succeeded",
             "output_key": "meetings",
             "canvas_output_key": None,
@@ -530,7 +546,7 @@ def _ensure_canvas_stubs(
             "name": "Engineering Planning",
             "department": "engineering",
             "executor_kind": "specialist",
-            "subtitle": "specialist stub",
+            "subtitle": "Turns PRDs into stories that follow the standards",
             "status": "pending",
             "output_key": "stories",
             "canvas_output_key": None,
@@ -542,7 +558,20 @@ def _ensure_canvas_stubs(
             "name": "Jira",
             "department": "engineering",
             "executor_kind": "python_connector",
-            "subtitle": "Receives stories",
+            "subtitle": "Provides MCP Access",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["jira-updater"],
+        },
+        {
+            "key": "jira-updater",
+            "slug": "jira-updater",
+            "name": "Jira Updater",
+            "department": "engineering",
+            "executor_kind": "llm",
+            "subtitle": "Updates Jira with engineering stories",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -554,7 +583,7 @@ def _ensure_canvas_stubs(
             "name": "Engineering Manager",
             "department": "engineering",
             "executor_kind": "specialist",
-            "subtitle": "specialist stub",
+            "subtitle": "Hands stories to Cursor to implement",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -566,7 +595,7 @@ def _ensure_canvas_stubs(
             "name": "Cursor",
             "department": "engineering",
             "executor_kind": "python_connector",
-            "subtitle": "Implements stories",
+            "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -579,7 +608,7 @@ def _ensure_canvas_stubs(
             "name": "GitHub",
             "department": "engineering",
             "executor_kind": "python_connector",
-            "subtitle": "Source repository",
+            "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -591,7 +620,7 @@ def _ensure_canvas_stubs(
             "name": "Release Notes",
             "department": "engineering",
             "executor_kind": "llm",
-            "subtitle": "Writes release notes",
+            "subtitle": "Writes release notes from changes in GitHub",
             "status": "pending",
             "output_key": "releases",
             "canvas_output_key": None,
@@ -604,7 +633,7 @@ def _ensure_canvas_stubs(
             "name": "Documentarian",
             "department": "product",
             "executor_kind": "llm",
-            "subtitle": "Writes product documentation",
+            "subtitle": "Updates product docs from changes in GitHub",
             "status": "pending",
             "output_key": "docs",
             "canvas_output_key": None,
@@ -617,7 +646,20 @@ def _ensure_canvas_stubs(
             "name": "Notion",
             "department": "product",
             "executor_kind": "python_connector",
-            "subtitle": "Publishes documentation",
+            "subtitle": "Provides MCP Access",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["notion-updater"],
+        },
+        {
+            "key": "notion-updater",
+            "slug": "notion-updater",
+            "name": "Notion Updater",
+            "department": "product",
+            "executor_kind": "llm",
+            "subtitle": "Updates Notion with product documentation",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -629,7 +671,7 @@ def _ensure_canvas_stubs(
             "name": "SDR Enablement",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Updates enablement",
+            "subtitle": "Keeps SDR enablement current with product docs",
             "status": "pending",
             "output_key": "enablement",
             "canvas_output_key": None,
@@ -641,11 +683,11 @@ def _ensure_canvas_stubs(
             "name": "Salesforce Prospect Updater",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Updates prospects",
+            "subtitle": "Updates prospect records in Salesforce",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
-            "source_keys": ["conversations"],
+            "source_keys": ["statuses"],
         },
         {
             "key": "sf-account",
@@ -653,11 +695,35 @@ def _ensure_canvas_stubs(
             "name": "Salesforce Account Updater",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Updates accounts",
+            "subtitle": "Updates account records in Salesforce",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
+            "source_keys": ["statuses"],
+        },
+        {
+            "key": "relationship-status",
+            "slug": "relationship-status-updater",
+            "name": "Relationship Status Updater",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Tracks where each prospect and account stands",
+            "status": "pending",
+            "output_key": "statuses",
+            "canvas_output_key": None,
             "source_keys": ["conversations"],
+        },
+        {
+            "key": "account-manager",
+            "slug": "account-manager",
+            "name": "Account Manager",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Writes guidance for managing account relationships",
+            "status": "pending",
+            "output_key": "am-guidance",
+            "canvas_output_key": None,
+            "source_keys": ["statuses", "conversations"],
         },
         {
             "key": "salesforce",
@@ -665,7 +731,7 @@ def _ensure_canvas_stubs(
             "name": "Salesforce",
             "department": "sales",
             "executor_kind": "python_connector",
-            "subtitle": "CRM connector",
+            "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -678,7 +744,7 @@ def _ensure_canvas_stubs(
             "name": "Agent Supervisor",
             "department": "operations",
             "executor_kind": "specialist",
-            "subtitle": "Flags misaligned direction",
+            "subtitle": "Flags meetings that drift from company direction",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
@@ -693,6 +759,32 @@ def _ensure_canvas_stubs(
             contexts=contexts,
         )
 
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["cx"],
+        context_id=contexts["issues"],
+        slot_name="issues",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["researcher"],
+        context_id=contexts["statuses"],
+        slot_name="statuses",
+    )
+    _drop_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["jira"],
+        context_id=contexts["stories"],
+    )
+    _drop_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["notion"],
+        context_id=contexts["docs"],
+    )
     _ensure_agent_source(
         conn,
         tenant_id=tenant_id,
@@ -728,6 +820,41 @@ def _ensure_canvas_stubs(
         context_id=contexts["strategy"],
         slot_name="strategy",
     )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["enablement-agent"],
+        context_id=contexts["positioning"],
+        slot_name="positioning",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["documentarian"],
+        context_id=contexts["positioning"],
+        slot_name="positioning",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["release-notes"],
+        context_id=contexts["positioning"],
+        slot_name="positioning",
+    )
+    for key in ("sf-prospect", "sf-account"):
+        _drop_agent_source(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agents[key],
+            context_id=collection_id,
+        )
+        _ensure_agent_source(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agents[key],
+            context_id=contexts["statuses"],
+            slot_name="statuses",
+        )
     _remove_feature_analysis(conn, tenant_id)
     for spec in agent_specs:
         source_keys = spec.get("source_agent_keys") or []
@@ -752,8 +879,9 @@ def _ensure_canvas_stubs(
         ("agent", agents["pm"], 1260.0, 50.0, None),
         ("context", contexts["prds"], 1580.0, 50.0, None),
         ("agent", agents["zendesk"], 0.0, 320.0, None),
+        ("agent", agents["zendesk-sync"], 160.0, 320.0, None),
         ("agent", agents["support"], 0.0, 460.0, None),
-        ("context", contexts["issues"], 300.0, 390.0, None),
+        ("context", contexts["issues"], 340.0, 390.0, None),
         ("agent", agents["competitive"], 620.0, 390.0, None),
         ("context", contexts["intel"], 940.0, 390.0, None),
         ("agent", agents["zoom"], 0.0, 640.0, None),
@@ -761,6 +889,7 @@ def _ensure_canvas_stubs(
         ("context", contexts["standards"], 1900.0, -80.0, None),
         ("agent", agents["planning"], 2220.0, 20.0, None),
         ("context", contexts["stories"], 2540.0, 20.0, None),
+        ("agent", agents["jira-updater"], 2700.0, -80.0, None),
         ("agent", agents["jira"], 2860.0, -80.0, None),
         ("agent", agents["engmgr"], 2860.0, 120.0, None),
         ("agent", agents["cursor"], 3180.0, 120.0, None),
@@ -769,12 +898,18 @@ def _ensure_canvas_stubs(
         ("context", contexts["releases"], 3410.0, 220.0, None),
         ("agent", agents["documentarian"], 1900.0, 480.0, None),
         ("context", contexts["docs"], 2220.0, 480.0, None),
+        ("agent", agents["notion-updater"], 2380.0, 400.0, None),
         ("agent", agents["notion"], 2540.0, 400.0, None),
         ("agent", agents["enablement-agent"], 2540.0, 560.0, None),
         ("agent", agents["sf-prospect"], 620.0, -420.0, None),
         ("agent", agents["sf-account"], 620.0, -300.0, None),
         ("agent", agents["salesforce"], 940.0, -360.0, None),
         ("agent", agents["supervisor"], 600.0, 596.0, None),
+        ("context", contexts["positioning"], 32.0, 700.0, None),
+        ("agent", agents["relationship-status"], 460.0, -360.0, None),
+        ("context", contexts["statuses"], 780.0, -540.0, None),
+        ("agent", agents["account-manager"], 1100.0, -540.0, None),
+        ("context", contexts["am-guidance"], 1420.0, -540.0, None),
     ]
     with conn.cursor() as cur:
         for node_type, node_id, x, y, legacy in positions:
@@ -875,6 +1010,26 @@ def _ensure_stub_agent(
         )
         row = cur.fetchone()
         if row and row["active_version_id"]:
+            cur.execute(
+                "update agents set name = %s where id = %s",
+                (spec["name"], row["id"]),
+            )
+            cur.execute(
+                """
+                update agent_versions
+                set config = config || %s::jsonb
+                where id = %s
+                """,
+                (
+                    db.jsonb(
+                        {
+                            "canvas_subtitle": spec["subtitle"],
+                            "canvas_output_context_id": canvas_output_id,
+                        }
+                    ),
+                    row["active_version_id"],
+                ),
+            )
             return row["id"]
 
         agent_id = row["id"] if row else uuid7()
@@ -988,6 +1143,27 @@ def _remove_feature_analysis(conn, tenant_id: UUID) -> None:
             cur.execute("delete from agents where id = %s", (agent["id"],))
         if context:
             cur.execute("delete from contexts where id = %s", (context["id"],))
+
+
+def _drop_agent_source(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    context_id: UUID,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute("select active_version_id from agents where id = %s", (agent_id,))
+        row = cur.fetchone()
+        if not row or not row["active_version_id"]:
+            return
+        cur.execute(
+            """
+            delete from agent_version_sources
+            where tenant_id = %s and agent_version_id = %s and source_context_id = %s
+            """,
+            (tenant_id, row["active_version_id"], context_id),
+        )
 
 
 def _ensure_agent_source(

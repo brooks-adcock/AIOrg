@@ -45,17 +45,17 @@ const base = (id: string, data: GraphFlowNode['data']): GraphFlowNode => ({
 })
 
 export const Connector: Story = {
-  render: () => <NodePreview node={base('c', { kind: 'connector', title: 'Gong Sync', subtitle: 'Pulls call transcripts', status: 'succeeded' })} />,
+  render: () => <NodePreview node={base('c', { kind: 'connector', title: 'Notion', subtitle: 'Provides MCP Access', status: 'succeeded' })} />,
 }
 
 export const Collection: Story = {
-  render: () => <NodePreview node={base('col', { kind: 'collection', title: 'Prospect Calls', subtitle: 'raw/calls · prospect' })} />,
+  render: () => <NodePreview node={base('col', { kind: 'collection', title: 'Prospect Calls', subtitle: 'Transcripts of prospect and customer calls' })} />,
 }
 
 export const Agent: Story = {
-  render: () => <NodePreview node={base('a', { kind: 'agent-llm', title: 'Product Researcher', subtitle: 'Gaps, win/loss reasons', status: 'running' })} />,
+  render: () => <NodePreview node={base('a', { kind: 'agent-llm', title: 'Product Researcher', subtitle: 'Finds product gaps and win/loss reasons in calls', status: 'running' })} />,
 }
 
 export const Document: Story = {
-  render: () => <NodePreview node={base('d', { kind: 'document', title: 'Product Gaps', subtitle: 'research/product-gaps' })} />,
+  render: () => <NodePreview node={base('d', { kind: 'document', title: 'Product Gaps', subtitle: 'Product gaps and win/loss reasons from calls' })} />,
 }
