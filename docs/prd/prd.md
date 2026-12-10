@@ -45,4 +45,4 @@ A **Reports** section in the left-hand menu surfaces operational views built fro
 Metering has two product use cases to define after the graph discussion.
 
 - **AIOrg usage and billing.** Define how AIOrg measures its own usage, how external vendors and Langfuse contribute, and what users see about usage and billing in the application.
-- **Customer metering.** Define how customers can use AIOrg's metering capabilities for their own usage via segmented metering streams. Account-level product usage (catching silent churn and quiet expansion) belongs here rather than in standalone product-analytics connectors, rolling directly into `Account Updater`, `Account Manager`, and the `Account Health` and `Upcoming Renewals` reports.
+- **Customer metering.** Define how customers can use AIOrg's metering capabilities for their own usage via segmented metering streams. Account-level product usage (catching silent churn and quiet expansion) belongs here rather than in standalone product-analytics connectors, rolling directly into `Account Updater`, `Account Manager Assistant`, and the `Account Health` and `Upcoming Renewals` reports.

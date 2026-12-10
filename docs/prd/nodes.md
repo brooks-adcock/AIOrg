@@ -70,7 +70,7 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Responsibility:** Mirror AIOrg-owned operational opportunity context (qualification, blockers, next steps) back into Salesforce.
 - **Inputs → Output:** `Opportunities` → `Salesforce`.
 
-### Account Manager (`llm` — Starter)
+### Account Manager Assistant (`llm` — Starter)
 - **Responsibility:** Review account state, recent calls, and human-authored guidance to queue concrete follow-ups, outreach, and QBR actions.
 - **Inputs → Output:** `Accounts`, `Account & Prospect Conversations`, `Account Manager Guidance` → `Account Actions`.
 - **Boundary:** Queues recommended actions for human execution rather than running autonomous customer communications.

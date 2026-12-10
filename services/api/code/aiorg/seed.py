@@ -827,7 +827,7 @@ def _ensure_canvas_stubs(
         {
             "key": "account-manager",
             "slug": "account-manager",
-            "name": "Account Manager",
+            "name": "Account Manager Assistant",
             "department": "sales",
             "executor_kind": "llm",
             "subtitle": "Queues account actions from accounts, calls, and guidance",

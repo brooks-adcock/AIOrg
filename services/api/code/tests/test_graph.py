@@ -117,7 +117,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Battlecard Writer" in titles
     battlecard_writer = next(node for node in graph["nodes"] if node["title"] == "Battlecard Writer")
     assert battlecard_writer["kind"] == "agent-llm"
-    assert "Account Manager" in titles
+    assert "Account Manager Assistant" in titles
+    assert "Account Manager" not in titles
     assert "Salesforce Prospect Updater" not in titles
     assert "Salesforce Account Updater" in titles
     assert "Salesforce Opportunity Updater" in titles
@@ -169,12 +170,12 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Opportunity Updater"), node_id("Opportunities")) in edges
     assert (node_id("Accounts"), node_id("Product Researcher")) in edges
     assert (node_id("Opportunities"), node_id("Product Researcher")) in edges
-    assert (node_id("Accounts"), node_id("Account Manager")) in edges
-    assert (node_id("Account & Prospect Conversations"), node_id("Account Manager")) in edges
-    assert (node_id("Account Manager Guidance"), node_id("Account Manager")) in edges
+    assert (node_id("Accounts"), node_id("Account Manager Assistant")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Account Manager Assistant")) in edges
+    assert (node_id("Account Manager Guidance"), node_id("Account Manager Assistant")) in edges
     assert not any(edge["target"] == node_id("Account Manager Guidance") for edge in graph["edges"])
-    assert (node_id("Account Manager"), node_id("Account Actions")) in edges
-    assert (node_id("Account Manager"), node_id("Account Manager Guidance")) not in edges
+    assert (node_id("Account Manager Assistant"), node_id("Account Actions")) in edges
+    assert (node_id("Account Manager Assistant"), node_id("Account Manager Guidance")) not in edges
     assert (node_id("Product Documentation"), node_id("AE Enablement", "agent-llm")) in edges
     assert (node_id("Positioning & Tone"), node_id("AE Enablement", "agent-llm")) in edges
     assert (node_id("Battlecards"), node_id("AE Enablement", "agent-llm")) in edges

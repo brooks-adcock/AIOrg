@@ -363,6 +363,8 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
       onNodeClick={onNodeClick}
       onNodeDragStop={onNodeDragStop}
       defaultEdgeOptions={defaultEdgeOptions}
+      snapToGrid
+      snapGrid={[20, 20]}
       fitView
       minZoom={0.05}
       proOptions={{ hideAttribution: true }}
