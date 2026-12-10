@@ -13,7 +13,7 @@ export default function App() {
   const [agentId, setAgentId] = useState<string | null>(null)
 
   async function onSelectNode(node: GraphFlowNode) {
-    if (node.data.kind !== 'agent-specialist') return
+    if (node.id !== 'sdr') return
     setInspectorOpen(true)
     if (agentId) return
     try {
