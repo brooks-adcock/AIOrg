@@ -6,6 +6,7 @@ import {
   type Edge,
   type EdgeProps,
 } from '@xyflow/react'
+import { RotateCcwIcon } from 'lucide-react'
 
 export type RoutePoint = { x: number; y: number }
 
@@ -173,6 +174,25 @@ function roundedPath(points: RoutePoint[], radius: number): string {
   return path
 }
 
+/** Point halfway along the polyline, used to anchor the on-line reset control. */
+function midpoint(points: RoutePoint[]): RoutePoint {
+  if (points.length === 0) return { x: 0, y: 0 }
+  if (points.length === 1) return points[0]
+  const lengths = points.slice(1).map((point, i) => Math.hypot(point.x - points[i].x, point.y - points[i].y))
+  const total = lengths.reduce((sum, len) => sum + len, 0)
+  let remaining = total / 2
+  for (let i = 0; i < lengths.length; i += 1) {
+    if (remaining <= lengths[i]) {
+      const t = lengths[i] ? remaining / lengths[i] : 0
+      const a = points[i]
+      const b = points[i + 1]
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+    }
+    remaining -= lengths[i]
+  }
+  return points[points.length - 1]
+}
+
 export function RoutedStepEdge({
   id,
   source,
@@ -234,6 +254,9 @@ export function RoutedStepEdge({
     }
   })
 
+  const hasCustomRoute = stored.length > 0
+  const resetAnchor = midpoint(corners)
+
   return (
     <>
       <BaseEdge
@@ -253,12 +276,6 @@ export function RoutedStepEdge({
         style={{ pointerEvents: 'stroke' }}
         onMouseEnter={reveal}
         onMouseLeave={conceal}
-        onPointerDown={(event) => {
-          if (!event.shiftKey) return
-          event.stopPropagation()
-          event.preventDefault()
-          resetRoute()
-        }}
       />
       {showHandles ? (
         <EdgeLabelRenderer>
@@ -282,10 +299,6 @@ export function RoutedStepEdge({
                 onPointerDown={(event) => {
                   event.stopPropagation()
                   event.preventDefault()
-                  if (event.shiftKey) {
-                    resetRoute()
-                    return
-                  }
                   const startPolyline = corners
                   const segmentIndex = segment.index
                   setDragging(true)
@@ -308,6 +321,28 @@ export function RoutedStepEdge({
                 }}
               />
             ))}
+          {hasCustomRoute ? (
+            <button
+              type="button"
+              aria-label="Reset connector"
+              title="Reset connector"
+              className="nodrag nopan absolute grid size-5 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-sm transition-colors hover:text-foreground"
+              style={{
+                transform: `translate(-50%, -50%) translate(${resetAnchor.x}px, ${resetAnchor.y}px)`,
+                pointerEvents: 'all',
+                cursor: 'pointer',
+              }}
+              onMouseEnter={reveal}
+              onMouseLeave={conceal}
+              onPointerDown={(event) => {
+                event.stopPropagation()
+                event.preventDefault()
+                resetRoute()
+              }}
+            >
+              <RotateCcwIcon className="size-3" />
+            </button>
+          ) : null}
         </EdgeLabelRenderer>
       ) : null}
     </>

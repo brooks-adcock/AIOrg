@@ -15,6 +15,7 @@ import {
   type Connection,
   type OnNodeDrag,
 } from '@xyflow/react'
+import { BroomSparklesIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import '@xyflow/react/dist/style.css'
 
@@ -323,6 +324,7 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
           disabled={layingOut}
           onClick={() => setConfirmOpen(true)}
         >
+          <BroomSparklesIcon />
           {layingOut ? 'Arranging…' : 'Feng shui'}
         </Button>
       </Panel>
@@ -339,8 +341,11 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
     <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Feng shui</DialogTitle>
-          <DialogDescription>This will move everything around.</DialogDescription>
+          <DialogTitle>Auto-arrange the graph?</DialogTitle>
+          <DialogDescription>
+            This repositions every node and reroutes its connectors, replacing the current layout.
+            It can&rsquo;t be undone.
+          </DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setConfirmOpen(false)}>
