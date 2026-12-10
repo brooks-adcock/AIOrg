@@ -103,9 +103,7 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Battlecards" in titles
     battlecards = next(node for node in graph["nodes"] if node["title"] == "Battlecards")
     assert battlecards["kind"] == "document"
-    assert "Account Executive" in titles
-    account_executive = next(node for node in graph["nodes"] if node["title"] == "Account Executive")
-    assert account_executive["kind"] == "agent-specialist"
+    assert "Account Executive" not in titles
     ae_enablement_agent = next(
         node for node in graph["nodes"] if node["title"] == "AE Enablement" and node["kind"] == "agent-llm"
     )
@@ -130,6 +128,21 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Notion" in titles
     assert "Prospect Calls" not in titles
     assert "Customer Calls" not in titles
+    assert "Pricing & Packaging" in titles
+    pricing_packaging = next(node for node in graph["nodes"] if node["title"] == "Pricing & Packaging")
+    assert pricing_packaging["kind"] == "guidance"
+    assert "Escalations" in titles
+    escalations = next(node for node in graph["nodes"] if node["title"] == "Escalations")
+    assert escalations["kind"] == "collection"
+    assert "Support Agent" in titles
+    support_agent = next(node for node in graph["nodes"] if node["title"] == "Support Agent")
+    assert support_agent["kind"] == "agent-specialist"
+    assert "Zendesk Updater" in titles
+    zendesk_updater = next(node for node in graph["nodes"] if node["title"] == "Zendesk Updater")
+    assert zendesk_updater["kind"] == "agent-llm"
+    assert "Escalation Router" in titles
+    escalation_router = next(node for node in graph["nodes"] if node["title"] == "Escalation Router")
+    assert escalation_router["kind"] == "agent-llm"
 
     by_title = {}
     for node in graph["nodes"]:
@@ -162,10 +175,6 @@ def test_graph_seed_and_positions_persist() -> None:
     assert not any(edge["target"] == node_id("Account Manager Guidance") for edge in graph["edges"])
     assert (node_id("Account Manager"), node_id("Account Actions")) in edges
     assert (node_id("Account Manager"), node_id("Account Manager Guidance")) not in edges
-    assert (node_id("AE Enablement", "document"), node_id("Account Executive")) in edges
-    assert (node_id("Accounts"), node_id("Account Executive")) in edges
-    assert (node_id("Opportunities"), node_id("Account Executive")) in edges
-    assert (node_id("Account Executive"), node_id("Account & Prospect Conversations")) in edges
     assert (node_id("Product Documentation"), node_id("AE Enablement", "agent-llm")) in edges
     assert (node_id("Positioning & Tone"), node_id("AE Enablement", "agent-llm")) in edges
     assert (node_id("Battlecards"), node_id("AE Enablement", "agent-llm")) in edges
@@ -221,6 +230,28 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Zendesk Sync"), node_id("Customer Issues")) in edges
     assert (node_id("Zendesk"), node_id("Customer Issues")) not in edges
     assert (node_id("Customer Issues"), node_id("CX Evangelist")) in edges
+    assert (node_id("Pricing & Packaging"), node_id("SDR Enablement", "agent-llm")) in edges
+    assert (node_id("Pricing & Packaging"), node_id("AE Enablement", "agent-llm")) in edges
+    assert not any(edge["target"] == node_id("Pricing & Packaging") for edge in graph["edges"])
+    assert (node_id("Customer Issues"), node_id("Account Updater")) in edges
+    assert (node_id("Customer Issues"), node_id("Support Agent")) in edges
+    assert (node_id("Product Documentation"), node_id("Support Agent")) in edges
+    assert (node_id("Support Agent"), node_id("Zendesk Updater")) in edges
+    assert (node_id("Zendesk Updater"), node_id("Zendesk")) in edges
+    assert (node_id("Customer Issues"), node_id("Escalation Router")) in edges
+    assert (node_id("Escalation Router"), node_id("Escalations")) in edges
+    assert "Bugs" in titles
+    bugs_node = next(node for node in graph["nodes"] if node["title"] == "Bugs")
+    assert bugs_node["kind"] == "collection"
+    assert "Bug Triage" in titles
+    bug_triage = next(node for node in graph["nodes"] if node["title"] == "Bug Triage")
+    assert bug_triage["kind"] == "agent-llm"
+    assert (node_id("Escalations"), node_id("Bug Triage")) in edges
+    assert (node_id("Customer Issues"), node_id("Bug Triage")) in edges
+    assert (node_id("Accounts"), node_id("Bug Triage")) in edges
+    assert (node_id("Bug Triage"), node_id("Bugs")) in edges
+    assert (node_id("Bugs"), node_id("Engineering Planning")) in edges
+    assert (node_id("Bugs"), node_id("Jira Updater")) in edges
     assert (node_id("Product Documentation"), node_id("SDR Enablement", "agent-llm")) in edges
     assert (node_id("SDR Enablement", "agent-llm"), node_id("SDR Enablement", "document")) in edges
     assert not any(

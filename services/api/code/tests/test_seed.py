@@ -79,7 +79,7 @@ def test_dogfood_crm_seed_idempotent_counts() -> None:
     second = _counts()
     assert first == second
     assert first[0] == 3
-    assert first[1] == 3
+    assert first[1] == 5
     assert first[2] == 3
 
 

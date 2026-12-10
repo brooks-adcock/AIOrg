@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import {
+  BarChart3Icon,
   Building2Icon,
   FlagIcon,
   PlugIcon,
@@ -13,7 +14,7 @@ import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
 
-export type AppView = 'map' | 'crm'
+export type AppView = 'map' | 'crm' | 'reports'
 
 interface NavItem {
   icon: LucideIcon
@@ -28,6 +29,7 @@ const NAV: NavEntry[] = [
   { icon: PlugIcon, label: 'Connectors' },
   { icon: FlagIcon, label: 'Red Flags' },
   { icon: Building2Icon, label: 'Accounts & Prospects', view: 'crm' },
+  { icon: BarChart3Icon, label: 'Reports', view: 'reports' },
   { divider: true },
   { icon: ReceiptIcon, label: 'Usage & Billing' },
 ]
@@ -35,6 +37,7 @@ const NAV: NavEntry[] = [
 const SUBTITLE: Record<AppView, string> = {
   map: 'Default org graph',
   crm: 'Accounts & Prospects',
+  reports: 'Reports',
 }
 
 /** App chrome: top bar + left rail. `children` fills the work area. */

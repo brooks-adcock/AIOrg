@@ -2,6 +2,7 @@ import { useState } from 'react'
 
 import { AppShell, type AppView } from '@/components/app-shell'
 import { AccountsView } from '@/components/crm/accounts-view'
+import { ReportsView } from '@/components/reports/reports-view'
 import { OrgGraph } from '@/components/graph/org-graph'
 import type { GraphFlowNode } from '@/components/graph/graph-node'
 import { SdrInspector } from '@/components/graph/sdr-inspector'
@@ -29,8 +30,10 @@ export default function App() {
           <OrgGraph onSelectNode={onSelectNode} />
           <SdrInspector open={inspectorOpen} onOpenChange={setInspectorOpen} agentId={agentId} />
         </>
-      ) : (
+      ) : activeView === 'crm' ? (
         <AccountsView />
+      ) : (
+        <ReportsView />
       )}
     </AppShell>
   )

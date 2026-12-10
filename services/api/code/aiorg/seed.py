@@ -427,6 +427,27 @@ def _ensure_canvas_stubs(
         ("account-actions", "sales/account-actions", "collection", "Account Actions", "Queued outreach, QBRs, and follow-ups"),
         ("objection-handling", "marketing/objection-handling", "document", "Objection Handling", "Current objections and approved responses"),
         ("battlecards", "marketing/battlecards", "document", "Battlecards", "Sales-facing competitive notes"),
+        (
+            "pricing-packaging",
+            "sales/pricing-packaging",
+            "guidance",
+            "Pricing & Packaging",
+            "Steers what can be sold and at what price",
+        ),
+        (
+            "escalations",
+            "cx/escalations",
+            "collection",
+            "Escalations",
+            "Tickets that need engineering or a human owner",
+        ),
+        (
+            "bugs",
+            "engineering/bugs",
+            "collection",
+            "Bugs",
+            "Prioritized product defects triaged from customer issues",
+        ),
     ]
     for key, path, node_kind, title, subtitle in context_specs:
         contexts[key] = _ensure_stub_context(
@@ -505,6 +526,7 @@ def _ensure_canvas_stubs(
             "output_key": None,
             "canvas_output_key": None,
             "source_keys": [],
+            "source_agent_keys": ["zendesk-updater"],
         },
         {
             "key": "zendesk-sync",
@@ -518,6 +540,43 @@ def _ensure_canvas_stubs(
             "canvas_output_key": "issues",
             "source_keys": [],
             "source_agent_keys": ["zendesk"],
+        },
+        {
+            "key": "support-agent",
+            "slug": "support-agent",
+            "name": "Support Agent",
+            "department": "cx",
+            "executor_kind": "specialist",
+            "subtitle": "Drafts suggested replies and internal notes for support tickets",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["issues", "docs"],
+        },
+        {
+            "key": "zendesk-updater",
+            "slug": "zendesk-updater",
+            "name": "Zendesk Updater",
+            "department": "cx",
+            "executor_kind": "llm",
+            "subtitle": "Writes drafted replies and internal notes back to Zendesk",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["support-agent"],
+        },
+        {
+            "key": "escalation-router",
+            "slug": "escalation-router",
+            "name": "Escalation Router",
+            "department": "cx",
+            "executor_kind": "llm",
+            "subtitle": "Routes unresolved defects and urgent issues out of Customer Issues",
+            "status": "pending",
+            "output_key": "escalations",
+            "canvas_output_key": None,
+            "source_keys": ["issues"],
         },
         {
             "key": "support",
@@ -556,16 +615,28 @@ def _ensure_canvas_stubs(
             "source_keys": [],
         },
         {
+            "key": "bug-triage",
+            "slug": "bug-triage",
+            "name": "Bug Triage",
+            "department": "engineering",
+            "executor_kind": "llm",
+            "subtitle": "Turns escalations and customer issues into prioritized bugs",
+            "status": "pending",
+            "output_key": "bugs",
+            "canvas_output_key": None,
+            "source_keys": ["escalations", "issues", "accounts"],
+        },
+        {
             "key": "planning",
             "slug": "engineering-planning",
             "name": "Engineering Planning",
             "department": "engineering",
             "executor_kind": "specialist",
-            "subtitle": "Turns PRDs into stories that follow the standards",
+            "subtitle": "Turns prioritized PRDs and bugs into stories that follow the standards",
             "status": "pending",
             "output_key": "stories",
             "canvas_output_key": None,
-            "source_keys": ["prds", "standards"],
+            "source_keys": ["prds", "bugs", "standards"],
         },
         {
             "key": "jira",
@@ -586,11 +657,11 @@ def _ensure_canvas_stubs(
             "name": "Jira Updater",
             "department": "engineering",
             "executor_kind": "llm",
-            "subtitle": "Updates Jira with engineering stories",
+            "subtitle": "Updates Jira with engineering stories and bugs",
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
-            "source_keys": ["stories"],
+            "source_keys": ["stories", "bugs"],
         },
         {
             "key": "engmgr",
@@ -690,7 +761,7 @@ def _ensure_canvas_stubs(
             "status": "pending",
             "output_key": "enablement",
             "canvas_output_key": None,
-            "source_keys": ["docs", "positioning", "objection-handling"],
+            "source_keys": ["docs", "positioning", "objection-handling", "pricing-packaging"],
         },
         {
             "key": "account-updater",
@@ -698,11 +769,11 @@ def _ensure_canvas_stubs(
             "name": "Account Updater",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Updates account relationship status and context from calls",
+            "subtitle": "Updates account relationship status, health, and context from calls and issues",
             "status": "pending",
             "output_key": "accounts",
             "canvas_output_key": None,
-            "source_keys": ["conversations"],
+            "source_keys": ["conversations", "issues"],
         },
         {
             "key": "opportunity-updater",
@@ -766,18 +837,6 @@ def _ensure_canvas_stubs(
             "source_keys": ["accounts", "conversations", "am-guidance"],
         },
         {
-            "key": "ae",
-            "slug": "account-executive",
-            "name": "Account Executive",
-            "department": "sales",
-            "executor_kind": "specialist",
-            "subtitle": "Takes qualified leads through discovery, demo, and close",
-            "status": "pending",
-            "output_key": None,
-            "canvas_output_key": "conversations",
-            "source_keys": ["ae-enablement", "accounts", "opportunities"],
-        },
-        {
             "key": "ae-enablement-agent",
             "slug": "ae-enablement",
             "name": "AE Enablement",
@@ -787,7 +846,7 @@ def _ensure_canvas_stubs(
             "status": "pending",
             "output_key": "ae-enablement",
             "canvas_output_key": None,
-            "source_keys": ["docs", "positioning", "battlecards", "objection-handling"],
+            "source_keys": ["docs", "positioning", "battlecards", "objection-handling", "pricing-packaging"],
         },
         {
             "key": "handoff-writer",
@@ -979,6 +1038,41 @@ def _ensure_canvas_stubs(
     _ensure_agent_source(
         conn,
         tenant_id=tenant_id,
+        agent_id=agents["enablement-agent"],
+        context_id=contexts["pricing-packaging"],
+        slot_name="pricing-packaging",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["ae-enablement-agent"],
+        context_id=contexts["pricing-packaging"],
+        slot_name="pricing-packaging",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["account-updater"],
+        context_id=contexts["issues"],
+        slot_name="issues",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["planning"],
+        context_id=contexts["bugs"],
+        slot_name="bugs",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["jira-updater"],
+        context_id=contexts["bugs"],
+        slot_name="bugs",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
         agent_id=agents["documentarian"],
         context_id=contexts["positioning"],
         slot_name="positioning",
@@ -1052,7 +1146,6 @@ def _ensure_canvas_stubs(
         ("agent", agents["account-manager"], 1100.0, -540.0, None),
         ("context", contexts["am-guidance"], 1420.0, -540.0, None),
         ("context", contexts["account-actions"], 1740.0, -540.0, None),
-        ("agent", agents["ae"], 460.0, -80.0, None),
         ("context", contexts["ae-enablement"], 160.0, -80.0, None),
         ("agent", agents["ae-enablement-agent"], 160.0, -200.0, None),
         ("agent", agents["handoff-writer"], 1100.0, -300.0, None),
@@ -1061,6 +1154,13 @@ def _ensure_canvas_stubs(
         ("context", contexts["objection-handling"], 940.0, 520.0, None),
         ("agent", agents["battlecard-writer"], 1100.0, 520.0, None),
         ("context", contexts["battlecards"], 1320.0, 520.0, None),
+        ("context", contexts["pricing-packaging"], 480.0, -120.0, None),
+        ("context", contexts["escalations"], 660.0, 390.0, None),
+        ("agent", agents["support-agent"], 180.0, 480.0, None),
+        ("agent", agents["zendesk-updater"], 90.0, 400.0, None),
+        ("agent", agents["escalation-router"], 500.0, 320.0, None),
+        ("agent", agents["bug-triage"], 940.0, 320.0, None),
+        ("context", contexts["bugs"], 1260.0, 320.0, None),
     ]
     with conn.cursor() as cur:
         for node_type, node_id, x, y, legacy in positions:
@@ -1333,7 +1433,11 @@ def _remove_legacy_crm_nodes(conn, tenant_id: UUID) -> None:
             """,
             (
                 tenant_id,
-                ["relationship-status-updater", "salesforce-prospect-updater"],
+                [
+                    "relationship-status-updater",
+                    "salesforce-prospect-updater",
+                    "account-executive",
+                ],
             ),
         )
         agents = cur.fetchall()
@@ -1733,6 +1837,156 @@ def _ensure_dogfood_crm_data(
             actor_type="human",
             actor_id="seed",
             change_summary="Seed contact",
+        )
+
+    pindrop_id = account_context_ids.get("sf-acc-pindrop")
+    closed_opportunity_specs = (
+        (
+            pindrop_id,
+            "Pindrop Initial Annual",
+            {
+                "commercial": {
+                    "account_context_id": pindrop_id,
+                    "name": "Pindrop Initial Annual",
+                    "stage": "closed_won",
+                    "amount_cents": 18_000_000,
+                    "probability_pct": 100,
+                    "close_date": "2026-04-01",
+                    "is_closed": True,
+                    "is_won": True,
+                    "owner": "Maya Chen",
+                },
+            },
+        ),
+        (
+            northstar_id,
+            "Northstar Enterprise Eval",
+            {
+                "commercial": {
+                    "account_context_id": northstar_id,
+                    "name": "Northstar Enterprise Eval",
+                    "stage": "closed_lost",
+                    "amount_cents": 12_000_000,
+                    "probability_pct": 0,
+                    "close_date": "2026-10-15",
+                    "is_closed": True,
+                    "is_won": False,
+                    "owner": "Alex Rivera",
+                },
+                "operational": {
+                    "blockers": "Price exceeded Q4 budget; preferred phased Growth Pilot",
+                },
+            },
+        ),
+    )
+    for account_id, name, data in closed_opportunity_specs:
+        if not account_id:
+            continue
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select context_id from crm_opportunities
+                where tenant_id = %s
+                  and account_context_id = %s
+                  and name = %s
+                """,
+                (tenant_id, account_id, name),
+            )
+            if cur.fetchone():
+                continue
+        crm.create_opportunity(
+            conn,
+            tenant_id=tenant_id,
+            data=data,
+            actor_type="human",
+            actor_id="seed",
+            commercial_source="aiorg",
+            change_summary="Seed closed opportunity",
+        )
+
+    issue_child_specs = (
+        (
+            "raw/customer-issues/zd-1042-scim-sync",
+            "ZD-1042: SCIM group sync stalls on >500 users",
+            """# ZD-1042: SCIM group sync stalls on >500 users
+
+**Account:** Pindrop (pindrop.com)
+**Priority:** High | **Status:** Open
+
+Okta SCIM group pushes stall once membership exceeds ~500 users. Blocks multi-BU provisioning ahead of the Q1 renewal review.
+""",
+        ),
+        (
+            "raw/customer-issues/zd-1088-sso-redirect",
+            "ZD-1088: SAML SSO callback timeout on subdomain",
+            """# ZD-1088: SAML SSO callback timeout on subdomain
+
+**Account:** Pindrop (pindrop.com)
+**Priority:** High | **Status:** Open
+
+SAML SSO callback times out when customers use a branded login subdomain. Escalated with security architecture review.
+""",
+        ),
+    )
+    for path, title, markdown in issue_child_specs:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select id from contexts where tenant_id = %s and path = %s",
+                (tenant_id, path),
+            )
+            existing = cur.fetchone()
+        if existing:
+            issue_context_id = existing["id"]
+        else:
+            issue_context_id, _version_id = commit.create_collection_child_document(
+                conn,
+                tenant_id=tenant_id,
+                parent_collection_id=contexts["issues"],
+                path=path,
+                title=title,
+                markdown=markdown,
+                actor_type="human",
+                actor_id="seed",
+                change_summary="Seed customer issue ticket",
+            )
+        if pindrop_id:
+            crm.link_context_entity(
+                conn,
+                tenant_id=tenant_id,
+                source_context_id=issue_context_id,
+                entity_context_id=pindrop_id,
+                entity_kind="account",
+                link_kind="issue_account",
+                created_by="seed",
+            )
+
+    pricing_packaging_id = contexts["pricing-packaging"]
+    pricing_signal_specs = (
+        (pindrop_id, 0.88, "Zero pushback on $180k annual renewal; champion asked about multi-BU bundle pricing"),
+        (
+            account_context_ids.get("sf-acc-servicetrade"),
+            0.82,
+            "Flagged per-seat pricing friction vs. usage-based tier during technical review",
+        ),
+        (
+            northstar_id,
+            0.79,
+            "Anchored around $48k Growth Pilot after $120k enterprise quote exceeded Q4 budget",
+        ),
+    )
+    for account_id, confidence, note in pricing_signal_specs:
+        if not account_id:
+            continue
+        crm.link_context_entity(
+            conn,
+            tenant_id=tenant_id,
+            source_context_id=pricing_packaging_id,
+            entity_context_id=account_id,
+            entity_kind="account",
+            link_kind="pricing_signal",
+            confidence=confidence,
+            note=note,
+            created_by="seed",
         )
 
     all_account_ids = list(account_context_ids.values()) + [northstar_id]
