@@ -1,10 +1,9 @@
 import type { ReactNode } from 'react'
 import {
-  ClockIcon,
-  InboxIcon,
-  LayoutGridIcon,
-  NetworkIcon,
-  PlayIcon,
+  Building2Icon,
+  FlagIcon,
+  PlugIcon,
+  ReceiptIcon,
   WorkflowIcon,
   type LucideIcon,
 } from 'lucide-react'
@@ -20,13 +19,15 @@ interface NavItem {
   active?: boolean
 }
 
-const NAV: NavItem[] = [
-  { icon: WorkflowIcon, label: 'Graph', active: true },
-  { icon: LayoutGridIcon, label: 'Contexts' },
-  { icon: NetworkIcon, label: 'Agents' },
-  { icon: InboxIcon, label: 'Review' },
-  { icon: PlayIcon, label: 'Runs' },
-  { icon: ClockIcon, label: 'History' },
+type NavEntry = NavItem | { divider: true }
+
+const NAV: NavEntry[] = [
+  { icon: WorkflowIcon, label: 'Operational Map', active: true },
+  { icon: PlugIcon, label: 'Connectors' },
+  { icon: FlagIcon, label: 'Red Flags' },
+  { icon: Building2Icon, label: 'Accounts & Prospects' },
+  { divider: true },
+  { icon: ReceiptIcon, label: 'Usage & Billing' },
 ]
 
 /** App chrome: top bar + left rail. `children` fills the work area. */
@@ -48,17 +49,21 @@ export function AppShell({ children }: { children: ReactNode }) {
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <nav className="flex w-52 shrink-0 flex-col gap-1 border-r border-border bg-sidebar p-2">
-          {NAV.map((item) => (
-            <Button
-              key={item.label}
-              variant={item.active ? 'secondary' : 'ghost'}
-              className={cn('justify-start gap-2', !item.active && 'text-muted-foreground')}
-            >
-              <item.icon className="size-4" />
-              {item.label}
-            </Button>
-          ))}
+        <nav className="flex w-60 shrink-0 flex-col gap-1 border-r border-border bg-sidebar p-2">
+          {NAV.map((item, index) =>
+            'divider' in item ? (
+              <Separator key={`divider-${index}`} className="my-1" />
+            ) : (
+              <Button
+                key={item.label}
+                variant={item.active ? 'secondary' : 'ghost'}
+                className={cn('w-full justify-start gap-2', !item.active && 'text-muted-foreground')}
+              >
+                <item.icon className="size-4" />
+                {item.label}
+              </Button>
+            ),
+          )}
         </nav>
 
         <main className="min-w-0 flex-1">{children}</main>

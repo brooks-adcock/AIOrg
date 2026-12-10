@@ -39,7 +39,7 @@ create table contexts (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
   parent_context_id uuid references contexts(id) on delete cascade, -- non-null for docs inside a collection
-  node_kind text not null check (node_kind in ('document', 'collection')),
+  node_kind text not null check (node_kind in ('document', 'collection', 'guidance')),
   path text not null, -- human-readable slug/path, e.g. 'raw/calls', 'research/product-gaps', 'product/prds/billing'
   title text not null,
   index_for_retrieval boolean not null default false,
@@ -49,7 +49,7 @@ create table contexts (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (tenant_id, path),
-  check (node_kind = 'document' or current_version_id is null)
+  check (node_kind in ('document', 'guidance') or current_version_id is null)
 );
 
 create index contexts_tenant_parent_idx

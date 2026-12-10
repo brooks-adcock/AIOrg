@@ -410,7 +410,7 @@ def _ensure_canvas_stubs(
         ("issues", "raw/customer-issues", "collection", "Customer Issues", "raw/customer-issues"),
         ("intel", "research/competitive-intelligence", "document", "Competitive Intelligence", "research/competitive-intelligence"),
         ("meetings", "raw/meeting-transcripts", "collection", "Meeting Transcripts", "raw/meeting-transcripts"),
-        ("standards", "engineering/architecture-standards", "document", "Architecture Standards", "engineering/architecture-standards"),
+        ("standards", "engineering/architecture-standards", "guidance", "Architecture Standards", "engineering/architecture-standards"),
         ("stories", "engineering/stories", "collection", "Stories", "engineering/stories"),
         ("docs", "product/documentation", "document", "Product Documentation", "product/documentation"),
         ("releases", "engineering/release-notes", "collection", "Release Notes", "engineering/release-notes"),
@@ -635,6 +635,55 @@ def _ensure_canvas_stubs(
             "canvas_output_key": None,
             "source_keys": ["docs"],
         },
+        {
+            "key": "sf-prospect",
+            "slug": "salesforce-prospect-updater",
+            "name": "Salesforce Prospect Updater",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Updates prospects",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "sf-account",
+            "slug": "salesforce-account-updater",
+            "name": "Salesforce Account Updater",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Updates accounts",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "salesforce",
+            "slug": "salesforce",
+            "name": "Salesforce",
+            "department": "sales",
+            "executor_kind": "python_connector",
+            "subtitle": "CRM connector",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["sf-prospect", "sf-account"],
+        },
+        {
+            "key": "supervisor",
+            "slug": "agent-supervisor",
+            "name": "Agent Supervisor",
+            "department": "operations",
+            "executor_kind": "specialist",
+            "subtitle": "Flags misaligned direction",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["meetings"],
+        },
     ]
     for spec in agent_specs:
         agents[spec["key"]] = _ensure_stub_agent(
@@ -722,6 +771,10 @@ def _ensure_canvas_stubs(
         ("context", contexts["docs"], 2220.0, 480.0, None),
         ("agent", agents["notion"], 2540.0, 400.0, None),
         ("agent", agents["enablement-agent"], 2540.0, 560.0, None),
+        ("agent", agents["sf-prospect"], 620.0, -420.0, None),
+        ("agent", agents["sf-account"], 620.0, -300.0, None),
+        ("agent", agents["salesforce"], 940.0, -360.0, None),
+        ("agent", agents["supervisor"], 600.0, 596.0, None),
     ]
     with conn.cursor() as cur:
         for node_type, node_id, x, y, legacy in positions:
@@ -770,10 +823,12 @@ def _ensure_stub_context(
             cur.execute(
                 """
                 update contexts
-                set metadata = metadata || %s::jsonb, updated_at = now()
+                set node_kind = %s,
+                    metadata = metadata || %s::jsonb,
+                    updated_at = now()
                 where id = %s
                 """,
-                (db.jsonb({"stub": True, "canvas_subtitle": subtitle}), row["id"]),
+                (node_kind, db.jsonb({"stub": True, "canvas_subtitle": subtitle}), row["id"]),
             )
             return row["id"]
 

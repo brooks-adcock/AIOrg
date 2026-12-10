@@ -9,7 +9,7 @@
  * class with `bg-${x}` — add the full literal to a map here instead.
  */
 
-export type NodeKind = 'document' | 'collection' | 'agent-llm' | 'agent-specialist' | 'connector'
+export type NodeKind = 'document' | 'guidance' | 'collection' | 'agent-llm' | 'agent-specialist' | 'connector'
 
 export type RunStatus =
   | 'pending'
@@ -21,6 +21,7 @@ export type RunStatus =
 
 export const NODE_KIND_LABEL: Record<NodeKind, string> = {
   document: 'Document',
+  guidance: 'Guidance',
   collection: 'Collection',
   'agent-llm': 'Agent',
   'agent-specialist': 'Specialist Agent',
@@ -30,6 +31,7 @@ export const NODE_KIND_LABEL: Record<NodeKind, string> = {
 /** Complete class literals per node kind, keyed to the --node-* tokens. */
 export const NODE_KIND_CLASS: Record<NodeKind, { border: string; text: string; dot: string }> = {
   document: { border: 'border-node-document/60', text: 'text-node-document', dot: 'bg-node-document' },
+  guidance: { border: 'border-node-guidance/60', text: 'text-node-guidance', dot: 'bg-node-guidance' },
   collection: { border: 'border-node-collection/60', text: 'text-node-collection', dot: 'bg-node-collection' },
   'agent-llm': { border: 'border-node-agent-llm/60', text: 'text-node-agent-llm', dot: 'bg-node-agent-llm' },
   'agent-specialist': {

@@ -46,7 +46,7 @@ map it under `@theme inline`), not a literal in a component.
   rebrand. `--primary` and `--ring` key off it.
 - **shadcn base:** `--background`, `--foreground`, `--card`, `--muted`,
   `--border`, etc. (light in `:root`, dark in `.dark`).
-- **Domain — node kinds:** `--node-document`, `--node-collection`,
+- **Domain — node kinds:** `--node-document`, `--node-guidance`, `--node-collection`,
   `--node-agent-llm`, `--node-agent-specialist`, `--node-connector`. Mirror
   `contexts.node_kind` / `executor_kind` (specialist agents use
   `agent-specialist` and label "Specialist Agent"). Use via `NODE_KIND_CLASS` in

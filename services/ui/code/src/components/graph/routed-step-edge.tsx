@@ -218,6 +218,11 @@ export function RoutedStepEdge({
     [id, setEdges],
   )
 
+  const resetRoute = useCallback(() => {
+    preview([])
+    data?.onRouteCommit?.(id, source, target, [])
+  }, [data, id, preview, source, target])
+
   const segments = corners.slice(0, -1).map((start, index) => {
     const end = corners[index + 1]
     return {
@@ -248,6 +253,12 @@ export function RoutedStepEdge({
         style={{ pointerEvents: 'stroke' }}
         onMouseEnter={reveal}
         onMouseLeave={conceal}
+        onPointerDown={(event) => {
+          if (!event.shiftKey) return
+          event.stopPropagation()
+          event.preventDefault()
+          resetRoute()
+        }}
       />
       {showHandles ? (
         <EdgeLabelRenderer>
@@ -271,6 +282,10 @@ export function RoutedStepEdge({
                 onPointerDown={(event) => {
                   event.stopPropagation()
                   event.preventDefault()
+                  if (event.shiftKey) {
+                    resetRoute()
+                    return
+                  }
                   const startPolyline = corners
                   const segmentIndex = segment.index
                   setDragging(true)

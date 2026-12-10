@@ -1,5 +1,5 @@
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
-import { BotIcon, FileTextIcon, LayersIcon, PlugIcon, SparklesIcon, type LucideIcon } from 'lucide-react'
+import { BotIcon, CompassIcon, FileTextIcon, LayersIcon, PlugIcon, SparklesIcon, type LucideIcon } from 'lucide-react'
 
 import { StatusBadge } from '@/components/graph/status-badge'
 import { cn } from '@/lib/utils'
@@ -9,6 +9,7 @@ export type GraphFlowNode = Node<GraphNodeData, 'graphNode'>
 
 const KIND_ICON: Record<NodeKind, LucideIcon> = {
   document: FileTextIcon,
+  guidance: CompassIcon,
   collection: LayersIcon,
   'agent-llm': BotIcon,
   'agent-specialist': SparklesIcon,
@@ -33,7 +34,9 @@ export function GraphNodeCard({ data, selected }: NodeProps<GraphFlowNode>) {
         selected && 'ring-2 ring-ring ring-offset-2 ring-offset-background',
       )}
     >
-      <Handle type="target" position={Position.Left} className="!size-2 !border-background !bg-muted-foreground" />
+      {data.kind !== 'guidance' ? (
+        <Handle type="target" position={Position.Left} className="!size-2 !border-background !bg-muted-foreground" />
+      ) : null}
 
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <span className={cn('grid size-6 place-items-center rounded-md bg-muted', kindClass.text)}>

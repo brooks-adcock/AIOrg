@@ -45,8 +45,10 @@ def commit_document(
         ctx = cur.fetchone()
         if not ctx:
             raise ValueError(f"context not found: {context_id}")
-        if ctx["node_kind"] != "document":
+        if ctx["node_kind"] not in ("document", "guidance"):
             raise ValueError("commit_document requires a document context")
+        if ctx["node_kind"] == "guidance" and actor_type != "human":
+            raise ValueError("guidance contexts are edited by humans")
 
         parent_version_id = ctx["current_version_id"]
         version_num = 1

@@ -35,6 +35,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Competitive Researcher" in titles
     assert "Meeting Transcripts" in titles
     assert "Architecture Standards" in titles
+    standards = next(node for node in graph["nodes"] if node["title"] == "Architecture Standards")
+    assert standards["kind"] == "guidance"
     assert "Engineering Planning" in titles
     assert "Stories" in titles
     assert "Jira" in titles
@@ -47,6 +49,12 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Documentarian" in titles
     assert "Product Documentation" in titles
     assert "Product Strategy" in titles
+    assert "Salesforce Prospect Updater" in titles
+    assert "Salesforce Account Updater" in titles
+    assert "Salesforce" in titles
+    assert "Agent Supervisor" in titles
+    supervisor = next(node for node in graph["nodes"] if node["title"] == "Agent Supervisor")
+    assert supervisor["kind"] == "agent-specialist"
     assert "Notion" in titles
     assert "Prospect Calls" not in titles
     assert "Customer Calls" not in titles
@@ -63,12 +71,18 @@ def test_graph_seed_and_positions_persist() -> None:
         assert len(matches) == 1
         return matches[0]["id"]
 
+    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Prospect Updater")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Account Updater")) in edges
+    assert (node_id("Salesforce Prospect Updater"), node_id("Salesforce")) in edges
+    assert (node_id("Salesforce Account Updater"), node_id("Salesforce")) in edges
+    assert (node_id("Meeting Transcripts"), node_id("Agent Supervisor")) in edges
     assert (node_id("Competitive Intelligence"), node_id("Product Manager")) in edges
     assert (node_id("Product Strategy"), node_id("Product Manager")) in edges
     assert (node_id("Product Documentation"), node_id("Competitive Researcher")) in edges
     assert (node_id("Product Strategy"), node_id("Competitive Researcher")) in edges
     assert (node_id("PRDs"), node_id("Engineering Planning")) in edges
     assert (node_id("Architecture Standards"), node_id("Engineering Planning")) in edges
+    assert not any(edge["target"] == node_id("Architecture Standards") for edge in graph["edges"])
     assert (node_id("Engineering Planning"), node_id("Stories")) in edges
     assert (node_id("Stories"), node_id("Jira")) in edges
     assert (node_id("Stories"), node_id("Engineering Manager")) in edges
