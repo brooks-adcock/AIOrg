@@ -34,8 +34,57 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Customer Issues" in titles
     assert "Competitive Researcher" in titles
     assert "Meeting Transcripts" in titles
+    assert "Architecture Standards" in titles
+    assert "Engineering Planning" in titles
+    assert "Stories" in titles
+    assert "Jira" in titles
+    assert "Engineering Manager" in titles
+    assert "Cursor" in titles
+    assert "GitHub" in titles
+    assert "Release Notes" in titles
+    assert "Feature Analyst" not in titles
+    assert "Feature Analysis" not in titles
+    assert "Documentarian" in titles
+    assert "Product Documentation" in titles
+    assert "Product Strategy" in titles
+    assert "Notion" in titles
     assert "Prospect Calls" not in titles
     assert "Customer Calls" not in titles
+
+    by_title = {}
+    for node in graph["nodes"]:
+        by_title.setdefault(node["title"], []).append(node)
+    edges = {(edge["source"], edge["target"]) for edge in graph["edges"]}
+
+    def node_id(title: str, kind: str | None = None) -> str:
+        matches = by_title[title]
+        if kind:
+            matches = [node for node in matches if node["kind"] == kind]
+        assert len(matches) == 1
+        return matches[0]["id"]
+
+    assert (node_id("Competitive Intelligence"), node_id("Product Manager")) in edges
+    assert (node_id("Product Strategy"), node_id("Product Manager")) in edges
+    assert (node_id("Product Documentation"), node_id("Competitive Researcher")) in edges
+    assert (node_id("Product Strategy"), node_id("Competitive Researcher")) in edges
+    assert (node_id("PRDs"), node_id("Engineering Planning")) in edges
+    assert (node_id("Architecture Standards"), node_id("Engineering Planning")) in edges
+    assert (node_id("Engineering Planning"), node_id("Stories")) in edges
+    assert (node_id("Stories"), node_id("Jira")) in edges
+    assert (node_id("Stories"), node_id("Engineering Manager")) in edges
+    assert (node_id("Engineering Manager"), node_id("Cursor")) in edges
+    assert (node_id("GitHub"), node_id("Documentarian")) in edges
+    assert (node_id("GitHub"), node_id("Release Notes", "agent-llm")) in edges
+    assert (node_id("Release Notes", "agent-llm"), node_id("Release Notes", "collection")) in edges
+    assert (node_id("Documentarian"), node_id("Product Documentation")) in edges
+    assert (node_id("Product Documentation"), node_id("Notion")) in edges
+    assert (node_id("Product Documentation"), node_id("In-App AI Support")) in edges
+    assert (node_id("Product Documentation"), node_id("SDR Enablement", "agent-llm")) in edges
+    assert (node_id("SDR Enablement", "agent-llm"), node_id("SDR Enablement", "document")) in edges
+    assert not any(
+        edge["target"] == node_id("GitHub")
+        for edge in graph["edges"]
+    )
 
     zoom = next(node for node in graph["nodes"] if node["title"] == "Zoom")
     put_graph_positions(

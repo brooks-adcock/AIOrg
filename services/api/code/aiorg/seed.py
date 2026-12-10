@@ -410,6 +410,11 @@ def _ensure_canvas_stubs(
         ("issues", "raw/customer-issues", "collection", "Customer Issues", "raw/customer-issues"),
         ("intel", "research/competitive-intelligence", "document", "Competitive Intelligence", "research/competitive-intelligence"),
         ("meetings", "raw/meeting-transcripts", "collection", "Meeting Transcripts", "raw/meeting-transcripts"),
+        ("standards", "engineering/architecture-standards", "document", "Architecture Standards", "engineering/architecture-standards"),
+        ("stories", "engineering/stories", "collection", "Stories", "engineering/stories"),
+        ("docs", "product/documentation", "document", "Product Documentation", "product/documentation"),
+        ("releases", "engineering/release-notes", "collection", "Release Notes", "engineering/release-notes"),
+        ("strategy", "product/strategy", "document", "Product Strategy", "product/strategy"),
     ]
     for key, path, node_kind, title, subtitle in context_specs:
         contexts[key] = _ensure_stub_context(
@@ -469,7 +474,7 @@ def _ensure_canvas_stubs(
             "status": "skipped",
             "output_key": "prds",
             "canvas_output_key": None,
-            "source_keys": ["gaps", "pains"],
+            "source_keys": ["gaps", "pains", "intel", "strategy"],
         },
         {
             "key": "zendesk",
@@ -505,7 +510,7 @@ def _ensure_canvas_stubs(
             "status": "succeeded",
             "output_key": "intel",
             "canvas_output_key": None,
-            "source_keys": [],
+            "source_keys": ["docs", "strategy"],
         },
         {
             "key": "zoom",
@@ -519,6 +524,117 @@ def _ensure_canvas_stubs(
             "canvas_output_key": None,
             "source_keys": [],
         },
+        {
+            "key": "planning",
+            "slug": "engineering-planning",
+            "name": "Engineering Planning",
+            "department": "engineering",
+            "executor_kind": "specialist",
+            "subtitle": "specialist stub",
+            "status": "pending",
+            "output_key": "stories",
+            "canvas_output_key": None,
+            "source_keys": ["prds", "standards"],
+        },
+        {
+            "key": "jira",
+            "slug": "jira",
+            "name": "Jira",
+            "department": "engineering",
+            "executor_kind": "python_connector",
+            "subtitle": "Receives stories",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["stories"],
+        },
+        {
+            "key": "engmgr",
+            "slug": "engineering-manager",
+            "name": "Engineering Manager",
+            "department": "engineering",
+            "executor_kind": "specialist",
+            "subtitle": "specialist stub",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["stories"],
+        },
+        {
+            "key": "cursor",
+            "slug": "cursor",
+            "name": "Cursor",
+            "department": "engineering",
+            "executor_kind": "python_connector",
+            "subtitle": "Implements stories",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["engmgr"],
+        },
+        {
+            "key": "github",
+            "slug": "github",
+            "name": "GitHub",
+            "department": "engineering",
+            "executor_kind": "python_connector",
+            "subtitle": "Source repository",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": [],
+        },
+        {
+            "key": "release-notes",
+            "slug": "release-notes",
+            "name": "Release Notes",
+            "department": "engineering",
+            "executor_kind": "llm",
+            "subtitle": "Writes release notes",
+            "status": "pending",
+            "output_key": "releases",
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["github"],
+        },
+        {
+            "key": "documentarian",
+            "slug": "documentarian",
+            "name": "Documentarian",
+            "department": "product",
+            "executor_kind": "llm",
+            "subtitle": "Writes product documentation",
+            "status": "pending",
+            "output_key": "docs",
+            "canvas_output_key": None,
+            "source_keys": [],
+            "source_agent_keys": ["github"],
+        },
+        {
+            "key": "notion",
+            "slug": "notion",
+            "name": "Notion",
+            "department": "product",
+            "executor_kind": "python_connector",
+            "subtitle": "Publishes documentation",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": None,
+            "source_keys": ["docs"],
+        },
+        {
+            "key": "enablement-agent",
+            "slug": "sdr-enablement",
+            "name": "SDR Enablement",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Updates enablement",
+            "status": "pending",
+            "output_key": "enablement",
+            "canvas_output_key": None,
+            "source_keys": ["docs"],
+        },
     ]
     for spec in agent_specs:
         agents[spec["key"]] = _ensure_stub_agent(
@@ -526,6 +642,52 @@ def _ensure_canvas_stubs(
             tenant_id=tenant_id,
             spec=spec,
             contexts=contexts,
+        )
+
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["support"],
+        context_id=contexts["docs"],
+        slot_name="docs",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["pm"],
+        context_id=contexts["intel"],
+        slot_name="intel",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["pm"],
+        context_id=contexts["strategy"],
+        slot_name="strategy",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["competitive"],
+        context_id=contexts["docs"],
+        slot_name="docs",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["competitive"],
+        context_id=contexts["strategy"],
+        slot_name="strategy",
+    )
+    _remove_feature_analysis(conn, tenant_id)
+    for spec in agent_specs:
+        source_keys = spec.get("source_agent_keys") or []
+        if not source_keys:
+            continue
+        _set_canvas_source_agents(
+            conn,
+            agent_id=agents[spec["key"]],
+            source_ids=[str(agents[key]) for key in source_keys],
         )
 
     positions = [
@@ -536,6 +698,7 @@ def _ensure_canvas_stubs(
         ("agent", agents["researcher"], 620.0, -60.0, None),
         ("agent", agents["cx"], 620.0, 160.0, None),
         ("context", contexts["gaps"], 940.0, -60.0, None),
+        ("context", contexts["strategy"], 940.0, -220.0, None),
         ("context", contexts["pains"], 940.0, 160.0, None),
         ("agent", agents["pm"], 1260.0, 50.0, None),
         ("context", contexts["prds"], 1580.0, 50.0, None),
@@ -546,6 +709,19 @@ def _ensure_canvas_stubs(
         ("context", contexts["intel"], 940.0, 390.0, None),
         ("agent", agents["zoom"], 0.0, 640.0, None),
         ("context", contexts["meetings"], 300.0, 640.0, None),
+        ("context", contexts["standards"], 1900.0, -80.0, None),
+        ("agent", agents["planning"], 2220.0, 20.0, None),
+        ("context", contexts["stories"], 2540.0, 20.0, None),
+        ("agent", agents["jira"], 2860.0, -80.0, None),
+        ("agent", agents["engmgr"], 2860.0, 120.0, None),
+        ("agent", agents["cursor"], 3180.0, 120.0, None),
+        ("agent", agents["github"], 1900.0, 280.0, None),
+        ("agent", agents["release-notes"], 3092.0, 220.0, None),
+        ("context", contexts["releases"], 3410.0, 220.0, None),
+        ("agent", agents["documentarian"], 1900.0, 480.0, None),
+        ("context", contexts["docs"], 2220.0, 480.0, None),
+        ("agent", agents["notion"], 2540.0, 400.0, None),
+        ("agent", agents["enablement-agent"], 2540.0, 560.0, None),
     ]
     with conn.cursor() as cur:
         for node_type, node_id, x, y, legacy in positions:
@@ -713,6 +889,95 @@ def _ensure_stub_agent(
             (version_id, agent_id),
         )
         return agent_id
+
+
+def _remove_feature_analysis(conn, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id from agents where tenant_id = %s and slug = %s",
+            (tenant_id, "feature-analyst"),
+        )
+        agent = cur.fetchone()
+        cur.execute(
+            "select id from contexts where tenant_id = %s and path = %s",
+            (tenant_id, "engineering/feature-analysis"),
+        )
+        context = cur.fetchone()
+        node_ids = [row["id"] for row in (agent, context) if row]
+        if context:
+            cur.execute(
+                "delete from agent_version_sources where tenant_id = %s and source_context_id = %s",
+                (tenant_id, context["id"]),
+            )
+        if node_ids:
+            cur.execute(
+                """
+                delete from graph_edge_routes
+                where tenant_id = %s
+                  and (source_node_id = any(%s) or target_node_id = any(%s))
+                """,
+                (tenant_id, node_ids, node_ids),
+            )
+            cur.execute(
+                """
+                delete from graph_node_positions
+                where tenant_id = %s and node_id = any(%s)
+                """,
+                (tenant_id, node_ids),
+            )
+        if agent:
+            cur.execute(
+                "update agents set active_version_id = null, output_context_id = null where id = %s",
+                (agent["id"],),
+            )
+            cur.execute("delete from agents where id = %s", (agent["id"],))
+        if context:
+            cur.execute("delete from contexts where id = %s", (context["id"],))
+
+
+def _ensure_agent_source(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    context_id: UUID,
+    slot_name: str,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute("select active_version_id from agents where id = %s", (agent_id,))
+        row = cur.fetchone()
+        if not row or not row["active_version_id"]:
+            return
+        cur.execute(
+            """
+            select id from agent_version_sources
+            where tenant_id = %s and agent_version_id = %s and source_context_id = %s
+            """,
+            (tenant_id, row["active_version_id"], context_id),
+        )
+        if cur.fetchone():
+            return
+        cur.execute(
+            """
+            insert into agent_version_sources (
+              id, tenant_id, agent_version_id, source_context_id, slot_name,
+              read_mode, triggers_run
+            ) values (%s, %s, %s, %s, %s, 'full_doc', false)
+            """,
+            (uuid7(), tenant_id, row["active_version_id"], context_id, slot_name),
+        )
+
+
+def _set_canvas_source_agents(conn, *, agent_id: UUID, source_ids: list[str]) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update agent_versions
+            set config = config || %s::jsonb
+            where id = (select active_version_id from agents where id = %s)
+            """,
+            (db.jsonb({"canvas_source_agent_ids": source_ids}), agent_id),
+        )
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@ function toFlowEdges(
     id: edge.id,
     source: edge.source,
     target: edge.target,
-    animated: edge.animated,
+    animated: true,
     type: 'routedStep',
     data: {
       points: edge.points ?? [],
@@ -142,7 +142,9 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
 
   const onConnect = useCallback(
     (params: Connection) =>
-      setEdges((eds) => addEdge({ ...params, type: 'routedStep', data: { points: [], onRouteCommit } }, eds)),
+      setEdges((eds) =>
+        addEdge({ ...params, type: 'routedStep', animated: true, data: { points: [], onRouteCommit } }, eds),
+      ),
     [onRouteCommit, setEdges],
   )
 
@@ -187,7 +189,7 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
   )
 
   const defaultEdgeOptions = useMemo(
-    () => ({ style: { stroke: 'var(--border)', strokeWidth: 1.5 } }),
+    () => ({ style: { stroke: 'var(--muted-foreground)', strokeWidth: 2 } }),
     [],
   )
 

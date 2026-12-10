@@ -115,10 +115,8 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             }
 
     nodes: list[dict[str, Any]] = []
-    context_kinds: dict[str, str] = {}
     for row in contexts:
         context_id = str(row["id"])
-        context_kinds[context_id] = row["node_kind"]
         metadata = row["metadata"] or {}
         nodes.append(
             {
@@ -132,11 +130,9 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             }
         )
 
-    agent_kinds: dict[str, str] = {}
     for row in agents:
         agent_id = str(row["id"])
         kind = _kind_for_agent(row["executor_kind"])
-        agent_kinds[agent_id] = kind
         config = row["config"] or {}
         node: dict[str, Any] = {
             "id": agent_id,
@@ -161,15 +157,12 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
         if key in seen or source == target:
             return
         seen.add(key)
-        animated = agent_kinds.get(source) in {"connector", "agent-specialist"} and context_kinds.get(
-            target
-        ) == "collection"
         edges.append(
             {
                 "id": f"e-{source}-{target}",
                 "source": source,
                 "target": target,
-                "animated": animated,
+                "animated": True,
                 "points": routes.get((source, target), []),
             }
         )
@@ -181,9 +174,12 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
         agent_id = str(row["id"])
         if row["output_context_id"]:
             add_edge(agent_id, str(row["output_context_id"]))
-        canvas_output = (row["config"] or {}).get("canvas_output_context_id")
+        config = row["config"] or {}
+        canvas_output = config.get("canvas_output_context_id")
         if canvas_output:
             add_edge(agent_id, str(canvas_output))
+        for source_agent in config.get("canvas_source_agent_ids") or []:
+            add_edge(str(source_agent), agent_id)
 
     return {"nodes": nodes, "edges": edges}
 
