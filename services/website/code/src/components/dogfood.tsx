@@ -38,16 +38,18 @@ export function Dogfood() {
               <span className="node-glow absolute inline-flex h-full w-full rounded-full bg-node-agent-specialist" />
               <span className="relative inline-flex h-2 w-2 rounded-full bg-node-agent-specialist" />
             </span>
-            A virtual employee, on shift now
+            Inbound salesperson, live now
           </span>
-          <h2 className="mt-4 text-3xl sm:text-4xl">We don’t demo it. We run on it.</h2>
+          <h2 className="mt-4 text-3xl sm:text-4xl">Talk to the salesperson that works here</h2>
           <p className="mt-4 max-w-md text-lg leading-relaxed text-muted-foreground">
-            The salesperson you’re about to talk to is one of our own virtual employees,
-            highlighted in violet above. It wasn’t staged for this page — it’s how our
-            company works every day.
+            Hit start and you’ll join a live video call with our inbound SDR — the
+            same kind of virtual employee you’d land with first. It works from our
+            enablement playbook, and the call lands in the graph like a real prospect
+            conversation.
           </p>
           <p className="mt-4 max-w-md leading-relaxed text-muted-foreground">
-            It runs on its own. We see everything it does, and we can step in anytime.
+            Ask about SDR automation, the path into product, pricing, or fit. This is
+            the conversion — not a recorded demo.
           </p>
         </div>
 
@@ -56,9 +58,9 @@ export function Dogfood() {
           className="rounded-xl border bg-surface-raised p-6"
           style={{ borderColor: 'var(--node-agent-specialist)', boxShadow: '0 0 0 1px var(--node-agent-specialist) inset' }}
         >
-          <aiorg-sdr embed-key={embedKey} api-base={apiBase} label="Talk to AIOrg" />
+          <aiorg-sdr embed-key={embedKey} api-base={apiBase} label="Start a sales call" />
           <p className="mt-4 text-sm text-muted-foreground">
-            Embed key <code className="font-display">{embedKey}</code>
+            Live video call. Usually under five minutes.
           </p>
         </div>
       </div>

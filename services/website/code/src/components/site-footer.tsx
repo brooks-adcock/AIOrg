@@ -7,7 +7,9 @@ export function SiteFooter() {
         <div className="flex items-center gap-2.5">
           <BrandMark className="h-6 w-6" />
           <span className="font-display font-semibold">AIOrg</span>
-          <span className="text-sm text-muted-foreground">— the software company, rebuilt for AI</span>
+          <span className="text-sm text-muted-foreground">
+            — AI workforce for a coherent transformation
+          </span>
         </div>
         <p className="text-sm text-muted-foreground">
           This site is run by the company it describes.

@@ -3,7 +3,6 @@ import { OrgGraph } from '@/components/org-graph'
 export function Hero() {
   return (
     <section id="top" className="relative overflow-hidden">
-      {/* Ambient company graph, faded toward the text on the left. */}
       <div
         className="pointer-events-none absolute inset-y-0 right-0 hidden w-[72%] lg:block"
         style={{
@@ -32,24 +31,25 @@ export function Hero() {
               <span className="node-glow absolute inline-flex h-full w-full rounded-full bg-node-agent-specialist" />
               <span className="relative inline-flex h-2 w-2 rounded-full bg-node-agent-specialist" />
             </span>
-            We run our own company this way
+            Inbound SDR, live on this site
           </a>
 
           <h1
             className="hero-rise mt-6 text-5xl leading-[1.04] sm:text-6xl"
             style={{ animationDelay: '80ms' }}
           >
-            Your whole software company, rebuilt for AI. You’re still in command.
+            A real AI transformation, starting with the SDR that feeds product
           </h1>
 
           <p
             className="hero-rise mt-6 max-w-lg text-lg leading-relaxed text-muted-foreground"
             style={{ animationDelay: '160ms' }}
           >
-            Not another pilot. Not a chatbot in every corner. AIOrg re-imagines the
-            entire operation — from the first sales call through product development to
-            customer support — working every hour of every day. It does the work. You
-            see all of it, and you can overrule any of it.
+            AIOrg is an AI workforce for your whole software company: coherent
+            automation instead of siloed pilots. Land by replacing high-cost,
+            low-yield SDR/BDR work. Expand when every conversation becomes
+            gap-and-bug data product can act on. You see all of it, and you can
+            overrule any of it.
           </p>
 
           <div
@@ -60,13 +60,13 @@ export function Hero() {
               href="#dogfood"
               className="rounded-lg bg-brand px-5 py-2.5 font-medium text-brand-foreground transition-opacity hover:opacity-90"
             >
-              Talk to AIOrg
+              Start a sales call
             </a>
             <a
-              href="#graph"
+              href="#product"
               className="rounded-lg border border-border-strong px-5 py-2.5 font-medium text-foreground transition-colors hover:bg-surface"
             >
-              See the whole company
+              See how calls reach product
             </a>
           </div>
         </div>

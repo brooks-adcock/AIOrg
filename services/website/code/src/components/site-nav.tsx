@@ -1,9 +1,10 @@
 import { BrandMark } from '@/components/brand-mark'
 
 const LINKS = [
-  { href: '#graph', label: 'The company' },
-  { href: '#how', label: 'How it works' },
-  { href: '#history', label: 'Oversight' },
+  { href: '#problem', label: 'The problem' },
+  { href: '#sdr', label: 'SDR' },
+  { href: '#product', label: 'Into product' },
+  { href: '#how', label: 'How it holds' },
   { href: '#dogfood', label: 'See it live' },
 ]
 
@@ -32,7 +33,7 @@ export function SiteNav() {
           href="#dogfood"
           className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-brand-foreground transition-opacity hover:opacity-90"
         >
-          Talk to AIOrg
+          Start a sales call
         </a>
       </nav>
     </header>

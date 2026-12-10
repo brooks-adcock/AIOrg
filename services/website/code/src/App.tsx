@@ -1,8 +1,10 @@
 import { SiteNav } from '@/components/site-nav'
 import { Hero } from '@/components/hero'
-import { GraphSection } from '@/components/graph-section'
-import { HowItWorks } from '@/components/how-it-works'
-import { Provenance } from '@/components/provenance'
+import { Problem } from '@/components/problem'
+import { LandSdr } from '@/components/land-sdr'
+import { ExpandProduct } from '@/components/expand-product'
+import { HowItHolds } from '@/components/how-it-holds'
+import { Objections } from '@/components/objections'
 import { Dogfood } from '@/components/dogfood'
 import { SiteFooter } from '@/components/site-footer'
 
@@ -12,9 +14,11 @@ export default function App() {
       <SiteNav />
       <main>
         <Hero />
-        <GraphSection />
-        <HowItWorks />
-        <Provenance />
+        <Problem />
+        <LandSdr />
+        <ExpandProduct />
+        <HowItHolds />
+        <Objections />
         <Dogfood />
       </main>
       <SiteFooter />
