@@ -152,6 +152,8 @@ def create_collection_child_document(
     source_version_ids: list[UUID] | None = None,
     metadata: dict[str, Any] | None = None,
     index_for_retrieval: bool = True,
+    schema_ref: str | None = None,
+    content_type: str = "text/markdown",
 ) -> tuple[UUID, UUID]:
     """Insert a new document under a collection and commit its first version."""
     with conn.cursor() as cur:
@@ -172,8 +174,8 @@ def create_collection_child_document(
             """
             insert into contexts (
               id, tenant_id, parent_context_id, node_kind, path, title,
-              index_for_retrieval, metadata
-            ) values (%s, %s, %s, 'document', %s, %s, %s, %s)
+              index_for_retrieval, metadata, schema_ref
+            ) values (%s, %s, %s, 'document', %s, %s, %s, %s, %s)
             """,
             (
                 context_id,
@@ -183,6 +185,7 @@ def create_collection_child_document(
                 title,
                 index_for_retrieval,
                 db.jsonb(metadata or {}),
+                schema_ref,
             ),
         )
 
@@ -196,6 +199,7 @@ def create_collection_child_document(
         change_summary=change_summary,
         agent_version_id=agent_version_id,
         source_version_ids=source_version_ids,
+        content_type=content_type,
     )
     return context_id, version_id
 

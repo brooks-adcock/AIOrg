@@ -2,6 +2,7 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
 import { BotIcon, CompassIcon, FileTextIcon, LayersIcon, PlugIcon, SparklesIcon, type LucideIcon } from 'lucide-react'
 
 import { StatusBadge } from '@/components/graph/status-badge'
+import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { NODE_KIND_CLASS, NODE_KIND_LABEL, type GraphNodeData, type NodeKind } from '@/lib/graph-types'
 
@@ -42,9 +43,14 @@ export function GraphNodeCard({ data, selected }: NodeProps<GraphFlowNode>) {
         <span className={cn('grid size-6 place-items-center rounded-md bg-muted', kindClass.text)}>
           <Icon className="size-3.5" />
         </span>
-        <span className={cn('text-xs font-semibold uppercase tracking-wide', kindClass.text)}>
+        <span className={cn('min-w-0 flex-1 text-xs font-semibold uppercase tracking-wide', kindClass.text)}>
           {NODE_KIND_LABEL[data.kind]}
         </span>
+        {data.schemaRef ? (
+          <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-xs">
+            Structured
+          </Badge>
+        ) : null}
       </div>
 
       <div className="space-y-1 px-3 py-2.5">

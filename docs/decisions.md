@@ -33,3 +33,11 @@ Decision Reason: FastAPI maps cleanly to ASGI/Lambda adapters, gives Pydantic va
 Decision: Introduce a single FastAPI `get_auth_context` dependency (`AUTH_MODE=dev_bypass` locally; Auth0 JWKS later) and enforce Postgres RLS via `app_user`, with narrow `SECURITY DEFINER` lookups for embed keys and webhook session correlation.
 Background/Problem: Control-plane routes need tenant identity without Auth0 slowing iteration, while embed/webhook callers are unauthenticated and must still set `app.current_tenant_id` under RLS.
 Decision Reason: One dependency seam avoids route rewrites when Auth0 lands; `dev_bypass` is fail-closed in `APP_ENV=prod`; SECURITY DEFINER resolvers keep runtime queries on `app_user` so RLS is real from day one without granting broad anon table access.
+
+Decision: Introduce **Specialist Contexts** via optional `contexts.schema_ref` (mirroring `agent_versions.handler_ref` namespacing, e.g. `specialist.crm_account`) with thin typed Postgres projection tables keyed by `context_id`.
+Background/Problem: Some domains (CRM accounts/opportunities/contacts) need exact SQL filters and rollups while still using the standard blob + `context_versions` + wave-marking commit path.
+Decision Reason: One ACID transaction can write the canonical versioned document and upsert a projection row; callers query Postgres for deterministic aggregates without parsing blobs or forking lineage.
+
+Decision: Model CRM as first-class specialist contexts (`specialist.crm_*`) with **bidirectional Salesforce field ownership**: commercial fields are Salesforce-authoritative when `commercial_source = 'salesforce'` (via `external_object_links`); operational fields stay AIOrg-authoritative always.
+Background/Problem: Standalone dogfood tenants must edit all fields locally, while connected tenants need inbound sync that does not clobber AIOrg relationship narrative and outbound agents that do not fight Salesforce on deal economics.
+Decision Reason: Split commercial vs operational columns in projections and canonical JSON; inbound connector commits touch commercial slices only; API rejects operational patches on locked commercial fields, enabling cycle-safe sync and exact revenue-impact SQL.

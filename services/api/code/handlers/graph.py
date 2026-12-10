@@ -54,7 +54,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                select c.id, c.node_kind, c.title, c.path, c.metadata,
+                select c.id, c.node_kind, c.title, c.path, c.metadata, c.schema_ref,
                        p.x, p.y
                 from contexts c
                 left join graph_node_positions p
@@ -65,6 +65,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
                 where c.tenant_id = %s
                   and c.parent_context_id is null
                   and not c.is_archived
+                  and coalesce((c.metadata->>'canvas_hidden')::boolean, false) = false
                 order by c.path
                 """,
                 (auth.tenant_id,),
@@ -118,17 +119,18 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     for row in contexts:
         context_id = str(row["id"])
         metadata = row["metadata"] or {}
-        nodes.append(
-            {
-                "id": context_id,
-                "node_type": "context",
-                "kind": row["node_kind"],
-                "title": row["title"],
-                "subtitle": metadata.get("canvas_subtitle") or row["path"],
-                "x": float(row["x"] if row["x"] is not None else 0),
-                "y": float(row["y"] if row["y"] is not None else 0),
-            }
-        )
+        node_dict: dict[str, Any] = {
+            "id": context_id,
+            "node_type": "context",
+            "kind": row["node_kind"],
+            "title": row["title"],
+            "subtitle": metadata.get("canvas_subtitle") or row["path"],
+            "x": float(row["x"] if row["x"] is not None else 0),
+            "y": float(row["y"] if row["y"] is not None else 0),
+        }
+        if row["schema_ref"]:
+            node_dict["schema_ref"] = row["schema_ref"]
+        nodes.append(node_dict)
 
     for row in agents:
         agent_id = str(row["id"])
@@ -178,6 +180,8 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
         canvas_output = config.get("canvas_output_context_id")
         if canvas_output:
             add_edge(agent_id, str(canvas_output))
+        for canvas_output_id in config.get("canvas_output_context_ids") or []:
+            add_edge(agent_id, str(canvas_output_id))
         for source_agent in config.get("canvas_source_agent_ids") or []:
             add_edge(str(source_agent), agent_id)
 

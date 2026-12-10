@@ -13,25 +13,40 @@ import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
 
+export type AppView = 'map' | 'crm'
+
 interface NavItem {
   icon: LucideIcon
   label: string
-  active?: boolean
+  view?: AppView
 }
 
 type NavEntry = NavItem | { divider: true }
 
 const NAV: NavEntry[] = [
-  { icon: WorkflowIcon, label: 'Operational Map', active: true },
+  { icon: WorkflowIcon, label: 'Operational Map', view: 'map' },
   { icon: PlugIcon, label: 'Connectors' },
   { icon: FlagIcon, label: 'Red Flags' },
-  { icon: Building2Icon, label: 'Accounts & Prospects' },
+  { icon: Building2Icon, label: 'Accounts & Prospects', view: 'crm' },
   { divider: true },
   { icon: ReceiptIcon, label: 'Usage & Billing' },
 ]
 
+const SUBTITLE: Record<AppView, string> = {
+  map: 'Default org graph',
+  crm: 'Accounts & Prospects',
+}
+
 /** App chrome: top bar + left rail. `children` fills the work area. */
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell({
+  children,
+  activeView,
+  onSelectView,
+}: {
+  children: ReactNode
+  activeView: AppView
+  onSelectView: (view: AppView) => void
+}) {
   return (
     <div className="flex h-dvh flex-col bg-background text-foreground">
       <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border px-4">
@@ -42,7 +57,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <span className="text-sm font-semibold">AIOrg</span>
         </div>
         <Separator orientation="vertical" className="h-5" />
-        <span className="text-sm text-muted-foreground">Default org graph</span>
+        <span className="text-sm text-muted-foreground">{SUBTITLE[activeView]}</span>
         <div className="ml-auto flex items-center gap-1">
           <ThemeToggle />
         </div>
@@ -56,8 +71,15 @@ export function AppShell({ children }: { children: ReactNode }) {
             ) : (
               <Button
                 key={item.label}
-                variant={item.active ? 'secondary' : 'ghost'}
-                className={cn('w-full justify-start gap-2', !item.active && 'text-muted-foreground')}
+                variant={
+                  item.view && activeView === item.view ? 'secondary' : 'ghost'
+                }
+                className={cn(
+                  'w-full justify-start gap-2',
+                  !(item.view && activeView === item.view) && 'text-muted-foreground',
+                )}
+                onClick={item.view ? () => onSelectView(item.view!) : undefined}
+                type="button"
               >
                 <item.icon className="size-4" />
                 {item.label}

@@ -53,6 +53,7 @@ type GraphApiNode = {
   title: string
   subtitle?: string
   status?: RunStatus
+  schema_ref?: string | null
   x: number
   y: number
 }
@@ -88,6 +89,7 @@ function toFlowNodes(nodes: GraphApiNode[]): GraphFlowNode[] {
       title: node.title,
       subtitle: node.subtitle,
       status: node.status,
+      schemaRef: node.schema_ref ?? undefined,
       nodeType: node.node_type,
       slug: node.slug,
     },

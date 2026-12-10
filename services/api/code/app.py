@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from specialist_agents.registry import load_builtin_handlers
-from handlers import embed, graph, health
+from handlers import crm, embed, graph, health
 
 
 class EmbedCorsPassThroughMiddleware(BaseHTTPMiddleware):
@@ -53,6 +53,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(embed.router)
     app.include_router(graph.router)
+    app.include_router(crm.router)
 
     embed_dir = Path(__file__).resolve().parent / "static" / "embed"
     embed_dir.mkdir(parents=True, exist_ok=True)

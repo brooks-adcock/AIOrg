@@ -10,7 +10,7 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 
 | Area | Decision | Rationale |
 |---|---|---|
-| **Context model** | Unified `contexts` tree (`node_kind`: `document` or `collection`, linked via `parent_context_id`) | One abstraction for raw streams (`raw/calls`), singleton living docs (`research/product-gaps`), and multi-doc collections (`product/prds` → child PRDs); separate concerns become separate contexts (no section-block CAS). |
+| **Context model** | Unified `contexts` tree (`node_kind`: `document`, `collection`, or `guidance`, linked via `parent_context_id`); optional `schema_ref` tags specialist domains | One abstraction for raw streams (`raw/calls`), singleton living docs (`research/product-gaps`), and multi-doc collections (`product/prds` → child PRDs); `schema_ref` (e.g. `specialist.crm_account`) pairs versioned blobs with typed SQL projections without forking the commit path. |
 | **Graph-editor wiring** | Auto-provisioned `agents.output_context_id` (nullable for pure outbound sinks); edges bind by stable `source_context_id` FK | User drops nodes, connects inputs, writes prompts or attaches Python connectors — renaming nodes never breaks DAG edges. |
 | **Executors** | Unified `agents` / `agent_versions` supporting `executor_kind`: `llm`, `python_connector`, or `specialist` (`custom` reserved for future customer-built agents) | LLM agents, Python connectors (Gong/Salesforce/Jira), and interactive specialist agents (e.g. Tavus Inbound SDR via `handler_ref` `specialist.tavus_sdr`) share the same DAG, canvas, and lineage; credentials live behind `connector_connections.secret_ref` or platform env secrets outside versioned config. |
 | **Specialist agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive specialist agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
@@ -31,8 +31,10 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 ```
 tenants
  ├── blobs (tenant_id, sha256) ──────────────────────────► S3: <tenant_id>/blobs/<sha256>.zst
- ├── contexts (node_kind: document|collection, parent_context_id, current_version_id, index_for_retrieval)
- │    └── context_versions (version_num, blob_sha256, actor, run_id, change_summary, reviewed_at)
+ ├── contexts (node_kind: document|collection|guidance, parent_context_id, current_version_id, schema_ref, index_for_retrieval)
+ │    ├── context_versions (version_num, blob_sha256, actor, run_id, change_summary, reviewed_at)
+ │    ├── crm_accounts | crm_opportunities | crm_contacts (context_id PK/FK, tenant-scoped projections)
+ │    └── context_entity_links (source_context_id → account/opportunity context for revenue rollups)
  │         ├── version_sources (context_version_id ──► source_version_id)
  │         ├── version_citations (source_version_id, chunk_id, quote)
  │         └── context_chunks (content, tsv, embedding, metadata)
@@ -93,11 +95,12 @@ create table contexts (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
   parent_context_id uuid references contexts(id) on delete cascade, -- non-null for docs inside a collection
-  node_kind text not null check (node_kind in ('document', 'collection')),
+  node_kind text not null check (node_kind in ('document', 'collection', 'guidance')),
   path text not null, -- human-readable slug/path, e.g. 'raw/calls', 'research/product-gaps', 'product/prds/billing'
   title text not null,
   index_for_retrieval boolean not null default false,
   metadata jsonb not null default '{}'::jsonb, -- e.g. {"call_type": "prospect", "account": "acme", "source": "gong"}
+  schema_ref text, -- e.g. 'specialist.crm_account'; null for generic contexts
   current_version_id uuid, -- null for collections; FK added after context_versions creation
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
@@ -112,6 +115,88 @@ create index contexts_tenant_parent_idx
 
 create index contexts_tenant_metadata_gin_idx
   on contexts using gin (metadata jsonb_path_ops);
+
+create index contexts_tenant_schema_ref_idx
+  on contexts (tenant_id, schema_ref)
+  where schema_ref is not null;
+
+-- Typed projections for specialist CRM contexts (1:1 with context documents).
+create table crm_accounts (
+  context_id uuid primary key references contexts(id) on delete cascade,
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  name text not null,
+  domain text,
+  lifecycle_stage text not null default 'prospect'
+    check (lifecycle_stage in ('prospect', 'customer', 'churned', 'disqualified')),
+  owner text,
+  arr_cents bigint not null default 0 check (arr_cents >= 0),
+  renewal_date date,
+  commercial_source text not null default 'aiorg'
+    check (commercial_source in ('aiorg', 'salesforce')),
+  relationship_status text not null default 'new',
+  health_score integer check (health_score is null or (health_score >= 0 and health_score <= 100)),
+  next_step text not null default '',
+  summary text not null default '',
+  updated_at timestamptz not null default now()
+);
+
+create index crm_accounts_tenant_lifecycle_idx
+  on crm_accounts (tenant_id, lifecycle_stage);
+
+create index crm_accounts_tenant_domain_idx
+  on crm_accounts (tenant_id, lower(domain))
+  where domain is not null;
+
+create table crm_opportunities (
+  context_id uuid primary key references contexts(id) on delete cascade,
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  account_context_id uuid not null references crm_accounts(context_id) on delete cascade,
+  name text not null,
+  stage text not null default 'discovery',
+  amount_cents bigint not null default 0 check (amount_cents >= 0),
+  probability_pct integer not null default 0
+    check (probability_pct >= 0 and probability_pct <= 100),
+  close_date date,
+  is_closed boolean not null default false,
+  is_won boolean not null default false,
+  owner text,
+  commercial_source text not null default 'aiorg'
+    check (commercial_source in ('aiorg', 'salesforce')),
+  qualification_framework text,
+  qualification_summary text not null default '',
+  next_step text not null default '',
+  blockers text not null default '',
+  updated_at timestamptz not null default now(),
+  check (not is_won or is_closed)
+);
+
+create index crm_opportunities_tenant_account_idx
+  on crm_opportunities (tenant_id, account_context_id);
+
+create index crm_opportunities_tenant_open_idx
+  on crm_opportunities (tenant_id, is_closed);
+
+create table crm_contacts (
+  context_id uuid primary key references contexts(id) on delete cascade,
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  account_context_id uuid not null references crm_accounts(context_id) on delete cascade,
+  full_name text not null,
+  email text,
+  title text,
+  phone text,
+  role text not null default '',
+  sentiment text not null default '',
+  commercial_source text not null default 'aiorg'
+    check (commercial_source in ('aiorg', 'salesforce')),
+  updated_at timestamptz not null default now()
+);
+
+create unique index crm_contacts_tenant_email_idx
+  on crm_contacts (tenant_id, lower(email))
+  where email is not null;
+
+create index crm_contacts_tenant_account_idx
+  on crm_contacts (tenant_id, account_context_id);
 
 -- ============================================================================
 -- 3. Connector Connections, Agents (LLM, Python Connectors, Specialist) & DAG Edges
@@ -416,6 +501,28 @@ create table version_sources (
 create index version_sources_source_idx
   on version_sources (tenant_id, source_version_id);
 
+-- Links operational contexts (e.g. product gaps) to CRM account/opportunity contexts for SQL rollups.
+create table context_entity_links (
+  id uuid primary key, -- UUIDv7
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  source_context_id uuid not null references contexts(id) on delete cascade,
+  entity_context_id uuid not null references contexts(id) on delete cascade,
+  entity_kind text not null check (entity_kind in ('account', 'opportunity')),
+  link_kind text not null,
+  confidence numeric(4, 3) check (confidence is null or (confidence >= 0 and confidence <= 1)),
+  source_version_id uuid references context_versions(id) on delete set null,
+  note text not null default '',
+  created_by text not null,
+  created_at timestamptz not null default now(),
+  unique (tenant_id, source_context_id, entity_context_id, link_kind)
+);
+
+create index context_entity_links_source_idx
+  on context_entity_links (tenant_id, source_context_id);
+
+create index context_entity_links_entity_idx
+  on context_entity_links (tenant_id, entity_context_id);
+
 -- ============================================================================
 -- 6. Hybrid Retrieval Index & Claim Citations
 -- ============================================================================
@@ -529,8 +636,9 @@ Every tenant-scoped table enforces database-level isolation. Wrap `current_setti
 -- blobs, contexts, connector_connections, agents, agent_versions,
 -- agent_version_sources, agent_dependencies, agent_runs, agent_surfaces,
 -- agent_sessions, usage_events, context_versions, version_sources,
--- context_chunks, version_citations, graph_node_positions,
--- connector_cursors, external_object_links
+-- context_chunks, version_citations, graph_node_positions, graph_edge_routes,
+-- connector_cursors, external_object_links,
+-- crm_accounts, crm_opportunities, crm_contacts, context_entity_links
 
 alter table contexts enable row level security;
 alter table contexts force row level security;

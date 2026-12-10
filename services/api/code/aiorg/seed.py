@@ -6,7 +6,12 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from aiorg import commit, db
+from aiorg import commit, crm, db
+from aiorg.crm import (
+    ACCOUNT_SCHEMA_REF,
+    CONTACT_SCHEMA_REF,
+    OPPORTUNITY_SCHEMA_REF,
+)
 from aiorg.uuid7 import uuid7
 
 log = logging.getLogger(__name__)
@@ -416,7 +421,6 @@ def _ensure_canvas_stubs(
         ("releases", "engineering/release-notes", "collection", "Release Notes", "Notes on what shipped, for customers and staff"),
         ("strategy", "product/strategy", "guidance", "Product Strategy", "Steers product priorities and direction"),
         ("positioning", "product/positioning-tone", "guidance", "Positioning & Tone", "Steers how we talk about product"),
-        ("statuses", "sales/relationship-statuses", "collection", "Relationship Statuses", "Current standing of each prospect and account"),
         ("am-guidance", "sales/account-manager-guidance", "collection", "Account Manager Guidance", "How account managers should handle each relationship"),
     ]
     for key, path, node_kind, title, subtitle in context_specs:
@@ -428,6 +432,12 @@ def _ensure_canvas_stubs(
             title=title,
             subtitle=subtitle,
         )
+
+    crm_collections = crm.ensure_crm_collections(conn, tenant_id)
+    contexts["accounts"] = crm_collections["accounts"]
+    contexts["opportunities"] = crm_collections["opportunities"]
+    contexts["contacts"] = crm_collections["contacts"]
+    _ensure_crm_collection_canvas_metadata(conn, tenant_id=tenant_id, contexts=contexts)
 
     agents = {"sdr": agent_id}
     agent_specs = [
@@ -453,7 +463,7 @@ def _ensure_canvas_stubs(
             "status": "running",
             "output_key": "gaps",
             "canvas_output_key": None,
-            "source_keys": ["conversations", "statuses"],
+            "source_keys": ["conversations", "accounts", "opportunities"],
         },
         {
             "key": "cx",
@@ -678,16 +688,41 @@ def _ensure_canvas_stubs(
             "source_keys": ["docs"],
         },
         {
-            "key": "sf-prospect",
-            "slug": "salesforce-prospect-updater",
-            "name": "Salesforce Prospect Updater",
+            "key": "account-updater",
+            "slug": "account-updater",
+            "name": "Account Updater",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Updates prospect records in Salesforce",
+            "subtitle": "Updates account relationship status and context from calls",
+            "status": "pending",
+            "output_key": "accounts",
+            "canvas_output_key": None,
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "opportunity-updater",
+            "slug": "opportunity-updater",
+            "name": "Opportunity Updater",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Tracks deal progress and blockers from calls and accounts",
+            "status": "pending",
+            "output_key": "opportunities",
+            "canvas_output_key": None,
+            "source_keys": ["conversations", "accounts"],
+        },
+        {
+            "key": "salesforce-sync",
+            "slug": "salesforce-sync",
+            "name": "Salesforce Sync",
+            "department": "sales",
+            "executor_kind": "python_connector",
+            "subtitle": "Pulls commercial account and opportunity fields from Salesforce",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
-            "source_keys": ["statuses"],
+            "canvas_output_keys": ["accounts", "opportunities"],
+            "source_keys": [],
+            "source_agent_keys": ["salesforce"],
         },
         {
             "key": "sf-account",
@@ -699,19 +734,19 @@ def _ensure_canvas_stubs(
             "status": "pending",
             "output_key": None,
             "canvas_output_key": None,
-            "source_keys": ["statuses"],
+            "source_keys": ["accounts"],
         },
         {
-            "key": "relationship-status",
-            "slug": "relationship-status-updater",
-            "name": "Relationship Status Updater",
+            "key": "sf-opportunity",
+            "slug": "salesforce-opportunity-updater",
+            "name": "Salesforce Opportunity Updater",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Tracks where each prospect and account stands",
+            "subtitle": "Updates opportunity records in Salesforce",
             "status": "pending",
-            "output_key": "statuses",
+            "output_key": None,
             "canvas_output_key": None,
-            "source_keys": ["conversations"],
+            "source_keys": ["opportunities"],
         },
         {
             "key": "account-manager",
@@ -723,7 +758,7 @@ def _ensure_canvas_stubs(
             "status": "pending",
             "output_key": "am-guidance",
             "canvas_output_key": None,
-            "source_keys": ["statuses", "conversations"],
+            "source_keys": ["accounts", "conversations"],
         },
         {
             "key": "salesforce",
@@ -736,7 +771,7 @@ def _ensure_canvas_stubs(
             "output_key": None,
             "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["sf-prospect", "sf-account"],
+            "source_agent_keys": ["sf-account", "sf-opportunity"],
         },
         {
             "key": "supervisor",
@@ -770,8 +805,43 @@ def _ensure_canvas_stubs(
         conn,
         tenant_id=tenant_id,
         agent_id=agents["researcher"],
-        context_id=contexts["statuses"],
-        slot_name="statuses",
+        context_id=contexts["accounts"],
+        slot_name="accounts",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["researcher"],
+        context_id=contexts["opportunities"],
+        slot_name="opportunities",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["account-manager"],
+        context_id=contexts["accounts"],
+        slot_name="accounts",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["opportunity-updater"],
+        context_id=contexts["accounts"],
+        slot_name="accounts",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["sf-account"],
+        context_id=contexts["accounts"],
+        slot_name="accounts",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["sf-opportunity"],
+        context_id=contexts["opportunities"],
+        slot_name="opportunities",
     )
     _drop_agent_source(
         conn,
@@ -841,21 +911,10 @@ def _ensure_canvas_stubs(
         context_id=contexts["positioning"],
         slot_name="positioning",
     )
-    for key in ("sf-prospect", "sf-account"):
-        _drop_agent_source(
-            conn,
-            tenant_id=tenant_id,
-            agent_id=agents[key],
-            context_id=collection_id,
-        )
-        _ensure_agent_source(
-            conn,
-            tenant_id=tenant_id,
-            agent_id=agents[key],
-            context_id=contexts["statuses"],
-            slot_name="statuses",
-        )
+    _drop_stale_statuses_sources(conn, tenant_id=tenant_id, agent_ids=list(agents.values()))
     _remove_feature_analysis(conn, tenant_id)
+    _remove_legacy_crm_nodes(conn, tenant_id)
+    _ensure_dogfood_crm_data(conn, tenant_id=tenant_id, contexts=contexts)
     for spec in agent_specs:
         source_keys = spec.get("source_agent_keys") or []
         if not source_keys:
@@ -901,13 +960,16 @@ def _ensure_canvas_stubs(
         ("agent", agents["notion-updater"], 2380.0, 400.0, None),
         ("agent", agents["notion"], 2540.0, 400.0, None),
         ("agent", agents["enablement-agent"], 2540.0, 560.0, None),
-        ("agent", agents["sf-prospect"], 620.0, -420.0, None),
-        ("agent", agents["sf-account"], 620.0, -300.0, None),
+        ("agent", agents["account-updater"], 460.0, -360.0, None),
+        ("agent", agents["opportunity-updater"], 460.0, -260.0, None),
+        ("context", contexts["accounts"], 780.0, -540.0, None),
+        ("context", contexts["opportunities"], 780.0, -420.0, None),
+        ("agent", agents["sf-account"], 620.0, -420.0, None),
+        ("agent", agents["sf-opportunity"], 620.0, -300.0, None),
         ("agent", agents["salesforce"], 940.0, -360.0, None),
+        ("agent", agents["salesforce-sync"], 1100.0, -480.0, None),
         ("agent", agents["supervisor"], 600.0, 596.0, None),
         ("context", contexts["positioning"], 32.0, 700.0, None),
-        ("agent", agents["relationship-status"], 460.0, -360.0, None),
-        ("context", contexts["statuses"], 780.0, -540.0, None),
         ("agent", agents["account-manager"], 1100.0, -540.0, None),
         ("context", contexts["am-guidance"], 1420.0, -540.0, None),
     ]
@@ -995,14 +1057,20 @@ def _ensure_stub_agent(
 ) -> UUID:
     output_id = contexts[spec["output_key"]] if spec["output_key"] else None
     canvas_output_id = (
-        str(contexts[spec["canvas_output_key"]]) if spec["canvas_output_key"] else None
+        str(contexts[spec["canvas_output_key"]]) if spec.get("canvas_output_key") else None
     )
-    config = {
+    canvas_output_ids = [
+        str(contexts[key]) for key in (spec.get("canvas_output_keys") or [])
+    ]
+    config: dict[str, Any] = {
         "stub": True,
         "canvas_subtitle": spec["subtitle"],
         "canvas_status": spec["status"],
-        "canvas_output_context_id": canvas_output_id,
     }
+    if canvas_output_ids:
+        config["canvas_output_context_ids"] = canvas_output_ids
+    elif canvas_output_id:
+        config["canvas_output_context_id"] = canvas_output_id
     with conn.cursor() as cur:
         cur.execute(
             "select id, active_version_id from agents where tenant_id = %s and slug = %s",
@@ -1014,21 +1082,19 @@ def _ensure_stub_agent(
                 "update agents set name = %s where id = %s",
                 (spec["name"], row["id"]),
             )
+            config_patch: dict[str, Any] = {"canvas_subtitle": spec["subtitle"]}
+            if canvas_output_ids:
+                config_patch["canvas_output_context_ids"] = canvas_output_ids
+                config_patch["canvas_output_context_id"] = None
+            elif canvas_output_id:
+                config_patch["canvas_output_context_id"] = canvas_output_id
             cur.execute(
                 """
                 update agent_versions
                 set config = config || %s::jsonb
                 where id = %s
                 """,
-                (
-                    db.jsonb(
-                        {
-                            "canvas_subtitle": spec["subtitle"],
-                            "canvas_output_context_id": canvas_output_id,
-                        }
-                    ),
-                    row["active_version_id"],
-                ),
+                (db.jsonb(config_patch), row["active_version_id"]),
             )
             return row["id"]
 
@@ -1099,6 +1165,512 @@ def _ensure_stub_agent(
             (version_id, agent_id),
         )
         return agent_id
+
+
+def _ensure_crm_collection_canvas_metadata(
+    conn, *, tenant_id: UUID, contexts: dict[str, UUID]
+) -> None:
+    specs = (
+        (
+            contexts["accounts"],
+            "Accounts",
+            ACCOUNT_SCHEMA_REF,
+            "Prospect and customer accounts with commercial and relationship state",
+            False,
+        ),
+        (
+            contexts["opportunities"],
+            "Opportunities",
+            OPPORTUNITY_SCHEMA_REF,
+            "Active deals, stages, and qualification state",
+            False,
+        ),
+        (
+            contexts["contacts"],
+            "Contacts",
+            CONTACT_SCHEMA_REF,
+            "",
+            True,
+        ),
+    )
+    with conn.cursor() as cur:
+        for context_id, title, schema_ref, subtitle, hidden in specs:
+            metadata_patch: dict[str, Any] = {}
+            if subtitle:
+                metadata_patch["canvas_subtitle"] = subtitle
+            if hidden:
+                metadata_patch["canvas_hidden"] = True
+            cur.execute(
+                """
+                update contexts
+                set title = %s,
+                    schema_ref = %s,
+                    metadata = metadata || %s::jsonb,
+                    updated_at = now()
+                where tenant_id = %s and id = %s
+                """,
+                (title, schema_ref, db.jsonb(metadata_patch), tenant_id, context_id),
+            )
+
+
+def _drop_stale_statuses_sources(conn, *, tenant_id: UUID, agent_ids: list[UUID]) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from contexts
+            where tenant_id = %s and path = %s
+            """,
+            (tenant_id, "sales/relationship-statuses"),
+        )
+        row = cur.fetchone()
+        if not row:
+            return
+        statuses_id = row["id"]
+    for agent_id in agent_ids:
+        _drop_agent_source(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            context_id=statuses_id,
+        )
+
+
+def _remove_legacy_crm_nodes(conn, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from agents
+            where tenant_id = %s and slug = any(%s)
+            """,
+            (
+                tenant_id,
+                ["relationship-status-updater", "salesforce-prospect-updater"],
+            ),
+        )
+        agents = cur.fetchall()
+        cur.execute(
+            """
+            select id from contexts
+            where tenant_id = %s and path = %s
+            """,
+            (tenant_id, "sales/relationship-statuses"),
+        )
+        context = cur.fetchone()
+        node_ids = [row["id"] for row in agents]
+        if context:
+            node_ids.append(context["id"])
+        if context:
+            cur.execute(
+                """
+                delete from agent_version_sources
+                where tenant_id = %s and source_context_id = %s
+                """,
+                (tenant_id, context["id"]),
+            )
+        if node_ids:
+            cur.execute(
+                """
+                delete from graph_edge_routes
+                where tenant_id = %s
+                  and (source_node_id = any(%s) or target_node_id = any(%s))
+                """,
+                (tenant_id, node_ids, node_ids),
+            )
+            cur.execute(
+                """
+                delete from graph_node_positions
+                where tenant_id = %s and node_id = any(%s)
+                """,
+                (tenant_id, node_ids),
+            )
+        for agent_row in agents:
+            cur.execute(
+                """
+                update agents
+                set active_version_id = null, output_context_id = null
+                where id = %s
+                """,
+                (agent_row["id"],),
+            )
+            cur.execute("delete from agents where id = %s", (agent_row["id"],))
+        if context:
+            cur.execute("delete from contexts where id = %s", (context["id"],))
+
+
+def _salesforce_external_exists(conn, *, tenant_id: UUID, external_id: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select 1 from external_object_links eol
+            join connector_connections cc on cc.id = eol.connection_id
+            where eol.tenant_id = %s
+              and eol.external_system = 'salesforce'
+              and eol.external_type = 'account'
+              and eol.external_id = %s
+            limit 1
+            """,
+            (tenant_id, external_id),
+        )
+        return cur.fetchone() is not None
+
+
+def _lookup_salesforce_context(
+    conn, *, tenant_id: UUID, external_type: str, external_id: str
+) -> UUID | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select eol.context_id
+            from external_object_links eol
+            where eol.tenant_id = %s
+              and eol.external_system = 'salesforce'
+              and eol.external_type = %s
+              and eol.external_id = %s
+            limit 1
+            """,
+            (tenant_id, external_type, external_id),
+        )
+        row = cur.fetchone()
+    return row["context_id"] if row else None
+
+
+def _account_operational_is_default(conn, *, tenant_id: UUID, context_id: UUID) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select relationship_status, next_step, summary
+            from crm_accounts
+            where tenant_id = %s and context_id = %s
+            """,
+            (tenant_id, context_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        return True
+    return (
+        row["relationship_status"] == "new"
+        and not (row["next_step"] or "").strip()
+        and not (row["summary"] or "").strip()
+    )
+
+
+def _opportunity_operational_is_default(conn, *, tenant_id: UUID, context_id: UUID) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select qualification_framework, blockers, next_step
+            from crm_opportunities
+            where tenant_id = %s and context_id = %s
+            """,
+            (tenant_id, context_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        return True
+    return (
+        not row["qualification_framework"]
+        and not (row["blockers"] or "").strip()
+        and not (row["next_step"] or "").strip()
+    )
+
+
+def _ensure_dogfood_crm_data(
+    conn, *, tenant_id: UUID, contexts: dict[str, UUID]
+) -> None:
+    account_specs = (
+        {
+            "external_id": "sf-acc-pindrop",
+            "commercial": {
+                "name": "Pindrop",
+                "domain": "pindrop.com",
+                "lifecycle_stage": "customer",
+                "owner": "Maya Chen",
+                "arr_cents": 18_000_000,
+                "renewal_date": "2027-03-31",
+            },
+            "operational": {
+                "relationship_status": "at_risk",
+                "health_score": 64,
+                "next_step": "Deliver SSO/SCIM timeline ahead of Q1 renewal review",
+                "summary": "Enterprise voice-security customer evaluating renewal; blocked on SCIM provisioning.",
+            },
+            "narrative": "# Pindrop\n\nKey enterprise account. Champion wants automated SDR-to-Product gap tracking across 4 business units.",
+        },
+        {
+            "external_id": "sf-acc-servicetrade",
+            "commercial": {
+                "name": "ServiceTrade",
+                "domain": "servicetrade.com",
+                "lifecycle_stage": "prospect",
+                "owner": "Jordan Patel",
+                "arr_cents": 0,
+            },
+            "operational": {
+                "relationship_status": "evaluating",
+                "health_score": 82,
+                "next_step": "Technical review with RevOps + VP Sales",
+                "summary": "Mid-market field-service SaaS evaluating Inbound SDR + Salesforce sync.",
+            },
+            "narrative": "# ServiceTrade\n\nRevOps champion pushing for connected SDR -> Salesforce -> Product gap workflow.",
+        },
+    )
+    opportunity_specs = (
+        {
+            "external_id": "sf-opp-pindrop-exp",
+            "account_external_id": "sf-acc-pindrop",
+            "commercial": {
+                "name": "Pindrop Multi-BU Expansion",
+                "stage": "proposal",
+                "amount_cents": 9_500_000,
+                "probability_pct": 50,
+                "close_date": "2027-02-28",
+                "is_closed": False,
+                "is_won": False,
+                "owner": "Maya Chen",
+            },
+            "operational": {
+                "qualification_framework": "SPICED",
+                "blockers": "Needs SCIM provisioning",
+                "next_step": "Security architecture review",
+            },
+        },
+        {
+            "external_id": "sf-opp-servicetrade-new",
+            "account_external_id": "sf-acc-servicetrade",
+            "commercial": {
+                "name": "ServiceTrade Enterprise Rollout",
+                "stage": "evaluation",
+                "amount_cents": 14_500_000,
+                "probability_pct": 60,
+                "close_date": "2027-01-31",
+                "is_closed": False,
+                "is_won": False,
+                "owner": "Jordan Patel",
+            },
+            "operational": {
+                "qualification_framework": "SPICED",
+                "blockers": "Bidirectional SFDC field locks",
+                "next_step": "Live dogfood walkthrough",
+            },
+        },
+    )
+
+    needs_sf_import = not _salesforce_external_exists(
+        conn, tenant_id=tenant_id, external_id="sf-acc-pindrop"
+    )
+    if needs_sf_import:
+        crm.sync_salesforce_batch(
+            conn,
+            tenant_id=tenant_id,
+            accounts=[
+                {"external_id": spec["external_id"], **spec["commercial"]}
+                for spec in account_specs
+            ],
+            opportunities=[
+                {
+                    "external_id": spec["external_id"],
+                    "account_external_id": spec["account_external_id"],
+                    **spec["commercial"],
+                }
+                for spec in opportunity_specs
+            ],
+            actor_id="seed",
+        )
+
+    account_context_ids: dict[str, UUID] = {}
+    for spec in account_specs:
+        context_id = _lookup_salesforce_context(
+            conn,
+            tenant_id=tenant_id,
+            external_type="account",
+            external_id=spec["external_id"],
+        )
+        if not context_id:
+            continue
+        account_context_ids[spec["external_id"]] = context_id
+        if _account_operational_is_default(conn, tenant_id=tenant_id, context_id=context_id):
+            crm.patch_account(
+                conn,
+                tenant_id=tenant_id,
+                context_id=context_id,
+                operational=spec["operational"],
+                narrative=spec["narrative"],
+                actor_type="human",
+                actor_id="seed",
+                change_summary="Seed account operational context",
+            )
+
+    opportunity_context_ids: dict[str, UUID] = {}
+    for spec in opportunity_specs:
+        context_id = _lookup_salesforce_context(
+            conn,
+            tenant_id=tenant_id,
+            external_type="opportunity",
+            external_id=spec["external_id"],
+        )
+        if not context_id:
+            continue
+        opportunity_context_ids[spec["external_id"]] = context_id
+        if _opportunity_operational_is_default(
+            conn, tenant_id=tenant_id, context_id=context_id
+        ):
+            crm.patch_opportunity(
+                conn,
+                tenant_id=tenant_id,
+                context_id=context_id,
+                operational=spec["operational"],
+                actor_type="human",
+                actor_id="seed",
+                change_summary="Seed opportunity operational context",
+            )
+
+    northstar_id: UUID | None = None
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select context_id from crm_accounts
+            where tenant_id = %s and lower(domain) = %s
+            """,
+            (tenant_id, "northstarlogistics.io"),
+        )
+        row = cur.fetchone()
+    if row:
+        northstar_id = row["context_id"]
+    else:
+        northstar_id = crm.create_account(
+            conn,
+            tenant_id=tenant_id,
+            data={
+                "commercial": {
+                    "name": "Northstar Logistics",
+                    "domain": "northstarlogistics.io",
+                    "lifecycle_stage": "prospect",
+                    "owner": "Alex Rivera",
+                    "arr_cents": 0,
+                },
+                "operational": {
+                    "relationship_status": "engaged",
+                    "health_score": 78,
+                    "next_step": "Send Growth tier pilot proposal",
+                    "summary": "Ops-heavy logistics SaaS running without Salesforce; testing standalone CRM.",
+                },
+                "narrative": "# Northstar Logistics\n\nStandalone prospect managing deal context directly in AIOrg.",
+            },
+            actor_type="human",
+            actor_id="seed",
+            commercial_source="aiorg",
+            change_summary="Seed standalone account",
+        )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select context_id from crm_opportunities
+            where tenant_id = %s
+              and account_context_id = %s
+              and name = %s
+            """,
+            (tenant_id, northstar_id, "Northstar Growth Pilot"),
+        )
+        northstar_opp = cur.fetchone()
+    if not northstar_opp:
+        northstar_opp_id = crm.create_opportunity(
+            conn,
+            tenant_id=tenant_id,
+            data={
+                "commercial": {
+                    "account_context_id": northstar_id,
+                    "name": "Northstar Growth Pilot",
+                    "stage": "discovery",
+                    "amount_cents": 4_800_000,
+                    "probability_pct": 40,
+                    "close_date": "2027-02-15",
+                    "is_closed": False,
+                    "is_won": False,
+                },
+            },
+            actor_type="human",
+            actor_id="seed",
+            commercial_source="aiorg",
+            change_summary="Seed standalone opportunity",
+        )
+    else:
+        northstar_opp_id = northstar_opp["context_id"]
+
+    contacts = (
+        (
+            account_context_ids.get("sf-acc-pindrop"),
+            "dana@pindrop.com",
+            "Dana Brooks",
+            "VP of Revenue Operations",
+        ),
+        (
+            account_context_ids.get("sf-acc-servicetrade"),
+            "marcus@servicetrade.com",
+            "Marcus Grant",
+            "Head of RevOps",
+        ),
+        (
+            northstar_id,
+            "priya@northstarlogistics.io",
+            "Priya Nair",
+            "COO",
+        ),
+    )
+    for account_id, email, full_name, title in contacts:
+        if not account_id:
+            continue
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select context_id from crm_contacts
+                where tenant_id = %s and lower(email) = %s
+                """,
+                (tenant_id, email.lower()),
+            )
+            if cur.fetchone():
+                continue
+        crm.create_contact(
+            conn,
+            tenant_id=tenant_id,
+            data={
+                "commercial": {
+                    "account_context_id": account_id,
+                    "full_name": full_name,
+                    "email": email,
+                    "title": title,
+                },
+            },
+            actor_type="human",
+            actor_id="seed",
+            change_summary="Seed contact",
+        )
+
+    all_account_ids = list(account_context_ids.values()) + [northstar_id]
+    all_opp_ids = list(opportunity_context_ids.values()) + [northstar_opp_id]
+    link_kind = "revenue_impact"
+    for source_key in ("gaps", "pains"):
+        source_id = contexts[source_key]
+        for account_id in all_account_ids:
+            crm.link_context_entity(
+                conn,
+                tenant_id=tenant_id,
+                source_context_id=source_id,
+                entity_context_id=account_id,
+                entity_kind="account",
+                link_kind=link_kind,
+                created_by="seed",
+            )
+        for opp_id in all_opp_ids:
+            crm.link_context_entity(
+                conn,
+                tenant_id=tenant_id,
+                source_context_id=source_id,
+                entity_context_id=opp_id,
+                entity_kind="opportunity",
+                link_kind=link_kind,
+                created_by="seed",
+            )
 
 
 def _remove_feature_analysis(conn, tenant_id: UUID) -> None:

@@ -66,5 +66,6 @@ export interface GraphNodeData {
   title: string
   subtitle?: string
   status?: RunStatus
+  schemaRef?: string
   [key: string]: unknown
 }

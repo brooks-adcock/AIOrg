@@ -1,6 +1,7 @@
 import { useState } from 'react'
 
-import { AppShell } from '@/components/app-shell'
+import { AppShell, type AppView } from '@/components/app-shell'
+import { AccountsView } from '@/components/crm/accounts-view'
 import { OrgGraph } from '@/components/graph/org-graph'
 import type { GraphFlowNode } from '@/components/graph/graph-node'
 import { SdrInspector } from '@/components/graph/sdr-inspector'
@@ -9,6 +10,7 @@ import { SdrInspector } from '@/components/graph/sdr-inspector'
 const DOGFOOD_AGENT_HINT = 'inbound-sdr'
 
 export default function App() {
+  const [activeView, setActiveView] = useState<AppView>('map')
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [agentId, setAgentId] = useState<string | null>(null)
 
@@ -21,9 +23,15 @@ export default function App() {
   }
 
   return (
-    <AppShell>
-      <OrgGraph onSelectNode={onSelectNode} />
-      <SdrInspector open={inspectorOpen} onOpenChange={setInspectorOpen} agentId={agentId} />
+    <AppShell activeView={activeView} onSelectView={setActiveView}>
+      {activeView === 'map' ? (
+        <>
+          <OrgGraph onSelectNode={onSelectNode} />
+          <SdrInspector open={inspectorOpen} onOpenChange={setInspectorOpen} agentId={agentId} />
+        </>
+      ) : (
+        <AccountsView />
+      )}
     </AppShell>
   )
 }

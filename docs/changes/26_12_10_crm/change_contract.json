@@ -1,0 +1,74 @@
+{
+  "branch": "26_12_10_crm",
+  "created": "2026-12-10",
+  "goal": "Introduce first-class Specialist Contexts (`contexts.schema_ref`) and a native CRM context layer (Accounts, Opportunities, Contacts) with typed Postgres projections, entity links for deterministic revenue-impact math, bidirectional field-ownership Salesforce sync, updated starter org graph (folding Relationship Statuses into Accounts + Opportunities), and the Accounts & Prospects UI view.",
+  "non_goals": [
+    "Replacing Salesforce as a full CRM product (CPQ, custom objects, permissions, forecasting UI, reporting suite)",
+    "Making Salesforce a one-way downstream mirror",
+    "Live Salesforce OAuth / REST API credentials integration (this change builds the connector seam, field-ownership merge, and mocked sync endpoint)",
+    "Implementing unrelated Wave 1-3 nodes from docs/prd/2026-12-10_node_gaps.md (AE specialist, outbound SDR, proposals, onboarding, billing, etc.)",
+    "Explicit Red Flags nodes or agent outputs; any agent may write red flags without a dedicated graph node"
+  ],
+  "constraints": [
+    "Native account/deal context in AIOrg with bidirectional Salesforce sync",
+    "When Salesforce is connected, Salesforce owns commercial fields; AIOrg owns operational fields",
+    "When no CRM is connected (standalone mode), commercial fields are editable natively in AIOrg",
+    "Model typed contexts via nullable `contexts.schema_ref`, keeping `node_kind` as document | collection | guidance",
+    "Fold Relationship Statuses into Accounts and Opportunities rather than keeping duplicate account state",
+    "CRM records remain versioned contexts (`context_versions` + `version_sources` + S3 blobs) with ACID projection sync",
+    "No new Python or JS dependencies; use FastAPI/Pydantic, psycopg, stdlib json, and existing shadcn/Tailwind tokens",
+    "UI tokens only — no raw colors or arbitrary Tailwind values; `npm run lint` and `npm run build` must pass",
+    "Keep `agent_dependencies` acyclic across bidirectional Salesforce wiring"
+  ],
+  "acceptance_checks": [
+    "Migration 005 adds `contexts.schema_ref`, `crm_accounts`, `crm_opportunities`, `crm_contacts`, and `context_entity_links` with forced RLS and `app_user` grants",
+    "Committing an Account, Opportunity, or Contact writes the blob, `context_versions`, `version_sources`, typed projection row, and wave mark in one transaction",
+    "Field ownership is enforced: Salesforce-managed commercial fields cannot be overwritten by agents; operational fields are preserved during Salesforce inbound sync; standalone tenants can edit commercial fields natively",
+    "Deterministic SQL revenue-impact endpoint returns exact deduplicated ARR at risk, open pipeline, and weighted pipeline per linked context (e.g. product gap or issue)",
+    "Starter org graph folds Relationship Statuses into `Accounts` and `Opportunities` with inbound/outbound Salesforce sync wiring and no dependency cycles",
+    "Left-nav `Accounts & Prospects` view lists accounts with ARR/pipeline/status, opens an account detail drawer with opportunities/contacts/lineage, and respects commercial-field edit locks",
+    "All new and existing pytest checks plus UI `npm run lint` and `npm run build` pass"
+  ],
+  "touch_list": {
+    "modify": [
+      "docs/architecture/data_architecture.md",
+      "docs/decisions.md",
+      "services/db/Dockerfile.dev",
+      "services/api/code/app.py",
+      "services/api/code/aiorg/commit.py",
+      "services/api/code/aiorg/seed.py",
+      "services/api/code/handlers/graph.py",
+      "services/api/code/tests/test_graph.py",
+      "services/ui/code/src/App.tsx",
+      "services/ui/code/src/components/app-shell.tsx",
+      "services/ui/code/src/components/graph/graph-node.tsx",
+      "services/ui/code/src/components/graph/org-graph.tsx",
+      "services/ui/code/src/lib/graph-types.ts"
+    ],
+    "create": [
+      "docs/changes/26_12_10_crm/change_contract.json",
+      "docs/changes/26_12_10_crm/decision_log.md",
+      "docs/changes/26_12_10_crm/approach.md",
+      "docs/changes/26_12_10_crm/plan.md",
+      "docs/changes/26_12_10_crm/testing_plan.md",
+      "docs/changes/26_12_10_crm/notes.md",
+      "docs/changes/26_12_10_crm/distillation.md",
+      "services/db/migrations/005_crm_specialist_contexts.sql",
+      "services/api/code/aiorg/crm.py",
+      "services/api/code/handlers/crm.py",
+      "services/api/code/tests/test_crm.py",
+      "services/ui/code/src/components/crm/accounts-view.tsx",
+      "services/ui/code/src/components/crm/account-drawer.tsx"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Every CRM projection row is 1:1 with a `contexts` row and updated atomically in the same transaction as `context_versions`",
+    "Commercial fields are never overwritten by AIOrg agents when `commercial_source = 'salesforce'`",
+    "Operational fields are never cleared or overwritten by inbound Salesforce sync",
+    "Revenue-impact SQL deduplicates by account_context_id and opportunity_context_id so multiple calls or links never double-count ARR or pipeline",
+    "Every new CRM table has forced Postgres RLS with `tenant_isolation_policy` and explicit `app_user` grants",
+    "Inbound Salesforce sync does not form an automatic retriggering cycle with outbound Salesforce updaters",
+    "UI uses design tokens only (`npm run lint` token check passes)"
+  ]
+}

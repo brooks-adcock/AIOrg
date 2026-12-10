@@ -69,16 +69,27 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Positioning & Tone" in titles
     positioning = next(node for node in graph["nodes"] if node["title"] == "Positioning & Tone")
     assert positioning["kind"] == "guidance"
-    assert "Relationship Status Updater" in titles
-    assert "Relationship Statuses" in titles
-    statuses = next(node for node in graph["nodes"] if node["title"] == "Relationship Statuses")
-    assert statuses["kind"] == "collection"
+    assert "Relationship Status Updater" not in titles
+    assert "Relationship Statuses" not in titles
+    assert "Contacts" not in titles
+    assert "Accounts" in titles
+    assert "Opportunities" in titles
+    accounts_node = next(node for node in graph["nodes"] if node["title"] == "Accounts")
+    opportunities_node = next(node for node in graph["nodes"] if node["title"] == "Opportunities")
+    assert accounts_node["schema_ref"] == "specialist.crm_account"
+    assert opportunities_node["schema_ref"] == "specialist.crm_opportunity"
+    assert accounts_node["kind"] == "collection"
+    assert opportunities_node["kind"] == "collection"
+    assert "Account Updater" in titles
+    assert "Opportunity Updater" in titles
+    assert "Salesforce Sync" in titles
     assert "Account Manager Guidance" in titles
     guidance = next(node for node in graph["nodes"] if node["title"] == "Account Manager Guidance")
     assert guidance["kind"] == "collection"
     assert "Account Manager" in titles
-    assert "Salesforce Prospect Updater" in titles
+    assert "Salesforce Prospect Updater" not in titles
     assert "Salesforce Account Updater" in titles
+    assert "Salesforce Opportunity Updater" in titles
     assert "Salesforce" in titles
     assert "Agent Supervisor" in titles
     supervisor = next(node for node in graph["nodes"] if node["title"] == "Agent Supervisor")
@@ -99,18 +110,29 @@ def test_graph_seed_and_positions_persist() -> None:
         assert len(matches) == 1
         return matches[0]["id"]
 
-    assert (node_id("Account & Prospect Conversations"), node_id("Relationship Status Updater")) in edges
-    assert (node_id("Relationship Status Updater"), node_id("Relationship Statuses")) in edges
-    assert (node_id("Relationship Statuses"), node_id("Account Manager")) in edges
-    assert (node_id("Relationship Statuses"), node_id("Product Researcher")) in edges
+    assert (
+        node_id("Account & Prospect Conversations"),
+        node_id("Account Updater"),
+    ) in edges
+    assert (node_id("Account Updater"), node_id("Accounts")) in edges
+    assert (
+        node_id("Account & Prospect Conversations"),
+        node_id("Opportunity Updater"),
+    ) in edges
+    assert (node_id("Accounts"), node_id("Opportunity Updater")) in edges
+    assert (node_id("Opportunity Updater"), node_id("Opportunities")) in edges
+    assert (node_id("Accounts"), node_id("Product Researcher")) in edges
+    assert (node_id("Opportunities"), node_id("Product Researcher")) in edges
+    assert (node_id("Accounts"), node_id("Account Manager")) in edges
     assert (node_id("Account & Prospect Conversations"), node_id("Account Manager")) in edges
     assert (node_id("Account Manager"), node_id("Account Manager Guidance")) in edges
-    assert (node_id("Relationship Statuses"), node_id("Salesforce Prospect Updater")) in edges
-    assert (node_id("Relationship Statuses"), node_id("Salesforce Account Updater")) in edges
-    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Prospect Updater")) not in edges
-    assert (node_id("Account & Prospect Conversations"), node_id("Salesforce Account Updater")) not in edges
-    assert (node_id("Salesforce Prospect Updater"), node_id("Salesforce")) in edges
+    assert (node_id("Accounts"), node_id("Salesforce Account Updater")) in edges
+    assert (node_id("Opportunities"), node_id("Salesforce Opportunity Updater")) in edges
     assert (node_id("Salesforce Account Updater"), node_id("Salesforce")) in edges
+    assert (node_id("Salesforce Opportunity Updater"), node_id("Salesforce")) in edges
+    assert (node_id("Salesforce"), node_id("Salesforce Sync")) in edges
+    assert (node_id("Salesforce Sync"), node_id("Accounts")) in edges
+    assert (node_id("Salesforce Sync"), node_id("Opportunities")) in edges
     assert (node_id("Meeting Transcripts"), node_id("Agent Supervisor")) in edges
     assert (node_id("Competitive Intelligence"), node_id("Product Manager")) in edges
     assert (node_id("Product Strategy"), node_id("Product Manager")) in edges
