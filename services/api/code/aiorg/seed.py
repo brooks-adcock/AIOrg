@@ -421,7 +421,12 @@ def _ensure_canvas_stubs(
         ("releases", "engineering/release-notes", "collection", "Release Notes", "Notes on what shipped, for customers and staff"),
         ("strategy", "product/strategy", "guidance", "Product Strategy", "Steers product priorities and direction"),
         ("positioning", "product/positioning-tone", "guidance", "Positioning & Tone", "Steers how we talk about product"),
-        ("am-guidance", "sales/account-manager-guidance", "collection", "Account Manager Guidance", "How account managers should handle each relationship"),
+        ("am-guidance", "sales/account-manager-guidance", "guidance", "Account Manager Guidance", "How account managers should handle each relationship"),
+        ("ae-enablement", "sales/ae-enablement", "document", "AE Enablement", "Talk tracks, pricing, and competitive notes for AEs"),
+        ("closed-won-handoffs", "sales/closed-won-handoffs", "collection", "Closed-Won Handoffs", "Sales-to-CS handoff for each newly won account"),
+        ("account-actions", "sales/account-actions", "collection", "Account Actions", "Queued outreach, QBRs, and follow-ups"),
+        ("objection-handling", "marketing/objection-handling", "document", "Objection Handling", "Current objections and approved responses"),
+        ("battlecards", "marketing/battlecards", "document", "Battlecards", "Sales-facing competitive notes"),
     ]
     for key, path, node_kind, title, subtitle in context_specs:
         contexts[key] = _ensure_stub_context(
@@ -685,7 +690,7 @@ def _ensure_canvas_stubs(
             "status": "pending",
             "output_key": "enablement",
             "canvas_output_key": None,
-            "source_keys": ["docs"],
+            "source_keys": ["docs", "positioning", "objection-handling"],
         },
         {
             "key": "account-updater",
@@ -754,11 +759,71 @@ def _ensure_canvas_stubs(
             "name": "Account Manager",
             "department": "sales",
             "executor_kind": "llm",
-            "subtitle": "Writes guidance for managing account relationships",
+            "subtitle": "Queues account actions from accounts, calls, and guidance",
             "status": "pending",
-            "output_key": "am-guidance",
+            "output_key": "account-actions",
             "canvas_output_key": None,
-            "source_keys": ["accounts", "conversations"],
+            "source_keys": ["accounts", "conversations", "am-guidance"],
+        },
+        {
+            "key": "ae",
+            "slug": "account-executive",
+            "name": "Account Executive",
+            "department": "sales",
+            "executor_kind": "specialist",
+            "subtitle": "Takes qualified leads through discovery, demo, and close",
+            "status": "pending",
+            "output_key": None,
+            "canvas_output_key": "conversations",
+            "source_keys": ["ae-enablement", "accounts", "opportunities"],
+        },
+        {
+            "key": "ae-enablement-agent",
+            "slug": "ae-enablement",
+            "name": "AE Enablement",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Keeps AE enablement current from docs, positioning, battlecards, and objections",
+            "status": "pending",
+            "output_key": "ae-enablement",
+            "canvas_output_key": None,
+            "source_keys": ["docs", "positioning", "battlecards", "objection-handling"],
+        },
+        {
+            "key": "handoff-writer",
+            "slug": "handoff-writer",
+            "name": "Handoff Writer",
+            "department": "sales",
+            "executor_kind": "llm",
+            "subtitle": "Writes sales-to-CS handoffs from won deals, accounts, and calls",
+            "status": "pending",
+            "output_key": "closed-won-handoffs",
+            "canvas_output_key": None,
+            "source_keys": ["opportunities", "accounts", "conversations"],
+        },
+        {
+            "key": "objection-analyst",
+            "slug": "objection-analyst",
+            "name": "Objection Analyst",
+            "department": "marketing",
+            "executor_kind": "llm",
+            "subtitle": "Turns win/loss, gaps, and positioning into objection handling",
+            "status": "pending",
+            "output_key": "objection-handling",
+            "canvas_output_key": None,
+            "source_keys": ["gaps", "positioning"],
+        },
+        {
+            "key": "battlecard-writer",
+            "slug": "battlecard-writer",
+            "name": "Battlecard Writer",
+            "department": "marketing",
+            "executor_kind": "llm",
+            "subtitle": "Writes sales battlecards from intel, gaps, positioning, and objections",
+            "status": "pending",
+            "output_key": "battlecards",
+            "canvas_output_key": None,
+            "source_keys": ["intel", "gaps", "positioning", "objection-handling"],
         },
         {
             "key": "salesforce",
@@ -821,6 +886,13 @@ def _ensure_canvas_stubs(
         agent_id=agents["account-manager"],
         context_id=contexts["accounts"],
         slot_name="accounts",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["account-manager"],
+        context_id=contexts["am-guidance"],
+        slot_name="am-guidance",
     )
     _ensure_agent_source(
         conn,
@@ -900,6 +972,13 @@ def _ensure_canvas_stubs(
     _ensure_agent_source(
         conn,
         tenant_id=tenant_id,
+        agent_id=agents["enablement-agent"],
+        context_id=contexts["objection-handling"],
+        slot_name="objection-handling",
+    )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
         agent_id=agents["documentarian"],
         context_id=contexts["positioning"],
         slot_name="positioning",
@@ -972,6 +1051,16 @@ def _ensure_canvas_stubs(
         ("context", contexts["positioning"], 32.0, 700.0, None),
         ("agent", agents["account-manager"], 1100.0, -540.0, None),
         ("context", contexts["am-guidance"], 1420.0, -540.0, None),
+        ("context", contexts["account-actions"], 1740.0, -540.0, None),
+        ("agent", agents["ae"], 460.0, -80.0, None),
+        ("context", contexts["ae-enablement"], 160.0, -80.0, None),
+        ("agent", agents["ae-enablement-agent"], 160.0, -200.0, None),
+        ("agent", agents["handoff-writer"], 1100.0, -300.0, None),
+        ("context", contexts["closed-won-handoffs"], 1420.0, -300.0, None),
+        ("agent", agents["objection-analyst"], 620.0, 520.0, None),
+        ("context", contexts["objection-handling"], 940.0, 520.0, None),
+        ("agent", agents["battlecard-writer"], 1100.0, 520.0, None),
+        ("context", contexts["battlecards"], 1320.0, 520.0, None),
     ]
     with conn.cursor() as cur:
         for node_type, node_id, x, y, legacy in positions:
@@ -1079,8 +1168,8 @@ def _ensure_stub_agent(
         row = cur.fetchone()
         if row and row["active_version_id"]:
             cur.execute(
-                "update agents set name = %s where id = %s",
-                (spec["name"], row["id"]),
+                "update agents set name = %s, output_context_id = %s where id = %s",
+                (spec["name"], output_id, row["id"]),
             )
             config_patch: dict[str, Any] = {"canvas_subtitle": spec["subtitle"]}
             if canvas_output_ids:

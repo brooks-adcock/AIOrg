@@ -85,7 +85,40 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Salesforce Sync" in titles
     assert "Account Manager Guidance" in titles
     guidance = next(node for node in graph["nodes"] if node["title"] == "Account Manager Guidance")
-    assert guidance["kind"] == "collection"
+    assert guidance["kind"] == "guidance"
+    assert "AE Enablement" in titles
+    ae_enablement_doc = next(
+        node for node in graph["nodes"] if node["title"] == "AE Enablement" and node["kind"] == "document"
+    )
+    assert ae_enablement_doc["kind"] == "document"
+    assert "Closed-Won Handoffs" in titles
+    closed_won = next(node for node in graph["nodes"] if node["title"] == "Closed-Won Handoffs")
+    assert closed_won["kind"] == "collection"
+    assert "Account Actions" in titles
+    account_actions = next(node for node in graph["nodes"] if node["title"] == "Account Actions")
+    assert account_actions["kind"] == "collection"
+    assert "Objection Handling" in titles
+    objection_handling = next(node for node in graph["nodes"] if node["title"] == "Objection Handling")
+    assert objection_handling["kind"] == "document"
+    assert "Battlecards" in titles
+    battlecards = next(node for node in graph["nodes"] if node["title"] == "Battlecards")
+    assert battlecards["kind"] == "document"
+    assert "Account Executive" in titles
+    account_executive = next(node for node in graph["nodes"] if node["title"] == "Account Executive")
+    assert account_executive["kind"] == "agent-specialist"
+    ae_enablement_agent = next(
+        node for node in graph["nodes"] if node["title"] == "AE Enablement" and node["kind"] == "agent-llm"
+    )
+    assert ae_enablement_agent["kind"] == "agent-llm"
+    assert "Handoff Writer" in titles
+    handoff_writer = next(node for node in graph["nodes"] if node["title"] == "Handoff Writer")
+    assert handoff_writer["kind"] == "agent-llm"
+    assert "Objection Analyst" in titles
+    objection_analyst = next(node for node in graph["nodes"] if node["title"] == "Objection Analyst")
+    assert objection_analyst["kind"] == "agent-llm"
+    assert "Battlecard Writer" in titles
+    battlecard_writer = next(node for node in graph["nodes"] if node["title"] == "Battlecard Writer")
+    assert battlecard_writer["kind"] == "agent-llm"
     assert "Account Manager" in titles
     assert "Salesforce Prospect Updater" not in titles
     assert "Salesforce Account Updater" in titles
@@ -125,7 +158,32 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Opportunities"), node_id("Product Researcher")) in edges
     assert (node_id("Accounts"), node_id("Account Manager")) in edges
     assert (node_id("Account & Prospect Conversations"), node_id("Account Manager")) in edges
-    assert (node_id("Account Manager"), node_id("Account Manager Guidance")) in edges
+    assert (node_id("Account Manager Guidance"), node_id("Account Manager")) in edges
+    assert not any(edge["target"] == node_id("Account Manager Guidance") for edge in graph["edges"])
+    assert (node_id("Account Manager"), node_id("Account Actions")) in edges
+    assert (node_id("Account Manager"), node_id("Account Manager Guidance")) not in edges
+    assert (node_id("AE Enablement", "document"), node_id("Account Executive")) in edges
+    assert (node_id("Accounts"), node_id("Account Executive")) in edges
+    assert (node_id("Opportunities"), node_id("Account Executive")) in edges
+    assert (node_id("Account Executive"), node_id("Account & Prospect Conversations")) in edges
+    assert (node_id("Product Documentation"), node_id("AE Enablement", "agent-llm")) in edges
+    assert (node_id("Positioning & Tone"), node_id("AE Enablement", "agent-llm")) in edges
+    assert (node_id("Battlecards"), node_id("AE Enablement", "agent-llm")) in edges
+    assert (node_id("Objection Handling"), node_id("AE Enablement", "agent-llm")) in edges
+    assert (node_id("AE Enablement", "agent-llm"), node_id("AE Enablement", "document")) in edges
+    assert (node_id("Opportunities"), node_id("Handoff Writer")) in edges
+    assert (node_id("Accounts"), node_id("Handoff Writer")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Handoff Writer")) in edges
+    assert (node_id("Handoff Writer"), node_id("Closed-Won Handoffs")) in edges
+    assert (node_id("Product Gaps"), node_id("Objection Analyst")) in edges
+    assert (node_id("Positioning & Tone"), node_id("Objection Analyst")) in edges
+    assert (node_id("Objection Analyst"), node_id("Objection Handling")) in edges
+    assert (node_id("Competitive Intelligence"), node_id("Battlecard Writer")) in edges
+    assert (node_id("Product Gaps"), node_id("Battlecard Writer")) in edges
+    assert (node_id("Positioning & Tone"), node_id("Battlecard Writer")) in edges
+    assert (node_id("Objection Handling"), node_id("Battlecard Writer")) in edges
+    assert (node_id("Battlecard Writer"), node_id("Battlecards")) in edges
+    assert (node_id("Objection Handling"), node_id("SDR Enablement", "agent-llm")) in edges
     assert (node_id("Accounts"), node_id("Salesforce Account Updater")) in edges
     assert (node_id("Opportunities"), node_id("Salesforce Opportunity Updater")) in edges
     assert (node_id("Salesforce Account Updater"), node_id("Salesforce")) in edges
