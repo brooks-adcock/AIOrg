@@ -33,7 +33,7 @@ class RoutePoint(BaseModel):
 class EdgeRouteUpdate(BaseModel):
     source: UUID
     target: UUID
-    points: list[RoutePoint] = Field(max_length=20)
+    points: list[RoutePoint] = Field(max_length=80)
 
 
 class EdgeRoutesUpdate(BaseModel):

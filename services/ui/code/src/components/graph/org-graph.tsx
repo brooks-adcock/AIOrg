@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   addEdge,
@@ -6,20 +6,34 @@ import {
   BackgroundVariant,
   Controls,
   MiniMap,
+  Panel,
   ReactFlow,
+  ReactFlowProvider,
   useEdgesState,
   useNodesState,
+  useReactFlow,
   type Connection,
   type OnNodeDrag,
 } from '@xyflow/react'
+import { toast } from 'sonner'
 import '@xyflow/react/dist/style.css'
 
 import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node'
+import { layoutGraph } from '@/components/graph/layout-graph'
 import {
   RoutedStepEdge,
   type RoutePoint,
   type RoutedStepEdge as RoutedStepFlowEdge,
 } from '@/components/graph/routed-step-edge'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import type { NodeKind, RunStatus } from '@/lib/graph-types'
 
 const nodeTypes = { graphNode: GraphNodeCard }
@@ -104,11 +118,14 @@ function toFlowEdges(
  * Starter org graph loaded from the tenant database.
  * Custom node type, token colors, left→right DAG flow, Background/Controls/MiniMap chrome.
  */
-export function OrgGraph({ onSelectNode }: OrgGraphProps) {
+function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
   const queryClient = useQueryClient()
   const graphQuery = useQuery({ queryKey: ['graph'], queryFn: loadGraph })
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<RoutedStepFlowEdge>([])
+  const [layingOut, setLayingOut] = useState(false)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const { fitView, getNodes } = useReactFlow<GraphFlowNode>()
 
   const onRouteCommit = useCallback(
     (_edgeId: string, source: string, target: string, points: RoutePoint[]) => {
@@ -188,6 +205,77 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
     [queryClient],
   )
 
+  const onFengShui = useCallback(async () => {
+    if (layingOut || nodes.length === 0) return
+    setLayingOut(true)
+    try {
+      const measured = new Map(getNodes().map((node) => [node.id, node]))
+      const sourceNodes = nodes.map((node) => {
+        const live = measured.get(node.id)
+        return live ? { ...node, measured: live.measured, width: live.width, height: live.height } : node
+      })
+      const laidOut = await layoutGraph(sourceNodes, edges)
+      setNodes(laidOut.nodes)
+      setEdges(laidOut.edges)
+
+      const positions = laidOut.nodes.flatMap((node) => {
+        const nodeType = node.data.nodeType
+        if (nodeType !== 'context' && nodeType !== 'agent') return []
+        return [{ node_type: nodeType, node_id: node.id, x: node.position.x, y: node.position.y }]
+      })
+      const routes = laidOut.edges.map((edge) => ({
+        source: edge.source,
+        target: edge.target,
+        points: edge.data?.points ?? [],
+      }))
+
+      const [positionsRes, routesRes] = await Promise.all([
+        positions.length
+          ? fetch(`${apiBase}/v1/graph/positions`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ positions }),
+            })
+          : Promise.resolve(null),
+        routes.length
+          ? fetch(`${apiBase}/v1/graph/routes`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ routes }),
+            })
+          : Promise.resolve(null),
+      ])
+      if ((positionsRes && !positionsRes.ok) || (routesRes && !routesRes.ok)) {
+        toast.error('Layout applied, but saving it failed')
+      } else {
+        queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+          if (!current) return current
+          const byId = new Map(laidOut.nodes.map((node) => [node.id, node.position]))
+          const byPair = new Map(
+            laidOut.edges.map((edge) => [`${edge.source}:${edge.target}`, edge.data?.points ?? []]),
+          )
+          return {
+            nodes: current.nodes.map((node) => {
+              const position = byId.get(node.id)
+              return position ? { ...node, x: position.x, y: position.y } : node
+            }),
+            edges: current.edges.map((edge) => ({
+              ...edge,
+              points: byPair.get(`${edge.source}:${edge.target}`) ?? edge.points,
+            })),
+          }
+        })
+      }
+      requestAnimationFrame(() => {
+        void fitView({ padding: 0.16, duration: 240 })
+      })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not arrange the graph')
+    } finally {
+      setLayingOut(false)
+    }
+  }, [edges, fitView, getNodes, layingOut, nodes, queryClient, setEdges, setNodes])
+
   const defaultEdgeOptions = useMemo(
     () => ({ style: { stroke: 'var(--muted-foreground)', strokeWidth: 2 } }),
     [],
@@ -210,6 +298,7 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
   }
 
   return (
+    <>
     <ReactFlow
       nodes={nodes}
       edges={edges}
@@ -222,9 +311,21 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
       onNodeDragStop={onNodeDragStop}
       defaultEdgeOptions={defaultEdgeOptions}
       fitView
+      minZoom={0.05}
       proOptions={{ hideAttribution: true }}
       className="bg-canvas"
     >
+      <Panel position="top-right" className="mt-3 mr-3">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={layingOut}
+          onClick={() => setConfirmOpen(true)}
+        >
+          {layingOut ? 'Arranging…' : 'Feng shui'}
+        </Button>
+      </Panel>
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--canvas-grid)" />
       <Controls className="!rounded-md !border !border-border !bg-card !shadow-sm" showInteractive={false} />
       <MiniMap
@@ -235,5 +336,36 @@ export function OrgGraph({ onSelectNode }: OrgGraphProps) {
         nodeColor="var(--muted-foreground)"
       />
     </ReactFlow>
+    <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Feng shui</DialogTitle>
+          <DialogDescription>This will move everything around.</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => setConfirmOpen(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            onClick={() => {
+              setConfirmOpen(false)
+              void onFengShui()
+            }}
+          >
+            Arrange
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
+  )
+}
+
+export function OrgGraph(props: OrgGraphProps) {
+  return (
+    <ReactFlowProvider>
+      <OrgGraphCanvas {...props} />
+    </ReactFlowProvider>
   )
 }

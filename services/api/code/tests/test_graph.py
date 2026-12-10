@@ -49,6 +49,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Documentarian" in titles
     assert "Product Documentation" in titles
     assert "Product Strategy" in titles
+    strategy = next(node for node in graph["nodes"] if node["title"] == "Product Strategy")
+    assert strategy["kind"] == "guidance"
     assert "Salesforce Prospect Updater" in titles
     assert "Salesforce Account Updater" in titles
     assert "Salesforce" in titles

@@ -414,7 +414,7 @@ def _ensure_canvas_stubs(
         ("stories", "engineering/stories", "collection", "Stories", "engineering/stories"),
         ("docs", "product/documentation", "document", "Product Documentation", "product/documentation"),
         ("releases", "engineering/release-notes", "collection", "Release Notes", "engineering/release-notes"),
-        ("strategy", "product/strategy", "document", "Product Strategy", "product/strategy"),
+        ("strategy", "product/strategy", "guidance", "Product Strategy", "product/strategy"),
     ]
     for key, path, node_kind, title, subtitle in context_specs:
         contexts[key] = _ensure_stub_context(
