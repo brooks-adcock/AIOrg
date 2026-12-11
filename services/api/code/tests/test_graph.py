@@ -278,6 +278,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Notion Updater"), node_id("Notion")) in edges
     assert (node_id("Product Documentation"), node_id("Notion")) not in edges
     assert (node_id("Product Documentation"), node_id("In-App AI Support")) in edges
+    assert (node_id("In-App AI Support"), node_id("Account & Prospect Conversations")) in edges
+    assert (node_id("In-App AI Support"), node_id("Customer Issues")) not in edges
     assert (node_id("Zendesk"), node_id("Zendesk Sync")) in edges
     assert (node_id("Zendesk Sync"), node_id("Customer Issues")) in edges
     assert (node_id("Zendesk"), node_id("Customer Issues")) not in edges

@@ -105,8 +105,8 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Inputs → Output:** `Zendesk` → `Customer Issues`.
 
 ### In-App AI Support (`specialist` — Starter)
-- **Responsibility:** Answer customer questions directly inside the product using current documentation and log unresolved or notable issues.
-- **Inputs → Output:** `Product Documentation` → `Customer Issues`.
+- **Responsibility:** Answer customer questions directly inside the product using current documentation and record the conversation.
+- **Inputs → Output:** `Product Documentation` → `Account & Prospect Conversations`.
 
 ### CX Evangelist (`llm` — Starter)
 - **Responsibility:** Synthesize customer calls and support tickets into a ranked view of recurring existing-customer pain points.
