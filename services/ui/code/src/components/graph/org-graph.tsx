@@ -276,6 +276,7 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<RoutedStepFlowEdge>([])
   const [laneExtra, setLaneExtra] = useState<LaneExtra>(() => loadLaneExtra())
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null)
   const [layingOut, setLayingOut] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const boundaryDragRef = useRef<BoundaryDragSnapshot | null>(null)
@@ -582,6 +583,15 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
     })
   }, [edges, nodes])
 
+  const displayEdges = useMemo(() => {
+    if (!hoveredNodeId) return edgesWithSlots
+    return edgesWithSlots.map((edge) => {
+      const highlighted = edge.source === hoveredNodeId || edge.target === hoveredNodeId
+      if (!highlighted) return edge
+      return { ...edge, data: { ...edge.data, highlighted: true } }
+    })
+  }, [edgesWithSlots, hoveredNodeId])
+
   if (graphQuery.isLoading) {
     return <p className="p-4 text-sm text-muted-foreground">Loading graph…</p>
   }
@@ -602,13 +612,15 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
     <>
     <ReactFlow
       nodes={nodes}
-      edges={edgesWithSlots}
+      edges={displayEdges}
       nodeTypes={nodeTypes}
       edgeTypes={edgeTypes}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
       onConnect={onConnect}
       onNodeClick={onNodeClick}
+      onNodeMouseEnter={(_, node) => setHoveredNodeId(node.id)}
+      onNodeMouseLeave={() => setHoveredNodeId(null)}
       onNodeDragStop={onNodeDragStop}
       defaultEdgeOptions={defaultEdgeOptions}
       snapToGrid

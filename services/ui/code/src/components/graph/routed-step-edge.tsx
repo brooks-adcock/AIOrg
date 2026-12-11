@@ -17,6 +17,7 @@ export type RoutedStepEdgeData = {
   points?: RoutePoint[]
   sourceSlot?: EdgeSlot
   targetSlot?: EdgeSlot
+  highlighted?: boolean
   onRouteCommit?: (edgeId: string, source: string, target: string, points: RoutePoint[]) => void
 }
 
@@ -270,14 +271,15 @@ export function RoutedStepEdge({
 
   const hasCustomRoute = stored.length > 0
   const resetAnchor = midpoint(corners)
+  const isHighlighted = showHandles || Boolean(data?.highlighted)
   const activeMarkerId = `edge-arrow-active-${id}`
-  const edgeStyle = showHandles
+  const edgeStyle = isHighlighted
     ? { ...style, stroke: 'var(--primary)', strokeWidth: 2.5 }
     : style
 
   return (
     <>
-      {showHandles && markerEnd ? (
+      {isHighlighted && markerEnd ? (
         <defs>
           <marker
             id={activeMarkerId}
@@ -303,7 +305,7 @@ export function RoutedStepEdge({
       <BaseEdge
         id={id}
         path={path}
-        markerEnd={showHandles && markerEnd ? `url(#${activeMarkerId})` : markerEnd}
+        markerEnd={isHighlighted && markerEnd ? `url(#${activeMarkerId})` : markerEnd}
         markerStart={markerStart}
         style={edgeStyle}
         interactionWidth={interactionWidth}
@@ -313,7 +315,7 @@ export function RoutedStepEdge({
         fill="none"
         stroke="transparent"
         strokeWidth={18}
-        data-edge-active={showHandles ? 'true' : undefined}
+        data-edge-active={isHighlighted ? 'true' : undefined}
         className="nodrag nopan"
         style={{ pointerEvents: 'stroke' }}
         onMouseEnter={reveal}
