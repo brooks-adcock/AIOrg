@@ -9,7 +9,8 @@ docs/tmp_distillation/*
 !docs/tmp_distillation/.gitkeep
 
 # Local marketing research / domain-scan artifacts (out of product change scope)
-business/marketing/branding/results/
+business/
+tmp/
 
 # Environment files
 .env
