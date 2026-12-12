@@ -4,11 +4,15 @@
 
 The organizational graph is the primary way to explore the organization in AIOrg and a core product differentiator. It lets users see how their organization connects, including which contexts agents use and where their work flows next. The application also has a left-hand navigation menu.
 
-- Contexts and specialist agents appear as first-class nodes on the same graph.
-- Selecting a specialist node opens the editor for that specialist. Selecting a context opens the editor for that context.
-- Users edit a node's connections in that node's editor. The editor presents the connection changes that the node supports. Some nodes may allow fewer changes than others.
-- The inbound SDR illustrates the model. A visitor starts a live session from an embed, the specialist uses enablement context, and the resulting transcript becomes available for downstream work. A/B variants belong to the same specialist node.
-- See `docs/prd/nodes.md` for the roles, responsibilities, inputs/outputs, and boundaries of each starter-graph agent and connector.
+- Contexts, LLM agents, connectors, and specialist agents appear as first-class nodes on the same graph, grouped into department swimlanes.
+- Selecting any node opens a right-hand drawer (`Sheet`) with a pinned header (`name`, `description`, `type`, `on/off` toggle) and five shared top tabs: **`Configure` | `Status` | `Connections` | `Flags` | `Access`**.
+- **`Configure`** renders either a registered custom view (e.g., Tavus Conversation settings for `Inbound SDR` and `In-App AI Support`, or read-only status for `Agent Supervisor`) or the kind default (`model` + versioned `prompt` + `allow_internet_access` for LLM agents; `secret_ref` + handler config for connectors; inline `Properties + Markdown Body` editor + version history for contexts). Creating or wiring a node populates a draft from a **materialized best-practice template**; users can iterate with the **global chat agent** and commit a new version upon accepting.
+- **`Status`** provides a live readout of active work and parallel execution units under the node's umbrella (e.g., concurrent live Tavus calls, parallel per-item workers over a collection, recent runs).
+- **`Connections`** edits a node's inputs and outputs (free Context wiring for LLM agents; slot-constrained wiring for specialists and connectors) and includes an **Expand** button on connected contexts to open a near-full-viewport modal `Dialog` (`document`/`guidance` reader/editor, or `collection` with a left item-navigator rail).
+- **`Flags` (Red Flags)** displays concern records (`concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`) authored primarily by `Agent Supervisor` (AI) and optionally by humans.
+- **`Access` (Group RBAC)** assigns tenant groups `minimum` (see node exists on map) | `view` (see internal detail) | `edit` | `admin` on either a department swimlane or an individual node (**more specific wins**).
+- The inbound SDR and in-app AI support nodes share the Tavus Conversation specialist model: a visitor starts a live session from an embed, the specialist reads its wired upstream context (`SDR Enablement` or `Product Documentation`), and the resulting transcript appends to `Account & Prospect Conversations`.
+- See `docs/prd/nodes.md` for the node architecture, context-item model (`Properties + Markdown Body`), and roles of each starter-graph node.
 
 ### Human enablement and automation boundaries
 
@@ -29,6 +33,14 @@ AIOrg's job is to enable people to the maximum degree possible while removing qu
 ### Work for humans
 
 A proposed **For Humans** item in the left-hand menu gathers work that needs human attention from across the graph. Role-based access determines which items each person can see and which nodes they can edit.
+
+### Connection Secrets
+
+A **Connection Secrets** item in the left-hand menu (replacing `Connectors`) is a tenant-admin-only vault for external integration credentials. Admins add a secret, name it, and scope it to a provider (`Salesforce`, `Zendesk`, `Gong`, `Jira`, `Notion`, `GitHub`, `Cursor`, `Zoom`); secret values are write-only and masked after creation. On the organizational graph, any Connector node's `Configure` tab presents a dropdown of secrets matching that connector's provider so node editors can bind credentials without seeing raw secret values.
+
+### Users & Access
+
+A **Users & Access** item in the lower admin section of the left-hand menu (just above `Usage & Billing`) is the tenant-admin home for inviting/managing users, creating RBAC groups and assigning members (which feed swimlane and node `Access` tabs), and configuring Auth0 Enterprise SSO. Auth0 Organizations (`org_id`) owns authentication, user invitations, and SSO connections, while AIOrg Postgres (`rbac_groups`, `rbac_group_members`) owns tenant-defined groups and swimlane/node permissions (`minimum | view | edit | admin`), with optional mapping from SSO IdP group claims. See `docs/architecture/auth.md` for the full Auth0 vs. AIOrg Postgres boundary and permission resolution rules.
 
 ### Reports
 

@@ -1,0 +1,81 @@
+{
+  "branch": "26_12_11_node_arch",
+  "created": "2026-12-11",
+  "goal": "Establish a parsimonious node architecture spec across all canvas nodes (contexts, LLM agents, connectors, specialists): universal node chrome (name, description, type, inputs, outputs, on/off, red flags, 4-level swimlane/node RBAC), consolidated specialist kinds (Tavus Conversation + Agent Supervisor), `allow_internet_access` on LLM agents, multi-writer `append_only` vs `keyed` collections with universal `Properties + Markdown Body` items, materialized best-practice templates with global chat co-editing, tenant-admin `Connection Secrets`, and the unified 5-tab right-hand drawer UI with full-screen context expand.",
+  "non_goals": [
+    "Collapsing MCP boundary connectors into one-trick deterministic sync-only nodes",
+    "Removing or rewriting the existing Salesforce/Zendesk/Jira/Notion updater + MCP boundary graph patterns",
+    "Implementing live Auth0 IdP integration",
+    "Revisiting settled decisions in docs/decisions.md without new evidence"
+  ],
+  "constraints": [
+    "Preserve unified agents/agent_versions model (executor_kind: llm | python_connector | specialist)",
+    "Connectors continue to expose action sets to feeding agents (MCP-style), with credentials managed in tenant-admin Connection Secrets (provider-scoped, write-only values, in-place rotation, delete-blocked when in use) and bound via a provider-filtered dropdown",
+    "Reclassify competitive-researcher, support-agent, engineering-planning, and engineering-manager from specialist to standard llm agents; add allow_internet_access toggle to llm agents",
+    "Inbound SDR and In-App AI Support share one Tavus Conversation specialist shape (platform-shared Tavus key); Agent Supervisor has no user-editable Configure settings",
+    "Every context item uses the universal Properties + Markdown Body shape; keep single-writer ownership on document/guidance contexts (guidance has inputs = []); allow multiple writers on collection contexts with collection_mode in ('append_only', 'keyed')",
+    "Group RBAC supports minimum | view | edit | admin assigned on department swimlanes or individual nodes (more specific wins)",
+    "Right-hand node drawer uses pinned header + Configure | Status | Connections | Flags | Access tabs, with near-full-viewport Dialog expand for documents and collections",
+    "UI uses design tokens only — no raw colors or arbitrary Tailwind values; npm run lint and npm run build must pass"
+  ],
+  "acceptance_checks": [
+    "Architecture and PRD docs reflect the unified node spec, 2 specialist flavors, Properties + Markdown Body items, collection modes, red flags, 4-level swimlane/node RBAC, templates + chat co-editing, Connection Secrets, and 5-tab drawer UX",
+    "Migration 007 adds schema support for node descriptions, allow_internet_access, collection_mode, agent_version_outputs, node_templates, node_flags, 4-level RBAC tables, and Connection Secrets with forced RLS and app_user grants",
+    "Connection Secrets API and UI support adding provider-scoped write-only secrets, rotating secret values in place, blocking deletion when bound to a connector, and selecting provider-matched secrets in Connector drawers",
+    "Starter graph seed reclassifies competitive-researcher, support-agent, engineering-planning, and engineering-manager to llm, shares the Tavus specialist shape across inbound-sdr and in-app-ai-support, and populates collection_mode, templates, RBAC groups, and sample flags",
+    "Clicking any node on the Operational Map opens the unified 5-tab right-hand drawer (Configure | Status | Connections | Flags | Access) with full-screen modal Expand for documents and collections",
+    "All new and existing pytest suites plus UI npm run lint and npm run build pass"
+  ],
+  "touch_list": {
+    "modify": [
+      "docs/prd/nodes.md",
+      "docs/prd/prd.md",
+      "docs/architecture/data_architecture.md",
+      "docs/decisions.md",
+      "services/db/Dockerfile.dev",
+      "services/api/code/app.py",
+      "services/api/code/aiorg/auth.py",
+      "services/api/code/aiorg/crm.py",
+      "services/api/code/aiorg/seed.py",
+      "services/api/code/handlers/embed.py",
+      "services/api/code/handlers/graph.py",
+      "services/api/code/tests/test_graph.py",
+      "services/api/code/tests/test_seed.py",
+      "services/ui/code/src/App.tsx",
+      "services/ui/code/src/components/app-shell.tsx",
+      "services/ui/code/src/lib/graph-types.ts",
+      "services/ui/code/src/components/graph/org-graph.tsx",
+      "services/ui/code/src/components/graph/sdr-inspector.tsx"
+    ],
+    "create": [
+      "docs/architecture/auth.md",
+      "docs/architecture/agent_runtime.md",
+      "docs/changes/26_12_11_node_arch/change_contract.json",
+      "docs/changes/26_12_11_node_arch/decision_log.md",
+      "docs/changes/26_12_11_node_arch/distillation.md",
+      "docs/changes/26_12_11_node_arch/approach.md",
+      "docs/changes/26_12_11_node_arch/plan.md",
+      "docs/changes/26_12_11_node_arch/testing_plan.md",
+      "docs/changes/26_12_11_node_arch/notes.md",
+      "services/db/migrations/007_node_arch_and_secrets.sql",
+      "services/api/code/aiorg/secrets.py",
+      "services/api/code/handlers/secrets.py",
+      "services/api/code/tests/test_secrets.py",
+      "services/api/code/aiorg/nodes.py",
+      "services/api/code/handlers/nodes.py",
+      "services/api/code/tests/test_nodes.py",
+      "services/ui/code/src/components/graph/node-drawer.tsx",
+      "services/ui/code/src/components/graph/context-expand-dialog.tsx",
+      "services/ui/code/src/components/secrets/connection-secrets-view.tsx",
+      "services/ui/code/src/components/access/users-access-view.tsx"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "No raw secrets stored in agent_versions or contexts or returned in API responses",
+    "Single document/guidance contexts have at most one owning writer agent (guidance has inputs = []); collection contexts support multiple writers",
+    "Node-level RBAC overrides department swimlane RBAC for the same group across minimum | view | edit | admin",
+    "Draft edits via templates or the global chat agent only create a new agent_version when accepted by the user",
+    "UI uses design tokens only (npm run lint token check passes)"
+  ]
+}

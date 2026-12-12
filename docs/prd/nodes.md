@@ -11,11 +11,29 @@ Roles, responsibilities, inputs/outputs, and boundaries for each agent and conne
 - **Plug into external dev/QA loops:** AIOrg does not reinvent coding, QA, or incident response; customer-reported defects enter via `Bug Triage` → `Bugs`, external AI coding tools handle implementation/QA, and merged `GitHub` PRs (and optionally deploy signals later) close the feedback loop back to `Product Documentation` and `Release Notes`.
 - **Intentionally delegated to humans (no starter agent):** Account Executive (discovery, demos, closing), Outbound SDR / sequences, Sales Engineer, Proposals / CPQ, Onboarding Manager, Renewal Manager, QBR decks, marketing campaigns/content/case studies/launch plans, QA planning, incident response, and legal/contract review. Humans pull live AIOrg context into Claude or other external tools via the **AIOrg MCP Server** (`docs/prd/mcp.md`).
 
-## Node kinds
+## Node architecture & shared spine
 
-- **`specialist`**: Platform-authored interactive or domain-specialized agent (e.g., live video/chat embeds, planning/coding handoffs).
-- **`llm`**: General-purpose distillation or drafting agent transforming upstream contexts into a downstream context or external update.
-- **`python_connector`**: Boundary integration syncing external systems in or providing MCP access.
+Every canvas node (Agents, Connectors, Specialists, and Contexts) shares a common spine and a unified right-hand drawer (`Sheet`) with a pinned header (`name`, `description`, `type` badge, `on/off` toggle) and five top tabs: **`Configure` | `Status` | `Connections` | `Flags` | `Access`**.
+
+- **Shared across all nodes:**
+  - **Identity & state:** `name`, `description`, `type`, `is_enabled` (on/off toggle).
+  - **`Status` tab:** Live readout of active work and parallel execution units under the node's umbrella (e.g., concurrent Tavus calls, parallel per-item workers over a collection, recent runs).
+  - **`Connections` tab:** Inputs and outputs (with an **Expand** button on connected contexts to open a near-full-viewport reader/editor modal). `llm` agents allow free Context wiring; `specialist` and `python_connector` nodes restrict wiring to compatible slots.
+  - **`Flags` tab (Red Flags):** First-class concern records (`node`, `concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`) authored primarily by `Agent Supervisor` (AI) and optionally by humans.
+  - **`Access` tab (Group RBAC):** Tenant groups assigned on either a **department swimlane** or an individual **node** (**more specific wins**) with four levels: `minimum` (see node exists on map, no internal detail) | `view` (inspect internal detail) | `edit` (modify content/prompt/config/connections and address flags) | `admin` (manage RBAC, on/off, and lifecycle).
+- **Agent & Connector `Configure` payloads:**
+  - **`llm`**: General-purpose distillation or drafting agent (`model` dropdown, versioned `prompt`, and `allow_internet_access` toggle). Supports **materialized best-practice templates** (e.g., `Engineering Manager → Cursor` vs. `Engineering Manager → Claude`) and iterative co-editing with the **global chat agent**; accepting a draft commits a new `agent_version`.
+  - **`python_connector`**: Boundary integration syncing external systems into contexts or exposing MCP actions to feeding agents, authenticated via `secret_ref` from the tenant secret pool.
+  - **`specialist`**: Reserved for the two platform-authored specialist flavors that are not standard prompt-over-context transforms:
+    1. **Tavus Conversation (`Inbound SDR`, `In-App AI Support`):** Identical node shape backed by a platform-shared Tavus key (`max_duration_sec`, embed surface, and weighted variants with face replica, speech speed, greeting, and prompt); `Connections` selects the upstream context and target transcript collection.
+    2. **Agent Supervisor (`Agent Supervisor`):** Platform-managed supervisor with **no user-editable `Configure` settings**; inspects prompts, runs, and meetings to raise red flags and suggest best-practice templates.
+- **Context nodes (`document` | `guidance` | `collection`) — Universal `Properties + Markdown Body` item shape:**
+  - Every context item is a versioned **Structured Properties (typed header fields) + Markdown Body (narrative)** record.
+  - **`guidance`**: A standalone `document` with `inputs = []` (human-owned; no upstream agent writers).
+  - **`document`**: A singleton living artifact with at most one upstream writer agent.
+  - **`collection`**: A multi-writer container of child `Properties + Markdown Body` items declared with an item `schema_ref` and `collection_mode`:
+    - `append_only` (immutable event/transcript streams: `Account & Prospect Conversations`, `Meeting Transcripts`, `Release Notes`, `Closed-Won Handoffs`).
+    - `keyed` (stateful work items and CRM entities updated in place by key/ID: `PRDs`, `Bugs`, `Stories`, `Customer Issues`, `Escalations`, `Account Actions`, `Accounts`, `Opportunities`).
 
 Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wave 2)** = next additions from `docs/prd/2026-12-10_node_gaps.md`.
 
@@ -80,8 +98,8 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ## Marketing
 
-### Competitive Researcher (`specialist` — Starter)
-- **Responsibility:** Track and compare competitors against AIOrg's product capabilities and strategic direction.
+### Competitive Researcher (`llm` — Starter)
+- **Responsibility:** Track and compare competitors against AIOrg's product capabilities and strategic direction (with `allow_internet_access` enabled).
 - **Inputs → Output:** `Product Documentation`, `Product Strategy` → `Competitive Intelligence`.
 
 ### Objection Analyst (`llm` — Starter)
@@ -105,14 +123,14 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Inputs → Output:** `Zendesk` → `Customer Issues`.
 
 ### In-App AI Support (`specialist` — Starter)
-- **Responsibility:** Answer customer questions directly inside the product using current documentation and record the conversation.
+- **Responsibility:** Answer customer questions directly inside the product using current documentation and record the conversation (same Tavus Conversation specialist shape as `Inbound SDR`, wired to `Product Documentation`).
 - **Inputs → Output:** `Product Documentation` → `Account & Prospect Conversations`.
 
 ### CX Evangelist (`llm` — Starter)
 - **Responsibility:** Synthesize customer calls and support tickets into a ranked view of recurring existing-customer pain points.
 - **Inputs → Output:** `Account & Prospect Conversations`, `Customer Issues` → `CX Pain Points`.
 
-### Support Agent (`specialist` — Starter)
+### Support Agent (`llm` — Starter)
 - **Responsibility:** Draft suggested support replies and internal troubleshooting notes for incoming tickets using product docs so human agents start from a grounded draft.
 - **Inputs → Output:** `Customer Issues`, `Product Documentation` → draft replies / internal notes (via `Zendesk Updater`).
 - **Boundary:** Human-enablement drafting for support tickets (distinct from `In-App AI Support`); does not send unreviewed customer replies.
@@ -159,7 +177,7 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Inputs → Output:** `Escalations`, `Customer Issues`, `Accounts` → `Bugs`.
 - **Boundary:** Handles customer-reported defects only; internal dev/QA bug loops remain inside external coding/QA tools.
 
-### Engineering Planning (`specialist` — Starter)
+### Engineering Planning (`llm` — Starter)
 - **Responsibility:** Break ready `PRDs` and prioritized `Bugs` into actionable implementation stories that follow the team's architecture standards.
 - **Inputs → Output:** `PRDs`, `Bugs`, `Architecture Standards` → `Stories`.
 
@@ -171,8 +189,8 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Responsibility:** Sync planned engineering stories and triaged bugs out to Jira.
 - **Inputs → Output:** `Stories`, `Bugs` → `Jira`.
 
-### Engineering Manager (`specialist` — Starter)
-- **Responsibility:** Hand off approved implementation stories to external coding tools (`Cursor`).
+### Engineering Manager (`llm` — Starter)
+- **Responsibility:** Hand off approved implementation stories to external coding tools (`Cursor`, `Claude`, etc.) using materialized best-practice templates for the target tool.
 - **Inputs → Output:** `Stories` → `Cursor`.
 
 ### Cursor (`python_connector` — Starter)
@@ -196,5 +214,5 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Inputs → Output:** Zoom → `Meeting Transcripts`.
 
 ### Agent Supervisor (`specialist` — Starter)
-- **Responsibility:** Review internal meeting transcripts and flag drift from company direction or strategy for human attention.
-- **Inputs → Output:** `Meeting Transcripts` → flags/alerts (surfaces in **Red Flags** / **For Humans**).
+- **Responsibility:** Review internal meeting transcripts, node prompts, and runs to flag drift from company direction or suggest best-practice templates (no user-editable `Configure` settings).
+- **Inputs → Output:** `Meeting Transcripts` (plus org graph inspection) → node **Red Flags** & template suggestions (surfaces in **Flags** / **For Humans**).

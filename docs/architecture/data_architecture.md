@@ -10,9 +10,10 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 
 | Area | Decision | Rationale |
 |---|---|---|
-| **Context model** | Unified `contexts` tree (`node_kind`: `document`, `collection`, or `guidance`, linked via `parent_context_id`); optional `schema_ref` tags specialist domains | One abstraction for raw streams (`raw/calls`), singleton living docs (`research/product-gaps`), and multi-doc collections (`product/prds` → child PRDs); `schema_ref` (e.g. `specialist.crm_account`) pairs versioned blobs with typed SQL projections without forking the commit path. |
-| **Graph-editor wiring** | Auto-provisioned `agents.output_context_id` (nullable for pure outbound sinks); edges bind by stable `source_context_id` FK | User drops nodes, connects inputs, writes prompts or attaches Python connectors — renaming nodes never breaks DAG edges. |
-| **Executors** | Unified `agents` / `agent_versions` supporting `executor_kind`: `llm`, `python_connector`, or `specialist` (`custom` reserved for future customer-built agents) | LLM agents, Python connectors (Gong/Salesforce/Jira), and interactive specialist agents (e.g. Tavus Inbound SDR via `handler_ref` `specialist.tavus_sdr`) share the same DAG, canvas, and lineage; credentials live behind `connector_connections.secret_ref` or platform env secrets outside versioned config. |
+| **Context model** | Unified `contexts` tree (`node_kind`: `document`, `collection`, or `guidance`, linked via `parent_context_id`); universal **Properties + Markdown Body** item shape; `collection_mode` (`append_only` \| `keyed`) and optional `schema_ref` | Every standalone document, human-owned guidance doc (`inputs = []`), and collection child item shares one versioned `Properties + Markdown Body` structure; `append_only` collections (`Conversations`, `Meetings`) take immutable event items from multiple writers while `keyed` collections (`PRDs`, `Bugs`, `Stories`, `Issues`, `Accounts`, `Opportunities`) upsert/version items in place by key/ID. |
+| **Graph-editor wiring** | Single-writer `agents.output_context_id` for `document` ownership plus `agent_version_outputs` for multi-writer `collection` and MCP-connector targets; inputs bind via `agent_version_sources` | Single `document` nodes keep single-writer ownership while multiple agents/connectors can write to the same `collection` (or target MCP connectors) without storing canvas-only edges in JSON config. |
+| **Executors & templates** | Unified `agents` / `agent_versions` (`executor_kind`: `llm`, `python_connector`, or `specialist`), `allow_internet_access` on `llm`, plus `node_templates` and global chat co-editing | Standard `llm` agents cover distillation, web-enabled research (`allow_internet_access`), and tool handoffs via materialized best-practice templates; `specialist` is reserved for live Tavus Conversation embeds (`Inbound SDR`, `In-App AI Support`) and `Agent Supervisor`; accepting a co-edited draft creates a new `agent_version`. |
+| **Node flags & RBAC** | `node_flags` (AI/human red flags with address lifecycle) + 4-level group RBAC (`minimum` \| `view` \| `edit` \| `admin`) on department swimlanes or individual nodes (more specific wins) | `Agent Supervisor` and humans attach actionable concerns directly to nodes; swimlane defaults avoid per-node ACL drudgery while node overrides handle sensitive contexts or connectors. |
 | **Specialist agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive specialist agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
 | **Usage metering** | Append-only `usage_events` ledger shared by LLM runs and specialist sessions | Tenant billing needs one place for `llm_*_tokens`, `video_seconds`, etc.; enforcement (`UsageMeter.check_allowance`) can stub while recording stays real. |
 | **Canvas layout** | Separate `graph_node_positions` table | Moving boxes on the canvas persists layout without creating new `agent_versions` or triggering runs. |
@@ -31,20 +32,24 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 ```
 tenants
  ├── blobs (tenant_id, sha256) ──────────────────────────► S3: <tenant_id>/blobs/<sha256>.zst
- ├── contexts (node_kind: document|collection|guidance, parent_context_id, current_version_id, schema_ref, department, index_for_retrieval)
- │    ├── context_versions (version_num, blob_sha256, actor, run_id, change_summary, reviewed_at)
+ ├── contexts (node_kind: document|collection|guidance, collection_mode: append_only|keyed, parent_context_id, current_version_id, schema_ref, department, is_enabled, index_for_retrieval)
+ │    ├── context_versions (version_num, blob_sha256 [Properties + Markdown Body], actor, run_id, change_summary, reviewed_at)
  │    ├── crm_accounts | crm_opportunities | crm_contacts (context_id PK/FK, tenant-scoped projections)
  │    └── context_entity_links (source_context_id → account/opportunity context for revenue rollups)
  │         ├── version_sources (context_version_id ──► source_version_id)
  │         ├── version_citations (source_version_id, chunk_id, quote)
  │         └── context_chunks (content, tsv, embedding, metadata)
- ├── agents (output_context_id ──► contexts.id [nullable], active_version_id)
- │    ├── agent_versions (executor_kind: llm|python_connector|specialist, prompt/model OR handler_ref/config, trigger_policy)
- │    │    └── agent_version_sources (source_context_id, slot_name, metadata_filter, read_mode, triggers_run)
+ ├── agents (description, department, output_context_id ──► contexts.id [nullable], active_version_id, is_enabled)
+ │    ├── agent_versions (executor_kind: llm|python_connector|specialist, prompt/model/allow_internet_access OR handler_ref/config, template_ref, trigger_policy)
+ │    │    ├── agent_version_sources (source_context_id, slot_name, metadata_filter, read_mode, triggers_run)
+ │    │    └── agent_version_outputs (target_context_id OR target_agent_id)
  │    ├── agent_dependencies (upstream_agent_id ──► downstream_agent_id)  [validated acyclic]
  │    ├── agent_runs (pending | running | succeeded | skipped_noop | failed | blocked_upstream)
  │    ├── agent_surfaces (public_key, allowed_origins)  [embed / public entrypoints for specialist agents]
  │    └── agent_sessions (variant_key, external_session_id, pinned_source_version_ids)
+ ├── node_templates (slug, executor_kind, target_connector_type, default_model, default_prompt, default_config)
+ ├── node_flags (node_type: context|agent, node_id, concern, author_type, author_id, addressed, addressed_by, addressed_at)
+ ├── rbac_groups ──► rbac_swimlane_permissions (department, permission_level) & rbac_node_permissions (node_type, node_id, permission_level)
  ├── usage_events (provider, meter_kind, quantity, cost_usd, metadata)  [LLM + specialist]
  ├── connector_connections (secret_ref ──► AWS Secrets Manager / platform env)
  │    ├── connector_cursors (polling checkpoints)
@@ -96,18 +101,22 @@ create table contexts (
   tenant_id uuid not null references tenants(id) on delete cascade,
   parent_context_id uuid references contexts(id) on delete cascade, -- non-null for docs inside a collection
   node_kind text not null check (node_kind in ('document', 'collection', 'guidance')),
+  collection_mode text check (collection_mode is null or collection_mode in ('append_only', 'keyed')),
   path text not null, -- human-readable slug/path, e.g. 'raw/calls', 'research/product-gaps', 'product/prds/billing'
   title text not null,
+  description text not null default '', -- canvas subtitle / context summary
   department text not null default 'unassigned', -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx', 'operations'
+  is_enabled boolean not null default true,
   index_for_retrieval boolean not null default false,
-  metadata jsonb not null default '{}'::jsonb, -- e.g. {"call_type": "prospect", "account": "acme", "source": "gong"}
-  schema_ref text, -- e.g. 'specialist.crm_account'; null for generic contexts
+  metadata jsonb not null default '{}'::jsonb, -- Structured Properties header fields (merged with Markdown Body in blob)
+  schema_ref text, -- e.g. 'specialist.crm_account'; defines typed property schema for collection items or documents
   current_version_id uuid, -- null for collections; FK added after context_versions creation
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (tenant_id, path),
-  check (node_kind = 'document' or current_version_id is null)
+  check (node_kind in ('document', 'guidance') or current_version_id is null),
+  check ((node_kind = 'collection' and collection_mode is not null) or (node_kind <> 'collection' and collection_mode is null))
 );
 
 create index contexts_tenant_parent_idx
@@ -203,15 +212,16 @@ create index crm_contacts_tenant_account_idx
 -- 3. Connector Connections, Agents (LLM, Python Connectors, Specialist) & DAG Edges
 -- ============================================================================
 
--- Stores credential references (e.g. AWS Secrets Manager ARN), never raw secrets,
--- keeping versioned agent_versions.config safe to inspect and replay.
+-- Stores provider-scoped credential references (e.g. AWS Secrets Manager ARN or local vault ref),
+-- never raw secrets, backing the tenant-admin "Connection Secrets" view and connector dropdowns.
 create table connector_connections (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
-  connector_type text not null, -- 'gong', 'google_meet', 'salesforce', 'jira', 'custom'
-  name text not null,
-  secret_ref text not null, -- e.g. AWS Secrets Manager ARN
-  metadata jsonb not null default '{}'::jsonb,
+  connector_type text not null, -- provider scope: 'gong', 'zoom', 'salesforce', 'zendesk', 'jira', 'notion', 'github', 'cursor', 'tavus'
+  name text not null, -- human label shown in Connection Secrets & connector Configure dropdown, e.g. 'Prod Salesforce'
+  secret_ref text not null, -- AWS Secrets Manager ARN, 'vault:<id>', or 'env:<VAR>'
+  masked_hint text not null default '', -- e.g. '••••4f9a' (write-only secret values are never returned by API)
+  metadata jsonb not null default '{}'::jsonb, -- non-secret provider fields (e.g. subdomain, instance_url)
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (tenant_id, name)
@@ -225,9 +235,10 @@ create table agents (
   tenant_id uuid not null references tenants(id) on delete cascade,
   slug text not null, -- e.g. 'gong-sync', 'product-researcher', 'jira-story-writer'
   name text not null,
+  description text not null default '', -- canvas subtitle / agent responsibility summary
   department text not null, -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx', 'operations'
-  -- Auto-provisioned for LLM agents and inbound connectors ('document' or 'collection').
-  -- Nullable for pure outbound sink connectors (e.g. push to Salesforce/Jira).
+  -- Primary output context for single-output agents; multi-writer collections and MCP targets also recorded in agent_version_outputs.
+  -- Single-writer uniqueness is enforced only when the target context is a singleton 'document' (collections allow multiple writers).
   output_context_id uuid references contexts(id),
   active_version_id uuid, -- FK added after agent_versions creation
   is_enabled boolean not null default true,
@@ -235,10 +246,6 @@ create table agents (
   updated_at timestamptz not null default now(),
   unique (tenant_id, slug)
 );
-
-create unique index agents_output_context_idx
-  on agents (tenant_id, output_context_id)
-  where output_context_id is not null;
 
 create table agent_versions (
   id uuid primary key, -- UUIDv7
@@ -249,8 +256,10 @@ create table agent_versions (
   -- LLM executor fields
   prompt text,
   model text,
+  allow_internet_access boolean not null default false,
+  template_ref text, -- materialized best-practice template slug when initialized/applied from a template
   -- Python connector / specialist agent handler fields
-  handler_ref text, -- e.g. 'connectors.gong.sync_calls' or 'specialist.tavus_sdr'
+  handler_ref text, -- e.g. 'connectors.gong.sync_calls', 'specialist.tavus_sdr', 'specialist.agent_supervisor'
   connection_id uuid references connector_connections(id) on delete restrict,
   config jsonb not null default '{}'::jsonb, -- non-secret config (filters, A/B variants, field mappings)
   trigger_mode text not null default 'reactive' check (trigger_mode in ('reactive', 'scheduled', 'webhook', 'manual')),
@@ -299,6 +308,94 @@ create index agent_version_sources_version_idx
 create index agent_version_sources_source_idx
   on agent_version_sources (tenant_id, source_context_id);
 
+-- Stable ID-based output edges (0..n): supports multi-writer collections, multi-context syncs
+-- (e.g. Salesforce Sync -> Accounts + Opportunities), and agent -> MCP-connector edges.
+create table agent_version_outputs (
+  id uuid primary key, -- UUIDv7
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  agent_version_id uuid not null references agent_versions(id) on delete cascade,
+  target_context_id uuid references contexts(id) on delete restrict,
+  target_agent_id uuid references agents(id) on delete restrict, -- MCP boundary connector target
+  slot_name text,
+  created_at timestamptz not null default now(),
+  check (num_nonnulls(target_context_id, target_agent_id) = 1)
+);
+
+create index agent_version_outputs_version_idx
+  on agent_version_outputs (tenant_id, agent_version_id);
+
+-- Materialized best-practice presets for node + target pairings (e.g. Engineering Manager -> Cursor vs Claude).
+create table node_templates (
+  slug text primary key,
+  name text not null,
+  description text not null default '',
+  executor_kind text not null default 'llm' check (executor_kind in ('llm', 'python_connector', 'specialist')),
+  target_connector_type text, -- optional target pairing (e.g. 'cursor', 'claude', 'zendesk', 'jira')
+  default_model text,
+  default_prompt text,
+  default_allow_internet_access boolean not null default false,
+  default_config jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+-- First-class Red Flags on any canvas node (authored primarily by Agent Supervisor AI, or by humans).
+create table node_flags (
+  id uuid primary key, -- UUIDv7
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  node_type text not null check (node_type in ('context', 'agent')),
+  node_id uuid not null,
+  concern text not null,
+  suggested_template_ref text references node_templates(slug),
+  author_type text not null check (author_type in ('agent', 'human')),
+  author_id text not null,
+  addressed boolean not null default false,
+  addressed_by text,
+  addressed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index node_flags_target_idx
+  on node_flags (tenant_id, node_type, node_id, addressed);
+
+-- 4-level Group RBAC on department swimlanes and individual nodes (more specific node rule overrides swimlane).
+create table rbac_groups (
+  id uuid primary key, -- UUIDv7
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  slug text not null,
+  name text not null,
+  description text not null default '',
+  idp_group_name text, -- optional SSO/IdP group claim mapping from Auth0 Organization connection
+  created_at timestamptz not null default now(),
+  unique (tenant_id, slug)
+);
+
+create table rbac_group_members (
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  group_id uuid not null references rbac_groups(id) on delete cascade,
+  user_id text not null, -- Auth0 sub (or local dev user id)
+  created_at timestamptz not null default now(),
+  primary key (tenant_id, group_id, user_id)
+);
+
+create table rbac_swimlane_permissions (
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  group_id uuid not null references rbac_groups(id) on delete cascade,
+  department text not null,
+  permission_level text not null check (permission_level in ('minimum', 'view', 'edit', 'admin')),
+  updated_at timestamptz not null default now(),
+  primary key (tenant_id, group_id, department)
+);
+
+create table rbac_node_permissions (
+  tenant_id uuid not null references tenants(id) on delete cascade,
+  group_id uuid not null references rbac_groups(id) on delete cascade,
+  node_type text not null check (node_type in ('context', 'agent')),
+  node_id uuid not null,
+  permission_level text not null check (permission_level in ('minimum', 'view', 'edit', 'admin')),
+  updated_at timestamptz not null default now(),
+  primary key (tenant_id, group_id, node_type, node_id)
+);
+
 -- Materialized directed edges between active agents, derived by joining
 -- upstream.output_context_id = downstream_source.source_context_id and cycle-checked on save.
 create table agent_dependencies (
@@ -340,6 +437,9 @@ create table agent_runs (
   input_tokens bigint not null default 0,
   output_tokens bigint not null default 0,
   cost_usd numeric(12, 6) not null default 0,
+  langfuse_trace_id text, -- correlates run/nodelets with Langfuse observability traces
+  nodelet_count integer not null default 1 check (nodelet_count > 0),
+  completed_nodelet_count integer not null default 0 check (completed_nodelet_count >= 0),
   error_message text,
   started_at timestamptz,
   finished_at timestamptz,

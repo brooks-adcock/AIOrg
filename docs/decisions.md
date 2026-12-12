@@ -41,3 +41,26 @@ Decision Reason: One ACID transaction can write the canonical versioned document
 Decision: Model CRM as first-class specialist contexts (`specialist.crm_*`) with **bidirectional Salesforce field ownership**: commercial fields are Salesforce-authoritative when `commercial_source = 'salesforce'` (via `external_object_links`); operational fields stay AIOrg-authoritative always.
 Background/Problem: Standalone dogfood tenants must edit all fields locally, while connected tenants need inbound sync that does not clobber AIOrg relationship narrative and outbound agents that do not fight Salesforce on deal economics.
 Decision Reason: Split commercial vs operational columns in projections and canonical JSON; inbound connector commits touch commercial slices only; API rejects operational patches on locked commercial fields, enabling cycle-safe sync and exact revenue-impact SQL.
+
+Decision: Unify all canvas nodes around a shared spine (`name`, `description`, `type`, `inputs`, `outputs`, `is_enabled`, `node_flags`, and 4-level swimlane/node group RBAC `minimum | view | edit | admin`) and a single 5-tab right-hand drawer (`Configure | Status | Connections | Flags | Access`) with a near-full-viewport modal `Dialog` for expanding documents and collections.
+Background/Problem: Agents, connectors, specialists, and contexts had inconsistent configuration surfaces, no place for AI supervisor or human red flags, and no group access model that scales across 40+ graph nodes.
+Decision Reason: One drawer shell with shared tabs keeps `Status` (live parallel executions), `Connections`, `Flags` (with author and addressed-by tracking), and `Access` (swimlane defaults overridden by node-level rules) uniform across every node while letting `Configure` dispatch to custom handlers or kind defaults.
+
+Decision: Consolidate `specialist` nodes to two platform flavors — **Tavus Conversation** (`inbound-sdr`, `in-app-ai-support`) and **Agent Supervisor** (read-only `Configure`) — reclassifying `competitive-researcher`, `support-agent`, `engineering-planning`, and `engineering-manager` as standard `llm` agents with `allow_internet_access` and **materialized best-practice templates** co-edited via the global chat agent.
+Background/Problem: Seven starter nodes were marked `specialist` even though four are prompt-driven transforms that only needed web search (`allow_internet_access`) or stock tool-handoff presets (`Engineering Manager → Cursor/Claude`).
+Decision Reason: Keeping those four as standard `llm` agents avoids bespoke UI/runtime code per role; materialized templates prefill best-practice drafts that users refine with the global chat agent and commit as a new `agent_version` only upon acceptance.
+
+Decision: Unify every context item (`document`, `guidance`, and `collection` children) as **Structured Properties + Markdown Body**, enforce single-writer ownership on `document`/`guidance` (`guidance` has `inputs = []`), and allow multiple writers on `collection` contexts tagged with `collection_mode in ('append_only', 'keyed')`.
+Background/Problem: `Transcripts`, `Stories`, and `Opportunities` appeared structurally different, and a blanket unique constraint on `agents.output_context_id` forced multi-writer collections to hide edges in `agent_versions.config`.
+Decision Reason: Treating every item as typed header properties plus markdown body lets one collection navigator/editor serve event streams (`append_only`) and stateful work/CRM tables (`keyed`) alike while supporting multiple upstream writers on collections cleanly.
+
+Decision: Replace the left-nav `Connectors` view with a tenant-admin-gated **Connection Secrets** vault (`connector_connections`) where secrets are named, scoped to a `provider` (`connector_type`), stored write-only behind `secret_ref` with a `masked_hint`, and selected via a provider-filtered dropdown in each Connector node's `Configure` tab.
+Background/Problem: Listing connectors in the left nav duplicated the graph canvas while leaving credential management and rotation without a dedicated home.
+Decision Reason: Separating secret vaulting (tenant-admin only, write-only values) from connector binding (node `edit` permission, provider-scoped dropdown) lets multiple nodes share one credential (e.g. `Salesforce` and `Salesforce Sync`) without exposing secret material to node editors.
+
+Decision: Use **AWS Bedrock Converse** for LLM execution, **Langfuse** for trace observability (`langfuse_trace_id`) and platform **System Prompts** (`Agent Supervisor`, Global Chat Co-Editor, execution harness), **AIOrg Postgres** (`agent_versions.prompt`) for customer **Tenant Prompts**, and model each agent node as a **bucket of executables** that scales from serialized execution to parallel **nodelets** over collection changes.
+Background/Problem: We need clear ownership across Bedrock, Langfuse, and Postgres for prompts/traces/billing, and collection-heavy nodes must scale from 1 to N concurrent executions without changing the DAG wave model.
+Decision Reason: Keeping Tenant Prompts and `usage_events` in Postgres preserves ACID lineage and billing while Langfuse handles tracing and platform System Prompts; treating nodelets as a scaling strategy inside a single `agent_runs` wave bucket lets the `Status` tab show live parallel units while keeping diamond-join wave gating simple.
+
+
+
