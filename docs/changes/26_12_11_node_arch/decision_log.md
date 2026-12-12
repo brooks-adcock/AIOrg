@@ -24,9 +24,9 @@ Agent, connector, specialist, and context nodes share a canvas and DAG. We need 
   - Platform-curated `model` dropdown + versioned `prompt`/instruction (append-only `agent_versions`).
   - `allow_internet_access` boolean toggle (enables web search/fetch on normal LLM agents such as `Competitive Researcher`).
 - **Connector (`python_connector`) & `Connection Secrets` Specifics:**
-  - Left-nav `Connectors` item is renamed to **`Connection Secrets`**, restricted to tenant admins (menu/page hidden or locked for non-admins).
-  - Admins create a secret by naming it, selecting its `provider` (`salesforce`, `zendesk`, `gong`, `jira`, `notion`, `github`, `cursor`, `zoom`), and entering the provider-specific credential fields; values are write-only (masked hint stored in metadata, raw secret stored behind `secret_ref`).
-  - In a Connector node's `Configure` tab, users with node `edit` permission can bind an existing secret from a dropdown filtered to that connector's `provider` without viewing the raw secret value.
+  - Left-nav `Connectors` item is renamed to **`Connection Secrets`**, gated by `rbac_groups.can_manage_secrets` (or `is_tenant_admin`, which implies `can_manage_secrets`).
+  - Users in a group with `can_manage_secrets` create a secret by naming it, selecting its `provider` (`salesforce`, `zendesk`, `gong`, `jira`, `notion`, `github`, `cursor`, `zoom`), and entering the provider-specific credential fields; values are write-only (masked hint stored in metadata, raw secret stored behind `secret_ref`).
+  - `GET /v1/secrets` returns a permission-scoped payload: full metadata (`masked_hint`, `metadata`, `used_by`) for `can_manage_secrets` callers, and a minimal `{id, name, connector_type}` projection for standard users (`view`/`edit` on a Connector node) so they can bind an existing secret from the dropdown without seeing `masked_hint`, `metadata`, or cross-graph `used_by` inventory.
   - **Keep current MCP action-availability topology:** Connectors expose action sets to feeding agents or sync external systems; do not collapse updater + MCP boundary pairs into deterministic-only sync nodes.
 - **Specialist Consolidation (7 Starter Nodes → 2 Specialist Flavors):**
   - **Tavus Conversation (`inbound-sdr`, `in-app-ai-support`):** Identical specialist node type backed by a platform-shared Tavus API key (not customer secret). Both use the same config shape (embed surface, `max_duration_sec`, weighted variants with face replica, speech speed, greeting, and prompt); `Connections` determines which upstream context is read (`SDR Enablement` vs. `Product Documentation`) and which target collection receives transcripts (`Account & Prospect Conversations`).
@@ -53,6 +53,12 @@ Agent, connector, specialist, and context nodes share a canvas and DAG. We need 
   - **System Prompts vs. Tenant Prompts:** Customer-editable **Tenant Prompts** live in `agent_versions.prompt` in Postgres; platform-owned **System Prompts** (for `Agent Supervisor`, the Global Chat Co-Editor, and the runtime output/citation harness) are managed by the platform in code/Langfuse.
   - **Langfuse** serves as the trace/observability sink (`agent_runs.langfuse_trace_id`) and platform System Prompt store, while Postgres (`usage_events`) remains authoritative for tenant billing.
   - **Nodes as Buckets of Executables (Nodelets):** Each agent node is a logical bucket of executables; whether it processes collection changes serialized or spins up parallel **nodelets** is a scaling/performance/cost strategy inside the parent `agent_runs` wave bucket, surfaced live in the drawer's `Status` tab.
+- **Dev vs. Prod Infrastructure Abstraction (`docs/architecture/infrastructure.md`):**
+  - Isolate all environment-dependent infrastructure behind three factory-resolved `Protocol` adapters configured in `devops/local/.env` and `devops/prod/.env`:
+    - `IdentityProvider` (`aiorg/auth.py`, `AUTH_MODE=dev_bypass | auth0`)
+    - `SecretVault` (`aiorg/secrets.py`, `SECRET_BACKEND=local_vault | aws_secrets_manager`)
+    - `LlmRuntime` (`aiorg/llm.py`, `LLM_BACKEND=local_deterministic | bedrock`)
+  - Route handlers and domain services never branch on `APP_ENV`, and `APP_ENV=prod` fails closed with `RuntimeError` if any dev adapter mode is configured.
 
 ## Assumptions
 

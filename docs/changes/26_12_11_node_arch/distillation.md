@@ -25,9 +25,9 @@ Establish a parsimonious node architecture spec covering all canvas nodes (conte
   - `allow_internet_access` boolean toggle (covers `Competitive Researcher`)
   - Reclassified from `specialist` → `llm`: `competitive-researcher`, `support-agent`, `engineering-planning`, `engineering-manager`
 - **Connector (`python_connector`) & `Connection Secrets`:**
-  - Left-nav `Connectors` becomes **`Connection Secrets`**, gated to tenant admins.
+  - Left-nav `Connectors` becomes **`Connection Secrets`**, gated to groups with `can_manage_secrets` (or `is_tenant_admin`).
   - Each secret record (`connector_connections`) is named and scoped to a `provider` (`connector_type`), storing write-only credentials behind `secret_ref` plus a `masked_hint` and non-secret provider metadata.
-  - Connector node `Configure` tabs show a dropdown of secrets filtered by `provider` (selectable by anyone with node `edit` access without exposing raw values).
+  - `GET /v1/secrets` returns full metadata (`masked_hint`, `metadata`, `used_by`) for `can_manage_secrets` callers and minimal `{id, name, connector_type}` for standard users binding a Connector node (`Configure` dropdown).
   - Preserves current MCP action-availability and inbound/outbound sync topology.
 - **Specialist (`specialist`) — Only 2 Flavors:**
   - **Tavus Conversation (`inbound-sdr`, `in-app-ai-support`):** Same node type & config shape (`max_duration_sec`, embed surface, weighted variants with face replica, speech speed, greeting, prompt), backed by a platform-shared Tavus API key; `Connections` sets input context and target transcript collection

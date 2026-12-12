@@ -14,8 +14,12 @@ Unify AIOrg's canvas nodes (Agents, Connectors, Specialists, and Contexts) aroun
 ## Where the Code Goes
 
 ### Docs (`docs/`)
-- **Modified:** `docs/prd/nodes.md`, `docs/prd/prd.md`, `docs/architecture/data_architecture.md`, `docs/decisions.md`
+- **Modified:** `docs/prd/nodes.md`, `docs/prd/prd.md`, `docs/architecture/data_architecture.md`, `docs/architecture/infrastructure.md`, `docs/decisions.md`
 - **Created:** `docs/architecture/data_model.mmd`, `docs/architecture/data_dictionary.md`, `docs/architecture/api_contract.md`, `docs/architecture/auth.md` (Auth0 Organizations boundary, `Users & Access` menu, and 4-level swimlane/node RBAC resolution), and `docs/architecture/agent_runtime.md` (Bedrock Converse, Langfuse tracing & System Prompts vs. Postgres Tenant Prompts, and nodes as buckets of parallel nodelets)
+
+### Devops & Compose (`devops/`, `services/`)
+- **Modify:** `devops/local/.env`, `devops/prod/.env`, `services/docker-compose.dev.yml`
+  - Declare explicit adapter mode variables (`AUTH_MODE=dev_bypass | auth0`, `SECRET_BACKEND=local_vault | aws_secrets_manager`, `LLM_BACKEND=local_deterministic | bedrock`, plus optional `AWS_SECRETS_PREFIX` and `LANGFUSE_*` in prod) and pass them to `api` and `worker` in `services/docker-compose.dev.yml`.
 
 ### Database (`services/db/`)
 - **New (Phase 2 Cleanup):** `services/db/migrations/007_agent_version_outputs.sql`
@@ -30,9 +34,12 @@ Unify AIOrg's canvas nodes (Agents, Connectors, Specialists, and Contexts) aroun
 - **Modify:** `services/db/Dockerfile.dev` — copy `007_agent_version_outputs.sql` and `008_node_arch_and_secrets.sql` into `/docker-entrypoint-initdb.d/`.
 
 ### API / Domain (`services/api/code/`)
-- **New:** `services/api/code/aiorg/secrets.py` & `services/api/code/handlers/secrets.py`
-  - `SecretVault` adapter (local DB vault vs. AWS Secrets Manager ARN), write-only secret creation, in-place rotation, `used_by` connector lookup, `409 Conflict` delete guard when referenced by any connector, and tenant-admin RBAC enforcement.
-- **New / Updated:** `services/api/code/aiorg/nodes.py` & `services/api/code/handlers/nodes.py` (implementing `docs/architecture/api_contract.md` — exposing `/v1/agents/*`, `/v1/contexts/*`, `/v1/flags/*`, `/v1/rbac/*`, `/v1/templates`, `/v1/models` with no `/v1/nodes` or `/items` routes):
+- **New / Updated Infrastructure Adapters (`services/api/code/aiorg/{auth.py,secrets.py,llm.py}`):**
+  - **`IdentityProvider` (`aiorg/auth.py`):** `Protocol` with `DevBypassIdentityProvider` (`X-Dev-User-Id`, `X-Dev-Group-Slug`) and `Auth0IdentityProvider` (`AUTH_MODE=auth0`), resolving `is_admin` / `is_tenant_admin` and `can_manage_secrets` from `rbac_groups`.
+  - **`SecretVault` (`aiorg/secrets.py`) & `services/api/code/handlers/secrets.py`:** `Protocol` with `LocalPostgresSecretVault` (`SECRET_BACKEND=local_vault`, `secret_vault_entries`, `vault:<uuid>`) and `AwsSecretsManagerVault` (`SECRET_BACKEND=aws_secrets_manager`, `boto3.client("secretsmanager")`, `arn:aws:secretsmanager:...`), plus `/v1/secrets` write-only creation, in-place rotation, `used_by` connector lookup, `409 Conflict` delete guard when referenced by any connector, and `can_manage_secrets` RBAC enforcement.
+  - **`LlmRuntime` (`aiorg/llm.py`):** `Protocol` with `LocalDeterministicLlmRuntime` (`LLM_BACKEND=local_deterministic`) and `BedrockConverseLlmRuntime` (`LLM_BACKEND=bedrock`, `boto3.client("bedrock-runtime").converse(...)` + optional Langfuse trace hook) backing `/v1/agents/{agent_id}/coedit` and model catalog resolution.
+  - **Fail-Closed Production Guard:** All three adapter factories raise `RuntimeError` if `APP_ENV=prod` is combined with any dev/local adapter mode.
+- **New / Updated:** `services/api/code/aiorg/nodes.py`, `services/api/code/handlers/nodes.py`, & `services/api/code/aiorg/commit.py` (implementing `docs/architecture/api_contract.md` — exposing `/v1/agents/*`, `/v1/contexts/*`, `/v1/flags/*`, `/v1/rbac/*`, `/v1/templates`, `/v1/models` with no `/v1/nodes` or `/items` routes):
   - **Agents (`/v1/agents`, `/v1/agents/{agent_id}`):**
     - `POST /v1/agents` (create a new agent/connector/specialist node with initial `agent_version` v1) and `DELETE /v1/agents/{agent_id}` (remove agent node and detach active edges)
     - `GET/PATCH /v1/agents/{agent_id}` (shared spine `name`, `description`, `is_enabled`, plus `configure`, `status`, `connections`, `flags`, `access`)
