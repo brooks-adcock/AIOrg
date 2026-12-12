@@ -11,7 +11,7 @@ Establish a parsimonious node architecture spec covering all canvas nodes (conte
 ### 1. All Canvas Nodes (Agents & Contexts)
 - **Identity & Wiring:** `name`, `description`, `type`, `inputs`, `outputs`
 - **Enablement:** `is_enabled` (on/off toggle on both agents and contexts)
-- **Red Flags:** `{ id, node_type, node_id, concern, author_type, author_id, created_at, addressed, addressed_by?, addressed_at? }` — authored primarily by `Agent Supervisor` (AI) and optionally by humans.
+- **Red Flags:** `{ id, agent_id?, context_id?, concern, author_type, author_id, created_at, addressed, addressed_by?, addressed_at? }` — authored primarily by `Agent Supervisor` (AI) and optionally by humans, linked via real foreign keys (`agent_id` or `context_id`).
 - **RBAC (`Access`) & `Users & Access` Menu:** Tenant groups assigned on a **department swimlane** or an individual **node** (**more specific wins**). Four levels:
   - `minimum` — see that the node exists on the graph canvas; no internal detail
   - `view` — read internal detail (content, prompt, status, flags)

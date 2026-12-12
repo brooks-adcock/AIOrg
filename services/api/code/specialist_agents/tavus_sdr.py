@@ -581,13 +581,23 @@ def _find_external_link(conn, *, tenant_id: UUID, conversation_id: str) -> dict[
 def _agent_output_context(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
     with conn.cursor() as cur:
         cur.execute(
-            "select output_context_id from agents where tenant_id = %s and id = %s",
+            """
+            select avo.target_context_id
+            from agents a
+            join agent_version_outputs avo
+              on avo.tenant_id = a.tenant_id
+             and avo.agent_version_id = a.active_version_id
+             and avo.target_context_id is not null
+            where a.tenant_id = %s and a.id = %s
+            order by avo.created_at asc
+            limit 1
+            """,
             (tenant_id, agent_id),
         )
         row = cur.fetchone()
-        if not row or not row["output_context_id"]:
-            raise RuntimeError("agent missing output_context_id")
-        return row["output_context_id"]
+        if not row or not row["target_context_id"]:
+            raise RuntimeError("agent missing output target_context_id")
+        return row["target_context_id"]
 
 
 def _agent_connection_id(conn, *, tenant_id: UUID, version_id: UUID) -> UUID:

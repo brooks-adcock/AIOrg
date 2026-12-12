@@ -18,11 +18,10 @@ How AIOrg splits responsibilities between **Auth0 Organizations** (authenticatio
 
 ## 2. Permission Model
 
-### A. Tenant-Level Admin Capabilities
-A user who belongs to the tenant's built-in `Admins` group (or holds the tenant-admin flag) can access tenant-wide administrative surfaces in the left-hand navigation:
-- **`Connection Secrets`:** Create, rotate, and delete provider-scoped credentials (`connector_connections`).
-- **`Users & Access`:** Invite/remove users, create/edit `rbac_groups` and group membership, and configure Auth0 Enterprise SSO.
-- **`Usage & Billing`:** Inspect tenant metering and billing allowances.
+### A. Group-Based Tenant Capabilities (`is_tenant_admin`, `can_manage_secrets`)
+Tenant-wide administrative permissions are granted via group membership (`rbac_groups` + `rbac_group_members`), so any number of users can hold them:
+- **`is_tenant_admin` (`rbac_groups.is_tenant_admin = true`, default on the built-in `Admins` group):** Grants access to **`Users & Access`** (invite/remove users, create/edit `rbac_groups` and group membership, configure Auth0 Enterprise SSO) and **`Usage & Billing`**, and implies `can_manage_secrets = true`.
+- **`can_manage_secrets` (`rbac_groups.can_manage_secrets = true` or `is_tenant_admin = true`):** Grants access to the **`Connection Secrets`** view and full `POST`/`PATCH`/`DELETE /v1/secrets` management. Can be enabled on a dedicated group (e.g. `IT / Security` or `RevOps`) without granting full `Users & Access` org-admin privileges. Users without `can_manage_secrets` receive only a minimal `{id, name, connector_type}` projection from `GET /v1/secrets` so they can bind existing secrets on Connector nodes they can `edit`.
 
 ### B. 4-Level Graph & Context RBAC (`minimum | view | edit | admin`)
 Groups (`rbac_groups`) can be assigned permissions at two scopes:

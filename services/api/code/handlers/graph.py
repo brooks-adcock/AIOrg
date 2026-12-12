@@ -74,7 +74,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
 
             cur.execute(
                 """
-                select a.id, a.slug, a.name, a.department, a.output_context_id, a.is_enabled,
+                select a.id, a.slug, a.name, a.department, a.is_enabled,
                        av.executor_kind, av.handler_ref, av.config,
                        p.x, p.y
                 from agents a
@@ -101,6 +101,17 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
                 (auth.tenant_id,),
             )
             sources = cur.fetchall()
+
+            cur.execute(
+                """
+                select a.id as agent_id, avo.target_context_id, avo.target_agent_id
+                from agents a
+                join agent_version_outputs avo on avo.agent_version_id = a.active_version_id
+                where a.tenant_id = %s
+                """,
+                (auth.tenant_id,),
+            )
+            outputs = cur.fetchall()
 
             cur.execute(
                 """
@@ -174,18 +185,12 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     for row in sources:
         add_edge(str(row["source_context_id"]), str(row["agent_id"]))
 
-    for row in agents:
-        agent_id = str(row["id"])
-        if row["output_context_id"]:
-            add_edge(agent_id, str(row["output_context_id"]))
-        config = row["config"] or {}
-        canvas_output = config.get("canvas_output_context_id")
-        if canvas_output:
-            add_edge(agent_id, str(canvas_output))
-        for canvas_output_id in config.get("canvas_output_context_ids") or []:
-            add_edge(agent_id, str(canvas_output_id))
-        for source_agent in config.get("canvas_source_agent_ids") or []:
-            add_edge(str(source_agent), agent_id)
+    for row in outputs:
+        agent_id = str(row["agent_id"])
+        if row["target_context_id"] is not None:
+            add_edge(agent_id, str(row["target_context_id"]))
+        elif row["target_agent_id"] is not None:
+            add_edge(agent_id, str(row["target_agent_id"]))
 
     return {"nodes": nodes, "edges": edges}
 

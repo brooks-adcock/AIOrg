@@ -312,6 +312,13 @@ def _ensure_sdr_agent(
                 "update agents set department = %s where id = %s",
                 ("sales", row["id"]),
             )
+            _ensure_version_output(
+                conn,
+                tenant_id=tenant_id,
+                version_id=row["active_version_id"],
+                target_context_id=collection_id,
+                slot_name="conversations",
+            )
             return row["id"], row["active_version_id"]
 
         agent_id = row["id"] if row else uuid7()
@@ -319,10 +326,10 @@ def _ensure_sdr_agent(
             cur.execute(
                 """
                 insert into agents (
-                  id, tenant_id, slug, name, department, output_context_id, is_enabled
-                ) values (%s, %s, %s, %s, 'sales', %s, true)
+                  id, tenant_id, slug, name, department, is_enabled
+                ) values (%s, %s, %s, %s, 'sales', true)
                 """,
-                (agent_id, tenant_id, SDR_AGENT_SLUG, "Inbound SDR", collection_id),
+                (agent_id, tenant_id, SDR_AGENT_SLUG, "Inbound SDR"),
             )
 
         version_id = uuid7()
@@ -346,6 +353,13 @@ def _ensure_sdr_agent(
             ) values (%s, %s, %s, %s, 'enablement_context', 'full_doc', false)
             """,
             (uuid7(), tenant_id, version_id, enablement_id),
+        )
+        _ensure_version_output(
+            conn,
+            tenant_id=tenant_id,
+            version_id=version_id,
+            target_context_id=collection_id,
+            slot_name="conversations",
         )
         cur.execute(
             "update agents set active_version_id = %s where id = %s",
@@ -512,8 +526,7 @@ def _ensure_canvas_stubs(
             "executor_kind": "python_connector",
             "subtitle": "Pulls Gong Transcripts",
             "status": "succeeded",
-            "output_key": None,
-            "canvas_output_key": "conversations",
+            "output_key": "conversations",
             "source_keys": [],
         },
         {
@@ -525,7 +538,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Finds product gaps and win/loss reasons in calls",
             "status": "running",
             "output_key": "gaps",
-            "canvas_output_key": None,
             "source_keys": ["conversations", "accounts", "opportunities"],
         },
         {
@@ -537,7 +549,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Collects the top pain points from customer calls",
             "status": "pending",
             "output_key": "pains",
-            "canvas_output_key": None,
             "source_keys": ["conversations", "issues"],
         },
         {
@@ -549,7 +560,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Writes PRDs from research, pains, and strategy",
             "status": "skipped",
             "output_key": "prds",
-            "canvas_output_key": None,
             "source_keys": ["gaps", "pains", "intel", "strategy"],
         },
         {
@@ -561,9 +571,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Provides MCP Access",
             "status": "succeeded",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["zendesk-updater"],
+            "output_agent_keys": ["zendesk-sync"],
         },
         {
             "key": "zendesk-sync",
@@ -573,10 +582,8 @@ def _ensure_canvas_stubs(
             "executor_kind": "llm",
             "subtitle": "Pulls zendesk tickets",
             "status": "succeeded",
-            "output_key": None,
-            "canvas_output_key": "issues",
+            "output_key": "issues",
             "source_keys": [],
-            "source_agent_keys": ["zendesk"],
         },
         {
             "key": "support-agent",
@@ -587,8 +594,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Drafts suggested replies and internal notes for support tickets",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["issues", "docs"],
+            "output_agent_keys": ["zendesk-updater"],
         },
         {
             "key": "zendesk-updater",
@@ -599,9 +606,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Writes drafted replies and internal notes back to Zendesk",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["support-agent"],
+            "output_agent_keys": ["zendesk"],
         },
         {
             "key": "escalation-router",
@@ -612,7 +618,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Routes unresolved defects and urgent issues out of Customer Issues",
             "status": "pending",
             "output_key": "escalations",
-            "canvas_output_key": None,
             "source_keys": ["issues"],
         },
         {
@@ -623,9 +628,8 @@ def _ensure_canvas_stubs(
             "executor_kind": "specialist",
             "subtitle": "Answers customers in-app using product docs",
             "status": "succeeded",
-            "output_key": None,
-            "canvas_output_key": "conversations",
-            "source_keys": [],
+            "output_key": "conversations",
+            "source_keys": ["docs"],
         },
         {
             "key": "competitive",
@@ -636,7 +640,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Compares competitors using docs and strategy",
             "status": "succeeded",
             "output_key": "intel",
-            "canvas_output_key": None,
             "source_keys": ["docs", "strategy"],
         },
         {
@@ -648,7 +651,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Pulls Zoom Transcripts",
             "status": "succeeded",
             "output_key": "meetings",
-            "canvas_output_key": None,
             "source_keys": [],
         },
         {
@@ -660,7 +662,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Turns escalations and customer issues into prioritized bugs",
             "status": "pending",
             "output_key": "bugs",
-            "canvas_output_key": None,
             "source_keys": ["escalations", "issues", "accounts"],
         },
         {
@@ -672,7 +673,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Turns prioritized PRDs and bugs into stories that follow the standards",
             "status": "pending",
             "output_key": "stories",
-            "canvas_output_key": None,
             "source_keys": ["prds", "bugs", "standards"],
         },
         {
@@ -684,9 +684,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["jira-updater"],
         },
         {
             "key": "jira-updater",
@@ -697,8 +695,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates Jira with engineering stories and bugs",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["stories", "bugs"],
+            "output_agent_keys": ["jira"],
         },
         {
             "key": "engmgr",
@@ -709,8 +707,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Hands stories to Cursor to implement",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["stories"],
+            "output_agent_keys": ["cursor"],
         },
         {
             "key": "cursor",
@@ -721,9 +719,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["engmgr"],
         },
         {
             "key": "github",
@@ -734,8 +730,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
+            "output_agent_keys": ["release-notes", "documentarian"],
         },
         {
             "key": "release-notes",
@@ -746,9 +742,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Writes release notes from changes in GitHub",
             "status": "pending",
             "output_key": "releases",
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["github"],
         },
         {
             "key": "documentarian",
@@ -759,9 +753,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates product docs from changes in GitHub",
             "status": "pending",
             "output_key": "docs",
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["github"],
         },
         {
             "key": "notion",
@@ -772,9 +764,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["notion-updater"],
         },
         {
             "key": "notion-updater",
@@ -785,8 +775,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates Notion with product documentation",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["docs"],
+            "output_agent_keys": ["notion"],
         },
         {
             "key": "enablement-agent",
@@ -797,7 +787,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Keeps SDR enablement current with product docs",
             "status": "pending",
             "output_key": "enablement",
-            "canvas_output_key": None,
             "source_keys": ["docs", "positioning", "objection-handling", "pricing-packaging"],
         },
         {
@@ -809,7 +798,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates account relationship status, health, and context from calls and issues",
             "status": "pending",
             "output_key": "accounts",
-            "canvas_output_key": None,
             "source_keys": ["conversations", "issues"],
         },
         {
@@ -821,7 +809,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Tracks deal progress and blockers from calls and accounts",
             "status": "pending",
             "output_key": "opportunities",
-            "canvas_output_key": None,
             "source_keys": ["conversations", "accounts"],
         },
         {
@@ -832,10 +819,9 @@ def _ensure_canvas_stubs(
             "executor_kind": "python_connector",
             "subtitle": "Pulls commercial account and opportunity fields from Salesforce",
             "status": "pending",
-            "output_key": None,
-            "canvas_output_keys": ["accounts", "opportunities"],
+            "output_key": "accounts",
+            "output_context_keys": ["accounts", "opportunities"],
             "source_keys": [],
-            "source_agent_keys": [],
         },
         {
             "key": "sf-account",
@@ -846,8 +832,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates account records in Salesforce",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["accounts"],
+            "output_agent_keys": ["salesforce"],
         },
         {
             "key": "sf-opportunity",
@@ -858,8 +844,8 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates opportunity records in Salesforce",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["opportunities"],
+            "output_agent_keys": ["salesforce"],
         },
         {
             "key": "account-manager",
@@ -870,7 +856,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Queues account actions from accounts, calls, and guidance",
             "status": "pending",
             "output_key": "account-actions",
-            "canvas_output_key": None,
             "source_keys": ["accounts", "conversations", "am-guidance"],
         },
         {
@@ -882,7 +867,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Keeps AE enablement current from docs, positioning, battlecards, and objections",
             "status": "pending",
             "output_key": "ae-enablement",
-            "canvas_output_key": None,
             "source_keys": ["docs", "positioning", "battlecards", "objection-handling", "pricing-packaging"],
         },
         {
@@ -894,7 +878,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Writes sales-to-CS handoffs from won deals, accounts, and calls",
             "status": "pending",
             "output_key": "closed-won-handoffs",
-            "canvas_output_key": None,
             "source_keys": ["opportunities", "accounts", "conversations"],
         },
         {
@@ -906,7 +889,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Turns win/loss, gaps, and positioning into objection handling",
             "status": "pending",
             "output_key": "objection-handling",
-            "canvas_output_key": None,
             "source_keys": ["gaps", "positioning"],
         },
         {
@@ -918,7 +900,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Writes sales battlecards from intel, gaps, positioning, and objections",
             "status": "pending",
             "output_key": "battlecards",
-            "canvas_output_key": None,
             "source_keys": ["intel", "gaps", "positioning", "objection-handling"],
         },
         {
@@ -930,9 +911,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Provides MCP Access",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": [],
-            "source_agent_keys": ["sf-account", "sf-opportunity"],
         },
         {
             "key": "supervisor",
@@ -943,7 +922,6 @@ def _ensure_canvas_stubs(
             "subtitle": "Flags meetings that drift from company direction",
             "status": "pending",
             "output_key": None,
-            "canvas_output_key": None,
             "source_keys": ["meetings"],
         },
     ]
@@ -1127,13 +1105,14 @@ def _ensure_canvas_stubs(
     _ensure_dogfood_crm_data(conn, tenant_id=tenant_id, contexts=contexts)
     _assign_context_departments(conn, tenant_id)
     for spec in agent_specs:
-        if "source_agent_keys" not in spec:
+        output_agent_keys = spec.get("output_agent_keys") or []
+        if not output_agent_keys:
             continue
-        source_keys = spec.get("source_agent_keys") or []
-        _set_canvas_source_agents(
+        _sync_agent_output_targets(
             conn,
+            tenant_id=tenant_id,
             agent_id=agents[spec["key"]],
-            source_ids=[str(agents[key]) for key in source_keys],
+            target_agent_ids=[(agents[key], key) for key in output_agent_keys],
         )
 
     positions = [
@@ -1325,22 +1304,15 @@ def _ensure_stub_agent(
     spec: dict[str, Any],
     contexts: dict[str, UUID],
 ) -> UUID:
-    output_id = contexts[spec["output_key"]] if spec["output_key"] else None
-    canvas_output_id = (
-        str(contexts[spec["canvas_output_key"]]) if spec.get("canvas_output_key") else None
+    output_context_keys = list(
+        spec.get("output_context_keys")
+        or ([spec["output_key"]] if spec.get("output_key") else [])
     )
-    canvas_output_ids = [
-        str(contexts[key]) for key in (spec.get("canvas_output_keys") or [])
-    ]
     config: dict[str, Any] = {
         "stub": True,
         "canvas_subtitle": spec["subtitle"],
         "canvas_status": spec["status"],
     }
-    if canvas_output_ids:
-        config["canvas_output_context_ids"] = canvas_output_ids
-    elif canvas_output_id:
-        config["canvas_output_context_id"] = canvas_output_id
     with conn.cursor() as cur:
         cur.execute(
             "select id, active_version_id from agents where tenant_id = %s and slug = %s",
@@ -1351,24 +1323,25 @@ def _ensure_stub_agent(
             cur.execute(
                 """
                 update agents
-                set name = %s, department = %s, output_context_id = %s
+                set name = %s, department = %s
                 where id = %s
                 """,
-                (spec["name"], spec["department"], output_id, row["id"]),
+                (spec["name"], spec["department"], row["id"]),
             )
             config_patch: dict[str, Any] = {"canvas_subtitle": spec["subtitle"]}
-            if canvas_output_ids:
-                config_patch["canvas_output_context_ids"] = canvas_output_ids
-                config_patch["canvas_output_context_id"] = None
-            elif canvas_output_id:
-                config_patch["canvas_output_context_id"] = canvas_output_id
             cur.execute(
                 """
                 update agent_versions
-                set config = config || %s::jsonb
+                set config = (config - 'canvas_output_context_id' - 'canvas_output_context_ids' - 'canvas_source_agent_ids') || %s::jsonb
                 where id = %s
                 """,
                 (db.jsonb(config_patch), row["active_version_id"]),
+            )
+            _sync_version_context_outputs(
+                conn,
+                tenant_id=tenant_id,
+                version_id=row["active_version_id"],
+                target_contexts=[(contexts[key], key) for key in output_context_keys],
             )
             return row["id"]
 
@@ -1377,8 +1350,8 @@ def _ensure_stub_agent(
             cur.execute(
                 """
                 insert into agents (
-                  id, tenant_id, slug, name, department, output_context_id, is_enabled
-                ) values (%s, %s, %s, %s, %s, %s, false)
+                  id, tenant_id, slug, name, department, is_enabled
+                ) values (%s, %s, %s, %s, %s, false)
                 """,
                 (
                     agent_id,
@@ -1386,7 +1359,6 @@ def _ensure_stub_agent(
                     spec["slug"],
                     spec["name"],
                     spec["department"],
-                    output_id,
                 ),
             )
 
@@ -1434,6 +1406,12 @@ def _ensure_stub_agent(
                 """,
                 (uuid7(), tenant_id, version_id, contexts[source_key], source_key),
             )
+        _sync_version_context_outputs(
+            conn,
+            tenant_id=tenant_id,
+            version_id=version_id,
+            target_contexts=[(contexts[key], key) for key in output_context_keys],
+        )
         cur.execute(
             "update agents set active_version_id = %s where id = %s",
             (version_id, agent_id),
@@ -1546,6 +1524,13 @@ def _remove_legacy_crm_nodes(conn, tenant_id: UUID) -> None:
                 """,
                 (tenant_id, context["id"]),
             )
+            cur.execute(
+                """
+                delete from agent_version_outputs
+                where tenant_id = %s and target_context_id = %s
+                """,
+                (tenant_id, context["id"]),
+            )
         if node_ids:
             cur.execute(
                 """
@@ -1565,8 +1550,15 @@ def _remove_legacy_crm_nodes(conn, tenant_id: UUID) -> None:
         for agent_row in agents:
             cur.execute(
                 """
+                delete from agent_version_outputs
+                where tenant_id = %s and target_agent_id = %s
+                """,
+                (tenant_id, agent_row["id"]),
+            )
+            cur.execute(
+                """
                 update agents
-                set active_version_id = null, output_context_id = null
+                set active_version_id = null
                 where id = %s
                 """,
                 (agent_row["id"],),
@@ -2120,6 +2112,10 @@ def _remove_feature_analysis(conn, tenant_id: UUID) -> None:
                 "delete from agent_version_sources where tenant_id = %s and source_context_id = %s",
                 (tenant_id, context["id"]),
             )
+            cur.execute(
+                "delete from agent_version_outputs where tenant_id = %s and target_context_id = %s",
+                (tenant_id, context["id"]),
+            )
         if node_ids:
             cur.execute(
                 """
@@ -2138,7 +2134,11 @@ def _remove_feature_analysis(conn, tenant_id: UUID) -> None:
             )
         if agent:
             cur.execute(
-                "update agents set active_version_id = null, output_context_id = null where id = %s",
+                "delete from agent_version_outputs where tenant_id = %s and target_agent_id = %s",
+                (tenant_id, agent["id"]),
+            )
+            cur.execute(
+                "update agents set active_version_id = null where id = %s",
                 (agent["id"],),
             )
             cur.execute("delete from agents where id = %s", (agent["id"],))
@@ -2200,15 +2200,126 @@ def _ensure_agent_source(
         )
 
 
-def _set_canvas_source_agents(conn, *, agent_id: UUID, source_ids: list[str]) -> None:
+def _ensure_version_output(
+    conn,
+    *,
+    tenant_id: UUID,
+    version_id: UUID,
+    target_context_id: UUID | None = None,
+    target_agent_id: UUID | None = None,
+    slot_name: str | None = None,
+) -> None:
+    if (target_context_id is None) == (target_agent_id is None):
+        raise ValueError("exactly one of target_context_id or target_agent_id is required")
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            update agent_versions
-            set config = config || %s::jsonb
-            where id = (select active_version_id from agents where id = %s)
-            """,
-            (db.jsonb({"canvas_source_agent_ids": source_ids}), agent_id),
+        if target_context_id is not None:
+            cur.execute(
+                """
+                insert into agent_version_outputs (
+                  id, tenant_id, agent_version_id, target_context_id, slot_name
+                ) values (%s, %s, %s, %s, %s)
+                on conflict (tenant_id, agent_version_id, target_context_id)
+                where target_context_id is not null
+                do update set slot_name = excluded.slot_name
+                """,
+                (uuid7(), tenant_id, version_id, target_context_id, slot_name),
+            )
+        else:
+            cur.execute(
+                """
+                insert into agent_version_outputs (
+                  id, tenant_id, agent_version_id, target_agent_id, slot_name
+                ) values (%s, %s, %s, %s, %s)
+                on conflict (tenant_id, agent_version_id, target_agent_id)
+                where target_agent_id is not null
+                do update set slot_name = excluded.slot_name
+                """,
+                (uuid7(), tenant_id, version_id, target_agent_id, slot_name),
+            )
+
+
+def _sync_version_context_outputs(
+    conn,
+    *,
+    tenant_id: UUID,
+    version_id: UUID,
+    target_contexts: list[tuple[UUID, str]],
+) -> None:
+    target_ids = [ctx_id for ctx_id, _ in target_contexts]
+    with conn.cursor() as cur:
+        if target_ids:
+            cur.execute(
+                """
+                delete from agent_version_outputs
+                where tenant_id = %s
+                  and agent_version_id = %s
+                  and target_context_id is not null
+                  and not (target_context_id = any(%s::uuid[]))
+                """,
+                (tenant_id, version_id, target_ids),
+            )
+        else:
+            cur.execute(
+                """
+                delete from agent_version_outputs
+                where tenant_id = %s
+                  and agent_version_id = %s
+                  and target_context_id is not null
+                """,
+                (tenant_id, version_id),
+            )
+    for ctx_id, slot_name in target_contexts:
+        _ensure_version_output(
+            conn,
+            tenant_id=tenant_id,
+            version_id=version_id,
+            target_context_id=ctx_id,
+            slot_name=slot_name,
+        )
+
+
+def _sync_agent_output_targets(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    target_agent_ids: list[tuple[UUID, str]],
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute("select active_version_id from agents where id = %s", (agent_id,))
+        row = cur.fetchone()
+        if not row or not row["active_version_id"]:
+            return
+        version_id = row["active_version_id"]
+        ids = [aid for aid, _ in target_agent_ids]
+        if ids:
+            cur.execute(
+                """
+                delete from agent_version_outputs
+                where tenant_id = %s
+                  and agent_version_id = %s
+                  and target_agent_id is not null
+                  and not (target_agent_id = any(%s::uuid[]))
+                """,
+                (tenant_id, version_id, ids),
+            )
+        else:
+            cur.execute(
+                """
+                delete from agent_version_outputs
+                where tenant_id = %s
+                  and agent_version_id = %s
+                  and target_agent_id is not null
+                """,
+                (tenant_id, version_id),
+            )
+    for target_id, slot_name in target_agent_ids:
+        _ensure_version_output(
+            conn,
+            tenant_id=tenant_id,
+            version_id=version_id,
+            target_agent_id=target_id,
+            slot_name=slot_name,
         )
 
 

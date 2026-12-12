@@ -11,7 +11,7 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 | Area | Decision | Rationale |
 |---|---|---|
 | **Context model** | Unified `contexts` tree (`node_kind`: `document`, `collection`, or `guidance`, linked via `parent_context_id`); universal **Properties + Markdown Body** item shape; `collection_mode` (`append_only` \| `keyed`) and optional `schema_ref` | Every standalone document, human-owned guidance doc (`inputs = []`), and collection child item shares one versioned `Properties + Markdown Body` structure; `append_only` collections (`Conversations`, `Meetings`) take immutable event items from multiple writers while `keyed` collections (`PRDs`, `Bugs`, `Stories`, `Issues`, `Accounts`, `Opportunities`) upsert/version items in place by key/ID. |
-| **Graph-editor wiring** | Single-writer `agents.output_context_id` for `document` ownership plus `agent_version_outputs` for multi-writer `collection` and MCP-connector targets; inputs bind via `agent_version_sources` | Single `document` nodes keep single-writer ownership while multiple agents/connectors can write to the same `collection` (or target MCP connectors) without storing canvas-only edges in JSON config. |
+| **Graph-editor wiring** | Relational `agent_version_sources` for `Context → Agent` inputs and `agent_version_outputs` for `Agent → Context` / `Agent → Agent` outputs (with DB triggers enforcing single-writer on `document` and zero-writer on `guidance`) | Single `document` nodes keep single-writer ownership while multiple agents/connectors can write to the same `collection` (or target MCP connectors) without a redundant `agents.output_context_id` column or JSON config hacks. |
 | **Executors & templates** | Unified `agents` / `agent_versions` (`executor_kind`: `llm`, `python_connector`, or `specialist`), `allow_internet_access` on `llm`, plus `node_templates` and global chat co-editing | Standard `llm` agents cover distillation, web-enabled research (`allow_internet_access`), and tool handoffs via materialized best-practice templates; `specialist` is reserved for live Tavus Conversation embeds (`Inbound SDR`, `In-App AI Support`) and `Agent Supervisor`; accepting a co-edited draft creates a new `agent_version`. |
 | **Node flags & RBAC** | `node_flags` (AI/human red flags with address lifecycle) + 4-level group RBAC (`minimum` \| `view` \| `edit` \| `admin`) on department swimlanes or individual nodes (more specific wins) | `Agent Supervisor` and humans attach actionable concerns directly to nodes; swimlane defaults avoid per-node ACL drudgery while node overrides handle sensitive contexts or connectors. |
 | **Specialist agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive specialist agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
@@ -39,7 +39,7 @@ tenants
  │         ├── version_sources (context_version_id ──► source_version_id)
  │         ├── version_citations (source_version_id, chunk_id, quote)
  │         └── context_chunks (content, tsv, embedding, metadata)
- ├── agents (description, department, output_context_id ──► contexts.id [nullable], active_version_id, is_enabled)
+ ├── agents (description, department, active_version_id, is_enabled)
  │    ├── agent_versions (executor_kind: llm|python_connector|specialist, prompt/model/allow_internet_access OR handler_ref/config, template_ref, trigger_policy)
  │    │    ├── agent_version_sources (source_context_id, slot_name, metadata_filter, read_mode, triggers_run)
  │    │    └── agent_version_outputs (target_context_id OR target_agent_id)
@@ -48,8 +48,8 @@ tenants
  │    ├── agent_surfaces (public_key, allowed_origins)  [embed / public entrypoints for specialist agents]
  │    └── agent_sessions (variant_key, external_session_id, pinned_source_version_ids)
  ├── node_templates (slug, executor_kind, target_connector_type, default_model, default_prompt, default_config)
- ├── node_flags (node_type: context|agent, node_id, concern, author_type, author_id, addressed, addressed_by, addressed_at)
- ├── rbac_groups ──► rbac_swimlane_permissions (department, permission_level) & rbac_node_permissions (node_type, node_id, permission_level)
+ ├── node_flags (agent_id OR context_id, concern, author_type, author_id, addressed, addressed_by, addressed_at)
+ ├── rbac_groups ──► rbac_swimlane_permissions (department, permission_level) & rbac_node_permissions (agent_id OR context_id, permission_level)
  ├── usage_events (provider, meter_kind, quantity, cost_usd, metadata)  [LLM + specialist]
  ├── connector_connections (secret_ref ──► AWS Secrets Manager / platform env)
  │    ├── connector_cursors (polling checkpoints)
@@ -237,9 +237,6 @@ create table agents (
   name text not null,
   description text not null default '', -- canvas subtitle / agent responsibility summary
   department text not null, -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx', 'operations'
-  -- Primary output context for single-output agents; multi-writer collections and MCP targets also recorded in agent_version_outputs.
-  -- Single-writer uniqueness is enforced only when the target context is a singleton 'document' (collections allow multiple writers).
-  output_context_id uuid references contexts(id),
   active_version_id uuid, -- FK added after agent_versions creation
   is_enabled boolean not null default true,
   created_at timestamptz not null default now(),
@@ -324,6 +321,22 @@ create table agent_version_outputs (
 create index agent_version_outputs_version_idx
   on agent_version_outputs (tenant_id, agent_version_id);
 
+create unique index agent_version_outputs_context_idx
+  on agent_version_outputs (tenant_id, agent_version_id, target_context_id)
+  where target_context_id is not null;
+
+create unique index agent_version_outputs_agent_idx
+  on agent_version_outputs (tenant_id, agent_version_id, target_agent_id)
+  where target_agent_id is not null;
+
+create index agent_version_outputs_target_context_idx
+  on agent_version_outputs (tenant_id, target_context_id)
+  where target_context_id is not null;
+
+create index agent_version_outputs_target_agent_idx
+  on agent_version_outputs (tenant_id, target_agent_id)
+  where target_agent_id is not null;
+
 -- Materialized best-practice presets for node + target pairings (e.g. Engineering Manager -> Cursor vs Claude).
 create table node_templates (
   slug text primary key,
@@ -342,8 +355,8 @@ create table node_templates (
 create table node_flags (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
-  node_type text not null check (node_type in ('context', 'agent')),
-  node_id uuid not null,
+  agent_id uuid references agents(id) on delete cascade,
+  context_id uuid references contexts(id) on delete cascade,
   concern text not null,
   suggested_template_ref text references node_templates(slug),
   author_type text not null check (author_type in ('agent', 'human')),
@@ -351,11 +364,17 @@ create table node_flags (
   addressed boolean not null default false,
   addressed_by text,
   addressed_at timestamptz,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  check (num_nonnulls(agent_id, context_id) = 1)
 );
 
-create index node_flags_target_idx
-  on node_flags (tenant_id, node_type, node_id, addressed);
+create index node_flags_agent_idx
+  on node_flags (tenant_id, agent_id, addressed)
+  where agent_id is not null;
+
+create index node_flags_context_idx
+  on node_flags (tenant_id, context_id, addressed)
+  where context_id is not null;
 
 -- 4-level Group RBAC on department swimlanes and individual nodes (more specific node rule overrides swimlane).
 create table rbac_groups (
@@ -365,6 +384,8 @@ create table rbac_groups (
   name text not null,
   description text not null default '',
   idp_group_name text, -- optional SSO/IdP group claim mapping from Auth0 Organization connection
+  is_tenant_admin boolean not null default false, -- grants Users & Access / org-admin (implies can_manage_secrets)
+  can_manage_secrets boolean not null default false, -- grants Connection Secrets management
   created_at timestamptz not null default now(),
   unique (tenant_id, slug)
 );
@@ -387,17 +408,26 @@ create table rbac_swimlane_permissions (
 );
 
 create table rbac_node_permissions (
+  id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
   group_id uuid not null references rbac_groups(id) on delete cascade,
-  node_type text not null check (node_type in ('context', 'agent')),
-  node_id uuid not null,
+  agent_id uuid references agents(id) on delete cascade,
+  context_id uuid references contexts(id) on delete cascade,
   permission_level text not null check (permission_level in ('minimum', 'view', 'edit', 'admin')),
   updated_at timestamptz not null default now(),
-  primary key (tenant_id, group_id, node_type, node_id)
+  check (num_nonnulls(agent_id, context_id) = 1)
 );
 
+create unique index rbac_node_permissions_agent_idx
+  on rbac_node_permissions (tenant_id, group_id, agent_id)
+  where agent_id is not null;
+
+create unique index rbac_node_permissions_context_idx
+  on rbac_node_permissions (tenant_id, group_id, context_id)
+  where context_id is not null;
+
 -- Materialized directed edges between active agents, derived by joining
--- upstream.output_context_id = downstream_source.source_context_id and cycle-checked on save.
+-- active agent_version_outputs to downstream agent_version_sources (or direct target_agent_id) and cycle-checked on save.
 create table agent_dependencies (
   tenant_id uuid not null references tenants(id) on delete cascade,
   upstream_agent_id uuid not null references agents(id) on delete cascade,
@@ -735,10 +765,11 @@ Every tenant-scoped table enforces database-level isolation. Wrap `current_setti
 ```sql
 -- Applied to every tenant-owned table:
 -- blobs, contexts, connector_connections, agents, agent_versions,
--- agent_version_sources, agent_dependencies, agent_runs, agent_surfaces,
--- agent_sessions, usage_events, context_versions, version_sources,
--- context_chunks, version_citations, graph_node_positions, graph_edge_routes,
--- connector_cursors, external_object_links,
+-- agent_version_sources, agent_version_outputs, agent_dependencies,
+-- agent_runs, agent_surfaces, agent_sessions, usage_events,
+-- node_flags, rbac_groups, rbac_group_members, rbac_swimlane_permissions, rbac_node_permissions,
+-- context_versions, version_sources, context_chunks, version_citations,
+-- graph_node_positions, graph_edge_routes, connector_cursors, external_object_links,
 -- crm_accounts, crm_opportunities, crm_contacts, context_entity_links
 
 alter table contexts enable row level security;
@@ -952,8 +983,9 @@ limit 20;
 ## 7. Cycle Validation Invariant
 
 Whenever an agent activates a new `agent_version`:
-1. Recompute `agent_dependencies` for the tenant via an exact FK join:
-   `upstream.output_context_id is not null and upstream.output_context_id = downstream_source.source_context_id` (where `triggers_run = true` and both agents are enabled).
+1. Recompute `agent_dependencies` for the tenant via an exact FK join over `agent_version_outputs` and `agent_version_sources`:
+   - `upstream_output.target_context_id = downstream_source.source_context_id` (where `downstream_source.triggers_run = true`), or
+   - `upstream_output.target_agent_id = downstream.id` (where both agents are enabled).
 2. Run a recursive cycle check over `agent_dependencies` inside the same transaction; reject the activation if any path reaches its starting `agent_id`.
 
 ---

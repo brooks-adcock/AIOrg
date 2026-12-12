@@ -12,7 +12,7 @@ Decision Reason: Marking the transitive downstream wave `pending` on commit and 
 
 Decision: Support built-in and custom Python connectors as first-class DAG nodes (`executor_kind = 'python_connector'`) alongside LLM agents.
 Background/Problem: Inbound (Gong) and outbound (Salesforce/Jira) syncs are non-LLM transforms that participate in the same operational graph.
-Decision Reason: Unifying LLM and Python executors under `agents`/`agent_versions` with nullable `output_context_id`, `connector_connections.secret_ref`, and `external_object_links` lets all nodes share one canvas, queue, and lineage model.
+Decision Reason: Unifying LLM and Python executors under `agents`/`agent_versions` with `agent_version_sources`, `agent_version_outputs`, `connector_connections.secret_ref`, and `external_object_links` lets all nodes share one canvas, queue, and lineage model.
 
 Decision: Use React/Vite static SPA (S3 + CloudFront), Python Lambda/SQS/EventBridge, Aurora PostgreSQL 17 Serverless v2 (`MinCapacity=0`), MinIO locally, and AWS CDK (Python) in `devops/prod/`.
 Background/Problem: Target deployment is modular AWS serverless with near-$0 idle POC cost and strong local dev parity.

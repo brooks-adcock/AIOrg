@@ -1,0 +1,1022 @@
+# API Contract
+
+Authoritative HTTP REST contract for `services/api` (FastAPI on `:8888` locally; API Gateway → Lambda in AWS). Pairs with [`data_model.mmd`](./data_model.mmd), [`data_dictionary.md`](./data_dictionary.md), [`data_architecture.md`](./data_architecture.md), and [`auth.md`](./auth.md).
+
+---
+
+## 1. Conventions & Core Invariants
+
+### A. Authentication & Tenant Context
+- **Authenticated Control-Plane Routes (`/v1/*`):** Resolved through `get_auth_context` and executed on Postgres as `app_user` with `SET LOCAL app.current_tenant_id = '<tenant_uuid>'`.
+  - **Production (`AUTH_MODE=auth0`):** Expects `Authorization: Bearer <jwt>` (Auth0 RS256 token carrying `org_id` and `sub`).
+  - **Local Development (`AUTH_MODE=dev_bypass`, rejected if `APP_ENV=prod`):** Resolves tenant from `X-Tenant-Slug` (default `dogfood`), user from `X-Dev-User-Id` (default `dev-admin`), and optional group override from `X-Dev-Group-Slug`.
+- **Public / Unauthenticated Routes:**
+  - `/healthz`, `/v1/health`
+  - `/v1/embed/sessions` and `/v1/embed/sessions/{session_id}/complete` (authenticated via `embed_key` + CORS `Origin` allowlist + per-IP token bucket)
+  - `/v1/webhooks/tavus` (authenticated via HMAC-SHA256 `X-Tavus-Signature`)
+
+### B. Resource Addressing (No Polymorphic `/v1/nodes` or `/items` Routes)
+Every canvas node is either an **`agent`** (`agents` table) or a **`context`** (`contexts` table):
+- Agents are addressed at `/v1/agents/{agent_id}`.
+- Top-level contexts (`document`, `collection`, `guidance`) and collection child contexts (`parent_context_id IS NOT NULL`) are addressed at `/v1/contexts/{context_id}`.
+- Collection children are listed and created at `/v1/contexts/{collection_id}/children` and read/edited via `/v1/contexts/{child_id}`.
+
+### C. Versioned Graph Wiring Invariant
+Because `agent_version_sources` (`Context → Agent`) and `agent_version_outputs` (`Agent → Context` and `Agent → Agent`) reference `agent_version_id`, **every change to an agent's prompt, model, config, or connections mints a new immutable `agent_versions` row** and updates `agents.active_version_id`. Mutating `agent_version_sources` or `agent_version_outputs` in place on an existing version is forbidden so the graph topology remains time-versioned and roll-backable.
+
+### D. 4-Level RBAC Enforcement (`minimum < view < edit < admin`)
+- **`minimum`:** Node appears in `GET /v1/graph` (card metadata + edges only). Calling `GET /v1/agents/{id}` or `GET /v1/contexts/{id}` returns `403 Forbidden`.
+- **`view`:** May call `GET` endpoints for node detail, versions, runs/sessions, connections, flags, and children. Mutation endpoints return `403 Forbidden`.
+- **`edit`:** May update node `name`/`description`, create new `agent_versions` or `context_versions`, rewire `connections`, bind existing `Connection Secrets`, and create/address `node_flags`.
+- **`admin`:** Full `edit` rights plus toggling `is_enabled` and modifying node-level RBAC (`PUT /v1/agents/{id}/access`, `PUT /v1/contexts/{id}/access`).
+- **Group-Based Tenant Capabilities (`is_tenant_admin`, `can_manage_secrets` on `rbac_groups`):**
+  - Any number of users can be added to a group (`rbac_group_members`) with `is_tenant_admin = true` (which grants `/v1/rbac/*` `Users & Access` management and implies `can_manage_secrets = true`) or `can_manage_secrets = true` (which grants full `Connection Secrets` management on `/v1/secrets*` without requiring full org-admin rights).
+  - **Permission-Scoped Payloads:** Endpoints like `GET /v1/secrets` tailor their response to the caller's permission level — callers with `can_manage_secrets` receive the full management record (`id`, `name`, `connector_type`, `masked_hint`, `metadata`, `used_by`, `created_at`, `updated_at`), whereas lower-permission callers (`view`/`edit` on a Connector node) receive only the minimal selector fields (`id`, `name`, `connector_type`).
+
+### E. Standard Error Envelope
+All `4xx`/`5xx` responses return FastAPI's standard JSON error payload:
+```json
+{
+  "detail": "Human-readable error reason"
+}
+```
+Common status codes:
+- `400 Bad Request` — Invalid payload, self-loop edge, cycle detected in `agent_dependencies`, or violating context write rules (e.g. wiring an agent output to a `guidance` context).
+- `401 Unauthorized` — Missing/invalid JWT or webhook signature.
+- `402 Payment Required` — Tenant usage allowance exceeded.
+- `403 Forbidden` — Insufficient RBAC permission level (`minimum`/`view`/`edit`/`admin`) or disallowed embed `Origin`.
+- `404 Not Found` — Target resource does not exist in caller's tenant.
+- `409 Conflict` — Single-writer conflict on a `document` context, locked Salesforce commercial field edit, or deleting a `Connection Secret` currently bound to an agent.
+- `422 Unprocessable Entity` — Schema validation failure.
+- `429 Too Many Requests` — Embed session rate limit exceeded.
+
+---
+
+## 2. Endpoint Summary
+
+| Area | Method & Path | Min Permission | Purpose |
+|---|---|---|---|
+| **Health & Dev** | `GET /healthz`, `GET /v1/health` | Public | Database connectivity healthcheck |
+| | `POST /v1/seed/dogfood` | Dev only | Idempotently seed the `dogfood` tenant |
+| **Graph Canvas** | `GET /v1/graph` | `minimum` | Load all canvas nodes (`context` + `agent`), relational edges, flags summary, and caller's effective permission per node |
+| | `PUT /v1/graph/positions` | `view` | Persist `(x, y)` coordinates for canvas nodes |
+| | `PUT /v1/graph/routes` | `view` | Persist custom edge waypoint coordinates |
+| **Agents** | `POST /v1/agents` | Swimlane `admin` | Create a new agent/connector/specialist node (`agents` + initial `agent_version` v1 + optional wiring & canvas coordinates) |
+| | `GET /v1/agents/{agent_id}` | `view` | Full 5-tab drawer payload (`Configure`, `Status`, `Connections`, `Flags`, `Access`) |
+| | `PATCH /v1/agents/{agent_id}` | `edit` (`admin` for `is_enabled`) | Update shared spine (`name`, `description`, `department`, `is_enabled`) |
+| | `DELETE /v1/agents/{agent_id}` | `admin` | Delete an agent node, detaching any upstream `target_agent_id` edges and cleaning up layout coordinates |
+| | `POST /v1/agents/{agent_id}/coedit` | `edit` | Generate a non-persisted draft (`prompt`, `model`, `allow_internet_access`, `config`) via template or chat instruction |
+| | `GET /v1/agents/{agent_id}/versions` | `view` | List version history (`agent_versions`) for this agent |
+| | `POST /v1/agents/{agent_id}/versions` | `edit` | Mint and activate a new `agent_version` (cloning current inputs/outputs) |
+| | `GET /v1/agents/{agent_id}/versions/{version_id}` | `view` | Read full snapshot of a specific `agent_version` (including its `inputs` and `outputs` wiring) |
+| | `POST /v1/agents/{agent_id}/versions/{version_id}/revert` | `edit` | Roll back agent to `version_id` by minting and activating a new `agent_version` cloned from `version_id` |
+| | `GET /v1/agents/{agent_id}/connections` | `view` | Read active `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`) for this agent |
+| | `PUT /v1/agents/{agent_id}/connections` | `edit` | Mint and activate a new `agent_version` with updated `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`) |
+| | `GET /v1/agents/{agent_id}/access` | `view` | Read resolved RBAC rules (`swimlane_permission`, `node_permission`, `effective_permission`) across all tenant groups for this agent |
+| | `PUT /v1/agents/{agent_id}/access` | `admin` | Replace node-level RBAC overrides (`rbac_node_permissions`) for this agent |
+| | `GET /v1/agents/{agent_id}/config` | `view` | Read active `agent_version` config (used by specialist config UIs) |
+| | `PUT /v1/agents/{agent_id}/config` | `edit` | Mint and activate a new `agent_version` with updated `config` JSON |
+| | `GET /v1/agents/{agent_id}/sessions` | `view` | List recent interactive `agent_sessions` for a specialist agent |
+| **Contexts** | `POST /v1/contexts` | Swimlane `admin` | Create a new top-level context node (`document`, `collection`, or `guidance`, with initial `context_version` v1 for `document`/`guidance`) |
+| | `GET /v1/contexts/{context_id}` | `view` | Full 5-tab drawer + expand payload (`properties`, `markdown`, `versions`, `children`, `status`, `connections`, `flags`, `access`) |
+| | `PATCH /v1/contexts/{context_id}` | `edit` (`admin` for `is_enabled`) | Update shared spine (`title`/`name`, `description`, `department`, `is_enabled`) and/or commit a new `context_version` (`properties` + `markdown`) |
+| | `DELETE /v1/contexts/{context_id}` | `admin` | Remove a context node (archiving its version history for causal provenance while detaching active agent edges and layout coordinates) |
+| | `GET /v1/contexts/{context_id}/versions` | `view` | List version history (`context_versions`) for this context |
+| | `POST /v1/contexts/{context_id}/versions` | `edit` | Commit a new `context_version` (`properties` + `markdown` + `change_summary`) |
+| | `GET /v1/contexts/{context_id}/versions/{version_id}` | `view` | Read full snapshot of a specific `context_version` (`properties`, `markdown`, causal `sources`, and `citations`) |
+| | `POST /v1/contexts/{context_id}/versions/{version_id}/revert` | `edit` | Revert context to `version_id` by committing a new head `context_version` (`reverted_to_version_id = version_id`) |
+| | `GET /v1/contexts/{context_id}/connections` | `view` | Read upstream writer agents (`inputs`) and downstream reader agents (`outputs`) for this context |
+| | `PUT /v1/contexts/{context_id}/connections` | `edit` | Rewire upstream writer agents (`inputs`) and downstream reader agents (`outputs`) by minting new `agent_versions` on affected agents |
+| | `GET /v1/contexts/{context_id}/access` | `view` | Read resolved RBAC rules (`swimlane_permission`, `node_permission`, `effective_permission`) across all tenant groups for this context |
+| | `PUT /v1/contexts/{context_id}/access` | `admin` | Replace node-level RBAC overrides (`rbac_node_permissions`) for this context |
+| | `GET /v1/contexts/{context_id}/children` | `view` | List child `contexts` inside a `collection` context |
+| | `POST /v1/contexts/{context_id}/children` | `edit` | Create or keyed-upsert a child `context` (`properties` + `markdown`) inside a `collection` |
+| **Templates & Models** | `GET /v1/templates` | `view` | List global best-practice `node_templates` (optionally filtered by `executor_kind` / `target_connector_type`) |
+| | `GET /v1/models` | `view` | List platform-curated LLM models available for `llm` agents |
+| **Red Flags** | `GET /v1/flags` | `view` | List `node_flags` across the tenant (filterable by `addressed`, `agent_id`, `context_id`) |
+| | `POST /v1/flags` | `edit` | Create a new Red Flag on an `agent_id` or `context_id` |
+| | `PATCH /v1/flags/{flag_id}` | `edit` | Mark a flag addressed (`addressed = true`, sets `addressed_by` and `addressed_at`) or reopen it |
+| **Users & Access (RBAC)** | `GET /v1/rbac/me` | Authenticated | Return caller's identity, `is_admin`, group memberships, and swimlane permissions |
+| | `GET /v1/rbac/groups` | `view` | List tenant `rbac_groups`, members, and `rbac_swimlane_permissions` |
+| | `POST /v1/rbac/groups` | Tenant Admin | Create a new `rbac_groups` row with optional `idp_group_name` and swimlane rules |
+| | `PATCH /v1/rbac/groups/{group_id}` | Tenant Admin | Update group metadata, members, or swimlane permissions |
+| | `DELETE /v1/rbac/groups/{group_id}` | Tenant Admin | Delete a custom group (`admins` group cannot be deleted) |
+| **Connection Secrets** | `GET /v1/secrets` | `view` (minimal) / `can_manage_secrets` (full) | List `connector_connections` (optional `?connector_type=`). Returns full metadata (`masked_hint`, `metadata`, `used_by`) for `can_manage_secrets` users and minimal selector fields (`id`, `name`, `connector_type`) for standard `view`/`edit` users |
+| | `POST /v1/secrets` | `can_manage_secrets` | Create a write-only secret in `SecretVault` and register `connector_connections` |
+| | `PATCH /v1/secrets/{connection_id}` | `can_manage_secrets` | Rotate secret value in place and/or update `name`/`metadata` |
+| | `DELETE /v1/secrets/{connection_id}` | `can_manage_secrets` | Delete secret (`409 Conflict` if bound to any agent version) |
+| **Specialist Embeds** *(Provisional — High Probability of Revision)* | `POST /v1/embed/sessions` | Public (`embed_key`) | Start a live specialist session (e.g. Tavus Inbound SDR / In-App Support) |
+| | `POST /v1/embed/sessions/{session_id}/complete` | Public (`session_id`) | Poll/complete a session and commit its transcript to the output collection |
+| | `POST /v1/webhooks/tavus` | Public (HMAC) | Receive Tavus `application.transcription_ready` webhook |
+| **CRM & Reports** *(Unreviewed)* | `GET/POST /v1/crm/accounts`, `GET/PATCH /v1/crm/accounts/{context_id}` | `view` / `edit` | *(Unreviewed)* Typed CRM Account projections backed by `Accounts` collection child contexts |
+| | `GET/POST /v1/crm/opportunities`, `PATCH /v1/crm/opportunities/{context_id}` | `view` / `edit` | *(Unreviewed)* Typed CRM Opportunity projections backed by `Opportunities` collection child contexts |
+| | `GET/POST /v1/crm/contacts` | `view` / `edit` | *(Unreviewed)* Typed CRM Contact projections |
+| | `POST /v1/crm/links`, `GET /v1/crm/revenue-impact` | `edit` / `view` | *(Unreviewed)* Link operational contexts to CRM entities and compute ARR/pipeline impact |
+| | `POST /v1/crm/salesforce/sync` | Connector Secret | *(Unreviewed)* Batch inbound Salesforce commercial field sync |
+| | `GET /v1/reports/{report_slug}` | `view` | *(Unreviewed)* Deterministic SQL reports (`pipeline-forecast`, `upcoming-renewals`, `revenue-impact`, `account-health`, `pricing-insights`) |
+| **Usage & Billing** *(Unreviewed)* | `GET /v1/usage/summary` | Tenant Admin / `view` | *(Unreviewed)* Aggregate `usage_events` by provider, `meter_kind`, and `variant_key` |
+
+---
+
+## 3. Detailed Schemas by Domain
+
+### 3.1 Graph Canvas (`/v1/graph`)
+
+#### `GET /v1/graph`
+Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and `agents`, plus relational edges derived from active `agent_version_sources` and `agent_version_outputs`.
+- **Permission-scoped node payload:** When a caller's `effective_permission` on a node is `minimum`, the node entry returns only canvas card identity (`id`, `node_type`, `kind`, `title`, `department`, `is_enabled`, `effective_permission: "minimum"`, `x`, `y`), omitting internal operational fields (`description`, `subtitle`, `status`, `handler_ref`, `schema_ref`, `open_flag_count`).
+
+**Response `200 OK`:**
+```json
+{
+  "nodes": [
+    {
+      "id": "01a25be8-8aa1-7997-a989-a5a469a5484f",
+      "node_type": "context",
+      "kind": "collection",
+      "collection_mode": "append_only",
+      "title": "Account & Prospect Conversations",
+      "subtitle": "Transcripts of prospect and customer calls",
+      "description": "Transcripts of prospect and customer calls",
+      "department": "sales",
+      "is_enabled": true,
+      "schema_ref": null,
+      "open_flag_count": 0,
+      "effective_permission": "admin",
+      "x": 320.0,
+      "y": 140.0
+    },
+    {
+      "id": "01a25be8-8aa2-7903-80d7-ffe79c2bef5e",
+      "node_type": "agent",
+      "kind": "agent-specialist",
+      "slug": "inbound-sdr",
+      "title": "Inbound SDR",
+      "subtitle": "Qualifies inbound prospects and saves the call",
+      "description": "Qualifies inbound prospects and saves the call",
+      "department": "sales",
+      "is_enabled": true,
+      "handler_ref": "specialist.tavus_sdr",
+      "status": "succeeded",
+      "open_flag_count": 1,
+      "effective_permission": "admin",
+      "x": 40.0,
+      "y": 140.0
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-01a25be8-8aa2-7903-80d7-ffe79c2bef5e-01a25be8-8aa1-7997-a989-a5a469a5484f",
+      "source": "01a25be8-8aa2-7903-80d7-ffe79c2bef5e",
+      "target": "01a25be8-8aa1-7997-a989-a5a469a5484f",
+      "animated": true,
+      "points": [{ "x": 180.0, "y": 140.0 }]
+    }
+  ]
+}
+```
+
+#### `PUT /v1/graph/positions`
+```json
+{
+  "positions": [
+    { "node_type": "agent", "node_id": "01a25be8-8aa2-7903-80d7-ffe79c2bef5e", "x": 42.0, "y": 84.0 }
+  ]
+}
+```
+**Response `200 OK`:** `{"ok": true, "updated": 1}`
+
+#### `PUT /v1/graph/routes`
+```json
+{
+  "routes": [
+    {
+      "source": "01a25be8-8aa2-7903-80d7-ffe79c2bef5e",
+      "target": "01a25be8-8aa1-7997-a989-a5a469a5484f",
+      "points": [{ "x": 180.0, "y": 140.0 }]
+    }
+  ]
+}
+```
+*(Passing `"points": []` deletes the custom route row and resets the edge to default layout.)*
+**Response `200 OK`:** `{"ok": true, "updated": 1}`
+
+---
+
+### 3.2 Agent Nodes (`/v1/agents`, `/v1/agents/{agent_id}`)
+
+#### `POST /v1/agents`
+Creates a new agent, connector, or specialist node in the specified `department` swimlane (requires swimlane `admin` permission for `department` or tenant admin), mints its initial `agent_versions` row (`version_num = 1`, optionally materialized from `template_ref`), binds optional initial `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`), sets `agents.active_version_id`, and optionally persists initial `(x, y)` coordinates in `graph_node_positions`.
+```json
+{
+  "name": "Security Reviewer",
+  "slug": "security-reviewer",
+  "description": "Audits stories and PRDs against security standards",
+  "department": "engineering",
+  "executor_kind": "llm",
+  "template_ref": null,
+  "model": "claude-sonnet-4-6",
+  "prompt": "Review each engineering story and PRD for security risks...",
+  "allow_internet_access": false,
+  "handler_ref": null,
+  "connection_id": null,
+  "config": {},
+  "trigger_mode": "reactive",
+  "debounce_seconds": 60,
+  "is_enabled": true,
+  "inputs": [
+    { "source_context_id": "01a25be8-...", "slot_name": "stories", "read_mode": "full_doc", "triggers_run": true }
+  ],
+  "outputs": [],
+  "x": 640.0,
+  "y": 420.0
+}
+```
+**Response `201 Created`:** Returns `GET /v1/agents/{agent_id}` payload.
+
+#### `GET /v1/agents/{agent_id}`
+Returns the unified 5-tab drawer payload for an agent, connector, or specialist node. Requires `effective_permission >= view`.
+
+**Response `200 OK`:**
+```json
+{
+  "id": "01a25be8-...",
+  "node_type": "agent",
+  "slug": "competitive-researcher",
+  "name": "Competitive Researcher",
+  "description": "Compares competitors using docs and strategy",
+  "department": "marketing",
+  "kind": "agent-llm",
+  "executor_kind": "llm",
+  "is_enabled": true,
+  "effective_permission": "admin",
+  "configure": {
+    "active_version_id": "01a25ce1-...",
+    "version_num": 2,
+    "executor_kind": "llm",
+    "model": "claude-sonnet-4-6",
+    "prompt": "Compare competitors using Product Documentation and Product Strategy...",
+    "allow_internet_access": true,
+    "template_ref": "competitive-researcher-default",
+    "handler_ref": null,
+    "connection_id": null,
+    "connector_type": null,
+    "config": {},
+    "trigger_mode": "reactive",
+    "debounce_seconds": 60,
+    "read_only": false,
+    "versions": [
+      {
+        "id": "01a25ce1-...",
+        "version_num": 2,
+        "model": "claude-sonnet-4-6",
+        "allow_internet_access": true,
+        "template_ref": "competitive-researcher-default",
+        "created_by": "dev-admin",
+        "created_at": "2026-12-12T17:00:00Z"
+      }
+    ]
+  },
+  "status": {
+    "summary_status": "succeeded",
+    "active_nodelet_count": 0,
+    "active_session_count": 0,
+    "runs": [
+      {
+        "id": "01a25df0-...",
+        "status": "succeeded",
+        "trigger_reason": "commit",
+        "model": "claude-sonnet-4-6",
+        "input_tokens": 1840,
+        "output_tokens": 620,
+        "cost_usd": "0.014820",
+        "langfuse_trace_id": "lf_trace_...",
+        "nodelet_count": 1,
+        "completed_nodelet_count": 1,
+        "started_at": "2026-12-12T16:50:00Z",
+        "finished_at": "2026-12-12T16:50:08Z",
+        "created_at": "2026-12-12T16:49:00Z"
+      }
+    ],
+    "sessions": []
+  },
+  "connections": {
+    "inputs": [
+      {
+        "node_id": "01a25be8-...",
+        "node_type": "context",
+        "kind": "document",
+        "title": "Product Documentation",
+        "department": "product",
+        "slot_name": "docs",
+        "read_mode": "full_doc",
+        "triggers_run": true
+      }
+    ],
+    "outputs": [
+      {
+        "node_id": "01a25be8-...",
+        "node_type": "context",
+        "kind": "document",
+        "title": "Competitive Intelligence",
+        "department": "marketing",
+        "slot_name": "intel"
+      }
+    ]
+  },
+  "flags": [
+    {
+      "id": "01a25f00-...",
+      "agent_id": "01a25be8-...",
+      "context_id": null,
+      "concern": "Competitor pricing section has not been refreshed since Q3 pricing update.",
+      "suggested_template_ref": "competitive-researcher-default",
+      "author_type": "agent",
+      "author_id": "agent-supervisor",
+      "addressed": false,
+      "addressed_by": null,
+      "addressed_at": null,
+      "created_at": "2026-12-12T15:00:00Z"
+    }
+  ],
+  "access": {
+    "effective_permission": "admin",
+    "rules": [
+      {
+        "group_id": "01a25g00-...",
+        "group_slug": "marketing",
+        "group_name": "Marketing",
+        "swimlane_permission": "edit",
+        "node_permission": null,
+        "effective_permission": "edit"
+      }
+    ]
+  }
+}
+```
+*(Note: For `agent-supervisor`, `configure.read_only` is `true` because its System Prompt is platform-managed in Langfuse.)*
+
+#### `PATCH /v1/agents/{agent_id}`
+Updates the agent's shared node spine. Updating `is_enabled` requires `effective_permission == admin`; updating `name`, `description`, or `department` requires `effective_permission >= edit`.
+```json
+{
+  "name": "Competitive Researcher",
+  "description": "Compares competitors using docs, strategy, and live web search",
+  "department": "marketing",
+  "is_enabled": true
+}
+```
+**Response `200 OK`:** Returns updated `GET /v1/agents/{agent_id}` payload.
+
+#### `DELETE /v1/agents/{agent_id}`
+Deletes a custom or starter agent node from the tenant graph. Requires `effective_permission == admin` on the agent.
+- If any upstream agent's active version targets `agent_id` in `agent_version_outputs.target_agent_id`, mints a new active `agent_version` on that upstream agent with the edge to `agent_id` removed.
+- Nulls `context_versions.agent_version_id` and `context_versions.run_id` references so historical context commits remain intact.
+- Deletes `graph_node_positions` and `graph_edge_routes` referencing `agent_id`, deletes the `agents` row (cascading its `agent_versions`, `agent_version_sources`, `agent_version_outputs`, `agent_dependencies`, `node_flags`, and `rbac_node_permissions`), and recomputes `agent_dependencies`.
+**Response `200 OK`:** `{"ok": true, "deleted_agent_id": "01a25be8-..."}`
+
+#### `POST /v1/agents/{agent_id}/coedit`
+Applies a `template_slug` and/or natural-language `instruction` to produce a **draft** configuration without creating a database row. The user inspects/edits the draft and calls `POST /v1/agents/{agent_id}/versions` to accept it.
+```json
+{
+  "template_slug": "engineering-manager-cursor",
+  "instruction": "Emphasize strict unit test verification before opening a PR.",
+  "current_prompt": "...",
+  "current_model": "claude-sonnet-4-6",
+  "current_allow_internet_access": false
+}
+```
+**Response `200 OK`:**
+```json
+{
+  "draft": {
+    "model": "claude-sonnet-4-6",
+    "prompt": "...",
+    "allow_internet_access": false,
+    "template_ref": "engineering-manager-cursor",
+    "summary": "Applied Engineering Manager → Cursor template and added unit-test gate."
+  }
+}
+```
+
+#### `GET /v1/agents/{agent_id}/versions`
+Lists all `agent_versions` for this agent ordered by `version_num DESC`, marking which version is currently active (`is_active`).
+```json
+{
+  "versions": [
+    {
+      "id": "01a25ce1-...",
+      "version_num": 2,
+      "is_active": true,
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "allow_internet_access": true,
+      "template_ref": "competitive-researcher-default",
+      "handler_ref": null,
+      "connection_id": null,
+      "trigger_mode": "reactive",
+      "debounce_seconds": 60,
+      "created_by": "dev-admin",
+      "created_at": "2026-12-12T17:00:00Z"
+    }
+  ]
+}
+```
+
+#### `POST /v1/agents/{agent_id}/versions`
+Mints a new immutable `agent_versions` row, copies `agent_version_sources` and `agent_version_outputs` from the previous active version, sets `agents.active_version_id = new_version_id`, and recomputes `agent_dependencies`.
+```json
+{
+  "model": "claude-sonnet-4-6",
+  "prompt": "Updated system instructions...",
+  "allow_internet_access": true,
+  "template_ref": "competitive-researcher-default",
+  "connection_id": null,
+  "config": {},
+  "trigger_mode": "reactive",
+  "debounce_seconds": 60
+}
+```
+**Response `201 Created`:**
+```json
+{
+  "agent_id": "01a25be8-...",
+  "agent_version_id": "01a25ce9-...",
+  "version_num": 3
+}
+```
+
+#### `GET /v1/agents/{agent_id}/versions/{version_id}`
+Returns the complete historical snapshot of a specific `agent_version`, including its `prompt`, `model`, `config`, and the exact `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`) bound to that version.
+```json
+{
+  "id": "01a25ce1-...",
+  "agent_id": "01a25be8-...",
+  "version_num": 2,
+  "is_active": true,
+  "executor_kind": "llm",
+  "model": "claude-sonnet-4-6",
+  "prompt": "Compare competitors using Product Documentation and Product Strategy...",
+  "allow_internet_access": true,
+  "template_ref": "competitive-researcher-default",
+  "handler_ref": null,
+  "connection_id": null,
+  "config": {},
+  "trigger_mode": "reactive",
+  "debounce_seconds": 60,
+  "created_by": "dev-admin",
+  "created_at": "2026-12-12T17:00:00Z",
+  "connections": {
+    "inputs": [
+      {
+        "node_id": "01a25be8-...",
+        "node_type": "context",
+        "kind": "document",
+        "title": "Product Documentation",
+        "department": "product",
+        "slot_name": "docs",
+        "read_mode": "full_doc",
+        "triggers_run": true
+      }
+    ],
+    "outputs": [
+      {
+        "node_id": "01a25be8-...",
+        "node_type": "context",
+        "kind": "document",
+        "title": "Competitive Intelligence",
+        "department": "marketing",
+        "slot_name": "intel"
+      }
+    ]
+  }
+}
+```
+
+#### `POST /v1/agents/{agent_id}/versions/{version_id}/revert`
+Rolls the agent back to `version_id` by minting a new `agent_version` (`version_num = max + 1`) that clones `version_id`'s configuration, `agent_version_sources`, and `agent_version_outputs`, activating it as `active_version_id`, and validating `agent_dependencies` acyclicity.
+**Response `201 Created`:**
+```json
+{
+  "agent_id": "01a25be8-...",
+  "agent_version_id": "01a25cf2-...",
+  "reverted_to_version_id": "01a25ce1-...",
+  "version_num": 4
+}
+```
+
+#### `GET /v1/agents/{agent_id}/connections` / `PUT /v1/agents/{agent_id}/connections`
+`GET` returns the active version's `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`).
+`PUT` rewires an agent's upstream context inputs and downstream context/agent outputs by **minting and activating a new `agent_version`** (preserving prior versions' wiring history) and validating:
+1. `read_mode` is `'full_doc'` or `'retrieval'`.
+2. `guidance` contexts cannot be in `outputs` (`400 Bad Request`).
+3. `document` contexts cannot have a second distinct writer agent (`409 Conflict`).
+4. `agent_dependencies` remains acyclic (`400 Bad Request` on cycle).
+
+```json
+{
+  "inputs": [
+    {
+      "source_context_id": "01a25be8-...",
+      "slot_name": "docs",
+      "read_mode": "full_doc",
+      "triggers_run": true
+    }
+  ],
+  "outputs": [
+    {
+      "target_context_id": "01a25be8-...",
+      "target_agent_id": null,
+      "slot_name": "intel"
+    }
+  ]
+}
+```
+**Response `200 OK`:** Returns updated `connections` block plus new `active_version_id` and `version_num`.
+
+#### `GET /v1/agents/{agent_id}/access`
+Returns the caller's `effective_permission` on this agent plus the per-group RBAC resolution matrix (`swimlane_permission` from `rbac_swimlane_permissions` for the agent's `department`, explicit `node_permission` from `rbac_node_permissions` where `agent_id = agent.id`, and the resulting `effective_permission` per group). Requires `effective_permission >= view`.
+```json
+{
+  "agent_id": "01a25be8-...",
+  "department": "marketing",
+  "effective_permission": "admin",
+  "rules": [
+    {
+      "group_id": "01a25g00-...",
+      "group_slug": "marketing",
+      "group_name": "Marketing",
+      "swimlane_permission": "edit",
+      "node_permission": null,
+      "effective_permission": "edit"
+    }
+  ]
+}
+```
+
+#### `PUT /v1/agents/{agent_id}/access`
+Replaces node-level RBAC overrides (`rbac_node_permissions`) for this agent. Requires `effective_permission == admin`. Passing `permission_level: null` removes the node override for that group so it inherits the department swimlane permission.
+```json
+{
+  "overrides": [
+    { "group_id": "01a25g00-...", "permission_level": "view" }
+  ]
+}
+```
+**Response `200 OK`:** Returns updated `GET /v1/agents/{agent_id}/access` payload.
+
+---
+
+### 3.3 Context Nodes (`/v1/contexts`, `/v1/contexts/{context_id}`)
+
+#### `POST /v1/contexts`
+Creates a new top-level context node (`node_kind`: `document`, `collection`, or `guidance`; `parent_context_id = null`) in the specified `department` swimlane (requires swimlane `admin` permission for `department` or tenant admin):
+- When `node_kind = 'collection'`, requires `collection_mode` (`'append_only'` or `'keyed'`).
+- When `node_kind` is `'document'` or `'guidance'`, commits initial `context_versions` row (`version_num = 1`) from `properties` + `markdown` and sets `current_version_id`.
+- Optionally persists initial `(x, y)` coordinates in `graph_node_positions`.
+```json
+{
+  "title": "Security Standards",
+  "path": "engineering/security-standards",
+  "description": "Mandatory application and infrastructure security controls",
+  "department": "engineering",
+  "node_kind": "guidance",
+  "collection_mode": null,
+  "schema_ref": null,
+  "index_for_retrieval": false,
+  "is_enabled": true,
+  "properties": {
+    "owner": "security"
+  },
+  "markdown": "# Security Standards\n\nAll external secrets must live in Connection Secrets...",
+  "x": 520.0,
+  "y": 420.0
+}
+```
+**Response `201 Created`:** Returns `GET /v1/contexts/{context_id}` payload.
+
+#### `GET /v1/contexts/{context_id}`
+Returns the unified 5-tab drawer and full-screen expand payload for any context (`document`, `guidance`, `collection`, or collection child item). Requires `effective_permission >= view`.
+
+**Response `200 OK`:**
+```json
+{
+  "id": "01a25be8-...",
+  "node_type": "context",
+  "parent_context_id": null,
+  "node_kind": "document",
+  "collection_mode": null,
+  "path": "sales/sdr-enablement",
+  "title": "SDR Enablement",
+  "description": "Talking points the inbound SDR uses on calls",
+  "department": "sales",
+  "is_enabled": true,
+  "index_for_retrieval": false,
+  "schema_ref": null,
+  "effective_permission": "admin",
+  "configure": {
+    "properties": {
+      "kind": "enablement",
+      "owner": "sales-enablement"
+    },
+    "markdown": "# SDR Enablement\n\n...",
+    "current_version_id": "01a25be9-...",
+    "version_num": 1,
+    "versions": [
+      {
+        "id": "01a25be9-...",
+        "version_num": 1,
+        "actor_type": "human",
+        "actor_id": "seed",
+        "change_summary": "Initial mocked SDR enablement context",
+        "reviewed_at": null,
+        "created_at": "2026-12-12T00:00:00Z"
+      }
+    ],
+    "children": []
+  },
+  "status": {
+    "last_updated_at": "2026-12-12T00:00:00Z",
+    "version_count": 1,
+    "child_count": 0,
+    "unreviewed_count": 0,
+    "recent_activity": [
+      {
+        "version_id": "01a25be9-...",
+        "context_id": "01a25be8-...",
+        "title": "SDR Enablement",
+        "version_num": 1,
+        "actor_type": "human",
+        "actor_id": "seed",
+        "change_summary": "Initial mocked SDR enablement context",
+        "created_at": "2026-12-12T00:00:00Z"
+      }
+    ]
+  },
+  "connections": {
+    "inputs": [
+      {
+        "node_id": "01a25be8-...",
+        "node_type": "agent",
+        "kind": "agent-llm",
+        "title": "SDR Enablement",
+        "department": "sales",
+        "slot_name": "enablement"
+      }
+    ],
+    "outputs": [
+      {
+        "node_id": "01a25be8-...",
+        "node_type": "agent",
+        "kind": "agent-specialist",
+        "title": "Inbound SDR",
+        "department": "sales",
+        "slot_name": "enablement_context",
+        "read_mode": "full_doc",
+        "triggers_run": false
+      }
+    ]
+  },
+  "flags": [],
+  "access": {
+    "effective_permission": "admin",
+    "rules": []
+  }
+}
+```
+*(Note on context connections directionality:*
+- *`connections.inputs` = **upstream agents that write to this context** (`agent_version_outputs.target_context_id = context.id`). Always `[]` for `guidance` contexts.*
+- *`connections.outputs` = **downstream agents that read from this context** (`agent_version_sources.source_context_id = context.id`).)*
+
+#### `PATCH /v1/contexts/{context_id}`
+Updates spine metadata (`title`, `description`, `department`, `is_enabled`) and/or commits a new `context_versions` snapshot when `properties` or `markdown` is supplied (using `commit.commit_document` so `blobs`, `context_versions`, and reactive downstream `agent_runs` waves are updated atomically).
+```json
+{
+  "title": "SDR Enablement",
+  "description": "Talking points the inbound SDR uses on calls",
+  "is_enabled": true,
+  "properties": {
+    "kind": "enablement",
+    "owner": "sales-enablement"
+  },
+  "markdown": "# SDR Enablement\n\nUpdated objection responses...",
+  "change_summary": "Updated pricing objection section"
+}
+```
+**Response `200 OK`:** Returns updated `GET /v1/contexts/{context_id}` payload.
+
+#### `DELETE /v1/contexts/{context_id}`
+Removes a context node (or collection child item) from the active graph. Requires `effective_permission == admin` on the context.
+- For any agent whose active version reads from `context_id` (`agent_version_sources`) or writes to `context_id` (`agent_version_outputs`), mints and activates a new `agent_version` with `context_id` removed from its wiring and recomputes `agent_dependencies`.
+- Sets `is_archived = true` and `is_enabled = false` on `context_id` (and on any child contexts where `parent_context_id = context_id`) so historical `context_versions` and `version_sources` causal lineage remain intact, and deletes `graph_node_positions` and `graph_edge_routes` referencing `context_id`.
+**Response `200 OK`:** `{"ok": true, "deleted_context_id": "01a25be8-..."}`
+
+#### `GET /v1/contexts/{context_id}/versions`
+Lists all `context_versions` for a `document`, `guidance`, or collection child context ordered by `version_num DESC`, marking which version is `is_current`.
+```json
+{
+  "versions": [
+    {
+      "id": "01a25be9-...",
+      "version_num": 2,
+      "is_current": true,
+      "parent_version_id": "01a25be8-...",
+      "reverted_to_version_id": null,
+      "blob_sha256": "e3b0c442...",
+      "actor_type": "human",
+      "actor_id": "dev-admin",
+      "agent_version_id": null,
+      "run_id": null,
+      "change_summary": "Updated pricing objection section",
+      "reviewed_at": null,
+      "reviewed_by": null,
+      "created_at": "2026-12-12T17:10:00Z"
+    }
+  ]
+}
+```
+
+#### `POST /v1/contexts/{context_id}/versions`
+Commits a new `context_version` (`properties` + `markdown` + `change_summary`) on a `document`, `guidance`, or `keyed` collection child context (`409 Conflict` on `append_only` collection child contexts after version 1).
+```json
+{
+  "properties": {
+    "kind": "enablement",
+    "owner": "sales-enablement"
+  },
+  "markdown": "# SDR Enablement\n\nUpdated objection responses...",
+  "change_summary": "Updated pricing objection section"
+}
+```
+**Response `201 Created`:**
+```json
+{
+  "context_id": "01a25be8-...",
+  "context_version_id": "01a25bf0-...",
+  "version_num": 3
+}
+```
+
+#### `GET /v1/contexts/{context_id}/versions/{version_id}`
+Reads the full snapshot of a specific historical `context_version` (decompressing its S3/blob payload via `blob_sha256`), including its structured `properties`, `markdown` body, causal upstream `sources` (`version_sources`), and `citations` (`version_citations`).
+```json
+{
+  "id": "01a25be9-...",
+  "context_id": "01a25be8-...",
+  "version_num": 1,
+  "is_current": false,
+  "parent_version_id": null,
+  "reverted_to_version_id": null,
+  "actor_type": "human",
+  "actor_id": "seed",
+  "agent_version_id": null,
+  "run_id": null,
+  "change_summary": "Initial mocked SDR enablement context",
+  "reviewed_at": null,
+  "reviewed_by": null,
+  "created_at": "2026-12-12T00:00:00Z",
+  "properties": {
+    "kind": "enablement"
+  },
+  "markdown": "# SDR Enablement\n\n...",
+  "sources": [
+    {
+      "source_version_id": "01a25aa0-...",
+      "context_id": "01a25a90-...",
+      "path": "product/docs",
+      "title": "Product Documentation",
+      "version_num": 1
+    }
+  ],
+  "citations": []
+}
+```
+
+#### `POST /v1/contexts/{context_id}/versions/{version_id}/revert`
+Reverts the context to historical snapshot `version_id` by appending a new head `context_version` (`version_num = max + 1`, `parent_version_id = current_version_id`, `reverted_to_version_id = version_id`, `blob_sha256 = target.blob_sha256`) and triggering downstream reactive wave propagation.
+**Response `201 Created`:**
+```json
+{
+  "context_id": "01a25be8-...",
+  "context_version_id": "01a25bf5-...",
+  "reverted_to_version_id": "01a25be9-...",
+  "version_num": 4
+}
+```
+
+#### `GET /v1/contexts/{context_id}/connections` / `PUT /v1/contexts/{context_id}/connections`
+`GET` returns upstream agents that write to this context (`inputs`) and downstream agents that read from this context (`outputs`).
+`PUT` updates which agents write to this context (`inputs`) and which agents read from this context (`outputs`). For every agent whose active wiring changes, mints and activates a new `agent_version` inside the same transaction and validates `guidance` zero-writer (`400`), `document` single-writer (`409`), and DAG acyclicity (`400`).
+```json
+{
+  "input_agent_ids": ["01a25be8-..."],
+  "output_agent_ids": ["01a25be8-..."]
+}
+```
+**Response `200 OK`:** Returns updated `connections` block.
+
+#### `GET /v1/contexts/{context_id}/access`
+Returns the caller's `effective_permission` on this context plus the per-group RBAC resolution matrix (`swimlane_permission`, `node_permission` where `context_id = context.id`, and `effective_permission` per group). Requires `effective_permission >= view`.
+```json
+{
+  "context_id": "01a25be8-...",
+  "department": "sales",
+  "effective_permission": "admin",
+  "rules": [
+    {
+      "group_id": "01a25g00-...",
+      "group_slug": "sales",
+      "group_name": "Sales",
+      "swimlane_permission": "edit",
+      "node_permission": null,
+      "effective_permission": "edit"
+    }
+  ]
+}
+```
+
+#### `PUT /v1/contexts/{context_id}/access`
+Replaces node-level RBAC overrides (`rbac_node_permissions`) for this context. Requires `effective_permission == admin`. Passing `permission_level: null` removes the node override for that group so it inherits the department swimlane permission.
+**Response `200 OK`:** Returns updated `GET /v1/contexts/{context_id}/access` payload.
+
+#### `GET /v1/contexts/{context_id}/children`
+Lists child `contexts` (`parent_context_id = context_id`) inside a `collection`, including each child's `id`, `path`, `title`, `description`, `metadata` (`properties`), `current_version_id`, and `updated_at`.
+
+#### `POST /v1/contexts/{context_id}/children`
+Creates (for `append_only` collections) or upserts by `key`/`path` (for `keyed` collections) a child `context` inside collection `context_id` and commits its versioned `properties + markdown` body.
+```json
+{
+  "key": "prd-enterprise-rbac",
+  "title": "Enterprise Swimlane & Node RBAC",
+  "properties": {
+    "status": "draft",
+    "priority": "P0",
+    "owner": "pm"
+  },
+  "markdown": "# Enterprise Swimlane & Node RBAC\n\n## Problem\n...",
+  "change_summary": "Created initial PRD draft"
+}
+```
+**Response `201 Created`:** Returns `GET /v1/contexts/{child_id}` payload.
+
+---
+
+### 3.4 Templates, Models & Red Flags
+
+#### `GET /v1/templates`
+Query parameters: `executor_kind` (optional), `target_connector_type` (optional).
+```json
+{
+  "templates": [
+    {
+      "slug": "engineering-manager-cursor",
+      "name": "Engineering Manager → Cursor",
+      "description": "Dispatches stories to Cursor background agents with verification gates",
+      "executor_kind": "llm",
+      "target_connector_type": "cursor",
+      "default_model": "claude-sonnet-4-6",
+      "default_prompt": "...",
+      "default_allow_internet_access": false,
+      "default_config": {}
+    }
+  ]
+}
+```
+
+#### `GET /v1/models`
+```json
+{
+  "models": [
+    { "id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "provider": "anthropic" },
+    { "id": "claude-opus-4-6", "label": "Claude Opus 4.6", "provider": "anthropic" },
+    { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "provider": "google" },
+    { "id": "gpt-5.4", "label": "GPT-5.4", "provider": "openai" }
+  ]
+}
+```
+
+#### `GET /v1/flags`
+Query parameters: `addressed` (`true` | `false`, optional), `agent_id` (optional), `context_id` (optional).
+Returns all matching `node_flags` joined with target node `title`, `node_type`, `kind`, and `department`.
+
+#### `POST /v1/flags`
+Requires `effective_permission >= edit` on the target node. Exactly one of `agent_id` or `context_id` must be non-null.
+```json
+{
+  "agent_id": "01a25be8-...",
+  "context_id": null,
+  "concern": "Prompt does not reference the new Pricing & Packaging guidance doc.",
+  "suggested_template_ref": null
+}
+```
+**Response `201 Created`:** Returns the created flag object.
+
+#### `PATCH /v1/flags/{flag_id}`
+Requires `effective_permission >= edit` on the flag's target node.
+```json
+{
+  "addressed": true
+}
+```
+**Response `200 OK`:** Returns updated flag with `addressed_by = auth.actor_id` and `addressed_at = now()`.
+
+---
+
+### 3.5 Users & Access (`/v1/rbac/*`)
+
+#### `GET /v1/rbac/me`
+```json
+{
+  "actor_id": "dev-admin",
+  "tenant_id": "01a25be8-...",
+  "tenant_slug": "dogfood",
+  "is_admin": true,
+  "can_manage_secrets": true,
+  "groups": [
+    {
+      "id": "01a25g00-...",
+      "slug": "admins",
+      "name": "Admins",
+      "is_tenant_admin": true,
+      "can_manage_secrets": true
+    }
+  ],
+  "swimlane_permissions": {
+    "sales": "admin",
+    "marketing": "admin",
+    "product": "admin",
+    "engineering": "admin",
+    "cx": "admin",
+    "operations": "admin"
+  }
+}
+```
+
+#### `GET /v1/rbac/groups`
+Lists all `rbac_groups` for the tenant, including `is_tenant_admin`, `can_manage_secrets`, `members` (`user_id` list), `swimlane_permissions` (`department -> permission_level`), and `node_override_count`.
+
+#### `POST /v1/rbac/groups` / `PATCH /v1/rbac/groups/{group_id}` / `DELETE /v1/rbac/groups/{group_id}`
+Tenant-admin CRUD for custom groups (`is_tenant_admin`, `can_manage_secrets`), group members (`rbac_group_members`), IdP claim mapping (`idp_group_name`), and department swimlane defaults (`rbac_swimlane_permissions`).
+
+---
+
+### 3.6 Connection Secrets (`/v1/secrets*`)
+
+#### `GET /v1/secrets` (Permission-Scoped Payload; optional `?connector_type=`)
+Lists `connector_connections` in the tenant (optionally filtered by `?connector_type=salesforce`). Raw secret values are write-only and never returned.
+- **When caller has `can_manage_secrets` (or `is_admin`):** Returns the full management payload including `masked_hint`, `metadata`, `used_by`, `created_at`, and `updated_at`.
+```json
+{
+  "secrets": [
+    {
+      "id": "01a25be8-...",
+      "name": "Prod Salesforce",
+      "connector_type": "salesforce",
+      "masked_hint": "••••9f2a",
+      "metadata": { "instance_url": "https://acme.my.salesforce.com" },
+      "used_by": [
+        { "agent_id": "01a25be8-...", "slug": "salesforce-sync", "name": "Salesforce Sync" }
+      ],
+      "created_at": "2026-12-12T00:00:00Z",
+      "updated_at": "2026-12-12T00:00:00Z"
+    }
+  ]
+}
+```
+- **When caller is a standard user without `can_manage_secrets`:** Returns a smaller, non-sensitive projection (`id`, `name`, `connector_type`) so users with `view`/`edit` permission on a Connector node can bind an existing secret from the dropdown without seeing `masked_hint`, `metadata`, or cross-graph `used_by` inventory:
+```json
+{
+  "secrets": [
+    {
+      "id": "01a25be8-...",
+      "name": "Prod Salesforce",
+      "connector_type": "salesforce"
+    }
+  ]
+}
+```
+
+#### `POST /v1/secrets` (`can_manage_secrets` required)
+Encrypts `secret_value` in `SecretVault` (`secret_vault_entries` locally or AWS Secrets Manager in prod), computes `masked_hint`, and inserts `connector_connections`.
+```json
+{
+  "name": "Prod Zendesk",
+  "connector_type": "zendesk",
+  "secret_value": "zd_api_token_...",
+  "metadata": { "subdomain": "acme" }
+}
+```
+**Response `201 Created`:** Returns the created secret summary (with `masked_hint`, never `secret_value`).
+
+#### `PATCH /v1/secrets/{connection_id}` (`can_manage_secrets` required)
+Rotates `secret_value` in place (updating `masked_hint` and `updated_at` without breaking bound connectors) and/or updates `name`/`metadata`.
+
+#### `DELETE /v1/secrets/{connection_id}` (`can_manage_secrets` required)
+Deletes the connection and its vault entry. Returns `409 Conflict` if any agent version references `connection_id`.
+
+---
+
+### 3.7 Specialist Embeds & Webhooks (`/v1/embed/*`, `/v1/webhooks/*`) *(Provisional — High Probability of Revision)*
+
+> **Note:** The current embed/webhook contract is shaped around external WebRTC rooms (`specialist.tavus_sdr`). Expect this surface to be revised as non-Tavus interactive specialists (e.g. in-app text chat, voice-only interviewers) are introduced — specifically to accept caller/visitor context on session start (`account_domain`, `user_email`, `page_url`), support turn-by-turn message exchange (`POST /v1/embed/sessions/{session_id}/messages`), and generalize provider webhooks to `/v1/webhooks/{provider}`.
+

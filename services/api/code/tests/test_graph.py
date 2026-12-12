@@ -383,3 +383,111 @@ def test_graph_edge_routes_persist() -> None:
         if item["source"] == edge["source"] and item["target"] == edge["target"]
     )
     assert cleared["points"] == []
+
+
+def test_graph_edges_relational_without_canvas_config_hacks() -> None:
+    import psycopg
+    import pytest
+
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select count(*) as cnt
+                from information_schema.columns
+                where table_schema = 'public'
+                  and table_name = 'agents'
+                  and column_name = 'output_context_id'
+                """
+            )
+            assert cur.fetchone()["cnt"] == 0
+
+            cur.execute(
+                """
+                select count(*) as cnt
+                from agent_versions
+                where tenant_id = %s
+                  and (
+                    config ? 'canvas_output_context_id'
+                    or config ? 'canvas_output_context_ids'
+                    or config ? 'canvas_source_agent_ids'
+                  )
+                """,
+                (tenant_id,),
+            )
+            assert cur.fetchone()["cnt"] == 0
+
+            # Multi-writer collection: conversations has Inbound SDR, Gong Sync, and In-App AI Support
+            cur.execute(
+                """
+                select a.slug
+                from agent_version_outputs avo
+                join agents a on a.active_version_id = avo.agent_version_id
+                join contexts c on c.id = avo.target_context_id
+                where a.tenant_id = %s and c.path = 'raw/prospect-calls'
+                order by a.slug
+                """,
+                (tenant_id,),
+            )
+            writers = [row["slug"] for row in cur.fetchall()]
+            assert writers == ["gong-sync", "in-app-ai-support", "inbound-sdr"]
+
+            # Guidance context rejects agent writer
+            cur.execute(
+                "select id from contexts where tenant_id = %s and node_kind = 'guidance' limit 1",
+                (tenant_id,),
+            )
+            guidance_id = cur.fetchone()["id"]
+            cur.execute(
+                "select active_version_id from agents where tenant_id = %s and slug = 'inbound-sdr'",
+                (tenant_id,),
+            )
+            sdr_version_id = cur.fetchone()["active_version_id"]
+
+            cur.execute("savepoint sp_guidance")
+            with pytest.raises(psycopg.errors.CheckViolation):
+                cur.execute(
+                    """
+                    insert into agent_version_outputs (
+                      id, tenant_id, agent_version_id, target_context_id, slot_name
+                    ) values (gen_random_uuid(), %s, %s, %s, 'illegal_guidance')
+                    """,
+                    (tenant_id, sdr_version_id, guidance_id),
+                )
+            cur.execute("rollback to savepoint sp_guidance")
+
+            # Document context rejects a second distinct writer agent
+            cur.execute(
+                """
+                select c.id as context_id
+                from contexts c
+                where c.tenant_id = %s and c.path = 'sales/sdr-enablement'
+                """,
+                (tenant_id,),
+            )
+            enablement_doc_id = cur.fetchone()["context_id"]
+
+            cur.execute("savepoint sp_doc_single_writer")
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                cur.execute(
+                    """
+                    insert into agent_version_outputs (
+                      id, tenant_id, agent_version_id, target_context_id, slot_name
+                    ) values (gen_random_uuid(), %s, %s, %s, 'duplicate_doc_writer')
+                    """,
+                    (tenant_id, sdr_version_id, enablement_doc_id),
+                )
+            cur.execute("rollback to savepoint sp_doc_single_writer")
+
+            # Verify re-seeding reconstructs all relational outputs cleanly
+            cur.execute(
+                "delete from agent_version_outputs where tenant_id = %s",
+                (tenant_id,),
+            )
+    seed_dogfood()
+    graph_after = get_graph(_auth(seed["tenant_id"]))
+    assert len(graph_after["edges"]) >= 60
+

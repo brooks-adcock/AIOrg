@@ -12,7 +12,8 @@ Agent, connector, specialist, and context nodes share a canvas and DAG. We need 
 - **Universal Node Spine (All Canvas Nodes — Agents & Contexts):**
   - `name`, `description`, `type`, `inputs`, `outputs`
   - `is_enabled` (on/off toggle)
-  - **Red Flags:** First-class concern records (`node_id`, `concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`). Primarily authored by AI (`Agent Supervisor` reviewing prompts/runs/meetings), with human authoring also supported.
+  - **Red Flags:** First-class concern records (`agent_id` or `context_id` FK, `concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`). Primarily authored by AI (`Agent Supervisor` reviewing prompts/runs/meetings), with human authoring also supported.
+  - **API & Relational Model (No `/v1/nodes` or `(node_type, node_id)`):** Every canvas node is either an `agent` or a `context`. API routes stay under `/v1/agents/{agent_id}` and `/v1/contexts/{context_id}` (with no `/v1/nodes/{node_type}/{node_id}` or `/v1/contexts/{id}/items` routes — collection items are child `contexts` rows accessed via `/v1/contexts/{collection_id}/children` and `/v1/contexts/{child_id}`). `node_flags` and `rbac_node_permissions` use real foreign keys (`agent_id` / `context_id`) rather than untyped `(node_type, node_id)` columns. All `Agent → Context` and `Agent → Agent` edges live in `agent_version_outputs` (dropping `agents.output_context_id` and retiring `canvas_output_context_id*` and `canvas_source_agent_ids` JSONB hacks).
   - **Group RBAC (Swimlane + Node, More Specific Wins) & `Users & Access`:** Tenant groups can be assigned at the **department swimlane** level or on an individual **node** (node overrides swimlane). Four permission levels:
     - `minimum`: see that the node exists on the canvas (no internal detail)
     - `view`: inspect internal detail (content, prompt, status, flags)

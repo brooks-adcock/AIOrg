@@ -388,6 +388,32 @@ def put_agent_config(
                     ),
                 )
             cur.execute(
+                """
+                select target_context_id, target_agent_id, slot_name
+                from agent_version_outputs
+                where agent_version_id = %s
+                """,
+                (agent["active_version_id"],),
+            )
+            outputs = cur.fetchall()
+            for output in outputs:
+                cur.execute(
+                    """
+                    insert into agent_version_outputs (
+                      id, tenant_id, agent_version_id, target_context_id,
+                      target_agent_id, slot_name
+                    ) values (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        uuid7(),
+                        auth.tenant_id,
+                        new_version_id,
+                        output["target_context_id"],
+                        output["target_agent_id"],
+                        output["slot_name"],
+                    ),
+                )
+            cur.execute(
                 "update agents set active_version_id = %s, updated_at = now() where id = %s",
                 (new_version_id, agent["id"]),
             )

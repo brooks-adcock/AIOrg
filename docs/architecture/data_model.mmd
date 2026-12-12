@@ -1,0 +1,529 @@
+erDiagram
+    %% =========================================================================
+    %% 1. Tenants & Content-Addressed Blobs
+    %% =========================================================================
+    tenants {
+        uuid id PK "UUIDv7"
+        text slug UK
+        text name
+        bigint monthly_token_budget
+        integer max_concurrent_runs
+        timestamptz created_at
+    }
+
+    blobs {
+        uuid tenant_id PK,FK
+        text sha256 PK
+        text content_type
+        text storage_mode "snapshot | delta"
+        text base_sha256 FK "nullable"
+        text compression "none | zstd | gzip"
+        bigint raw_byte_size
+        bigint stored_byte_size
+        text storage_uri "s3://<bucket>/<tenant_id>/blobs/<sha256>.zst"
+        timestamptz created_at
+    }
+
+    %% =========================================================================
+    %% 2. Contexts, Versions, Lineage, Retrieval & CRM Projections
+    %% =========================================================================
+    contexts {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid parent_context_id FK "nullable (collection child -> parent collection)"
+        text node_kind "document | collection | guidance"
+        text collection_mode "append_only | keyed | null"
+        text path "UK per tenant"
+        text title
+        text description
+        text department "sales | marketing | product | engineering | cx | operations"
+        boolean is_enabled
+        boolean index_for_retrieval
+        jsonb metadata "Properties header"
+        text schema_ref "nullable (e.g. specialist.crm_account)"
+        uuid current_version_id FK "nullable (null for collections)"
+        boolean is_archived
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    context_versions {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid context_id FK
+        integer version_num "UK (tenant_id, context_id, version_num)"
+        uuid parent_version_id FK "nullable"
+        uuid reverted_to_version_id FK "nullable"
+        text blob_sha256 FK "references blobs(tenant_id, sha256)"
+        text actor_type "agent | human | connector"
+        text actor_id
+        uuid agent_version_id FK "nullable"
+        uuid run_id FK "nullable"
+        text change_summary
+        timestamptz reviewed_at "nullable"
+        text reviewed_by "nullable"
+        timestamptz created_at
+    }
+
+    version_sources {
+        uuid tenant_id PK,FK
+        uuid context_version_id PK,FK
+        uuid source_version_id PK,FK
+    }
+
+    context_chunks {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid context_id FK
+        uuid context_version_id FK
+        integer chunk_index "UK (tenant_id, context_version_id, chunk_index)"
+        text content
+        tsvector tsv "generated FTS"
+        vector_1536 embedding "pgvector HNSW"
+        jsonb metadata
+        timestamptz created_at
+    }
+
+    version_citations {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid context_version_id FK
+        uuid source_version_id FK
+        uuid source_chunk_id FK "nullable"
+        text quote
+        text note
+        timestamptz created_at
+    }
+
+    crm_accounts {
+        uuid context_id PK,FK
+        uuid tenant_id FK
+        text name
+        text domain
+        text lifecycle_stage "prospect | customer | churned | disqualified"
+        text owner
+        bigint arr_cents
+        date renewal_date
+        text commercial_source "aiorg | salesforce"
+        text relationship_status
+        integer health_score "0..100"
+        text next_step
+        text summary
+        timestamptz updated_at
+    }
+
+    crm_opportunities {
+        uuid context_id PK,FK
+        uuid tenant_id FK
+        uuid account_context_id FK
+        text name
+        text stage
+        bigint amount_cents
+        integer probability_pct "0..100"
+        date close_date
+        boolean is_closed
+        boolean is_won
+        text owner
+        text commercial_source "aiorg | salesforce"
+        text qualification_framework
+        text qualification_summary
+        text next_step
+        text blockers
+        timestamptz updated_at
+    }
+
+    crm_contacts {
+        uuid context_id PK,FK
+        uuid tenant_id FK
+        uuid account_context_id FK
+        text full_name
+        text email
+        text title
+        text phone
+        text role
+        text sentiment
+        text commercial_source "aiorg | salesforce"
+        timestamptz updated_at
+    }
+
+    context_entity_links {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid source_context_id FK
+        uuid entity_context_id FK
+        text entity_kind "account | opportunity"
+        text link_kind
+        numeric_4_3 confidence "0..1"
+        uuid source_version_id FK "nullable"
+        text note
+        text created_by
+        timestamptz created_at
+    }
+
+    %% =========================================================================
+    %% 3. Agents, Versions, Relational Graph Edges & Templates
+    %% =========================================================================
+    agents {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        text slug "UK per tenant"
+        text name
+        text description
+        text department
+        uuid active_version_id FK "nullable"
+        boolean is_enabled
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    agent_versions {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_id FK
+        integer version_num "UK (tenant_id, agent_id, version_num)"
+        text executor_kind "llm | python_connector | specialist"
+        text prompt "nullable"
+        text model "nullable"
+        boolean allow_internet_access
+        text template_ref FK "nullable"
+        text handler_ref "nullable"
+        uuid connection_id FK "nullable"
+        jsonb config
+        text trigger_mode "reactive | scheduled | webhook | manual"
+        integer debounce_seconds
+        integer max_wait_seconds
+        text schedule_cron "nullable"
+        text created_by
+        timestamptz created_at
+    }
+
+    agent_version_sources {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_version_id FK
+        uuid source_context_id FK
+        text slot_name "nullable"
+        jsonb metadata_filter
+        text read_mode "full_doc | retrieval"
+        boolean triggers_run
+        timestamptz created_at
+    }
+
+    agent_version_outputs {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_version_id FK
+        uuid target_context_id FK "nullable (num_nonnulls(target_context_id, target_agent_id) = 1)"
+        uuid target_agent_id FK "nullable (MCP / downstream agent target)"
+        text slot_name "nullable"
+        timestamptz created_at
+    }
+
+    agent_dependencies {
+        uuid tenant_id PK,FK
+        uuid upstream_agent_id PK,FK
+        uuid downstream_agent_id PK,FK
+    }
+
+    node_templates {
+        text slug PK
+        text name
+        text description
+        text executor_kind "llm | python_connector | specialist"
+        text target_connector_type "nullable"
+        text default_model "nullable"
+        text default_prompt "nullable"
+        boolean default_allow_internet_access
+        jsonb default_config
+        timestamptz created_at
+    }
+
+    %% =========================================================================
+    %% 4. Execution Runs, Specialist Surfaces/Sessions & Usage Metering
+    %% =========================================================================
+    agent_runs {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_id FK
+        uuid agent_version_id FK
+        text status "pending | running | succeeded | skipped_noop | failed | blocked_upstream"
+        text trigger_reason "commit | upstream_wave | scheduled | webhook | manual | replay"
+        boolean has_direct_change
+        timestamptz run_after
+        timestamptz first_marked_at
+        text idempotency_key "nullable"
+        uuid blocked_by_run_id FK "nullable"
+        text worker_id "nullable"
+        integer attempt_count
+        text model "nullable"
+        bigint input_tokens
+        bigint output_tokens
+        numeric_12_6 cost_usd
+        text langfuse_trace_id "nullable"
+        integer nodelet_count
+        integer completed_nodelet_count
+        text error_message "nullable"
+        timestamptz started_at "nullable"
+        timestamptz finished_at "nullable"
+        timestamptz created_at
+    }
+
+    agent_surfaces {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_id FK
+        text public_key UK
+        text_array allowed_origins
+        jsonb rate_limit_config
+        boolean is_enabled
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    agent_sessions {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_id FK
+        uuid agent_version_id FK
+        uuid surface_id FK "nullable"
+        text variant_key "nullable"
+        text external_session_id "nullable"
+        jsonb pinned_source_version_ids
+        text status "pending | active | completed | failed | cancelled"
+        integer duration_sec "nullable"
+        jsonb metadata
+        timestamptz created_at
+        timestamptz ended_at "nullable"
+    }
+
+    usage_events {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_id FK "nullable"
+        uuid agent_version_id FK "nullable"
+        text source_type "agent_run | agent_session | embedding"
+        uuid source_id "nullable"
+        text provider
+        text meter_kind
+        numeric_20_6 quantity
+        text unit
+        numeric_12_6 unit_cost_usd
+        numeric_12_6 cost_usd
+        jsonb metadata
+        timestamptz created_at
+    }
+
+    %% =========================================================================
+    %% 5. Node Flags & 4-Level Group RBAC
+    %% =========================================================================
+    node_flags {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid agent_id FK "nullable (num_nonnulls(agent_id, context_id) = 1)"
+        uuid context_id FK "nullable (num_nonnulls(agent_id, context_id) = 1)"
+        text concern
+        text suggested_template_ref FK "nullable"
+        text author_type "agent | human"
+        text author_id
+        boolean addressed
+        text addressed_by "nullable"
+        timestamptz addressed_at "nullable"
+        timestamptz created_at
+    }
+
+    rbac_groups {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        text slug "UK per tenant"
+        text name
+        text description
+        text idp_group_name "nullable"
+        boolean is_tenant_admin
+        boolean can_manage_secrets
+        timestamptz created_at
+    }
+
+    rbac_group_members {
+        uuid tenant_id PK,FK
+        uuid group_id PK,FK
+        text user_id PK
+        timestamptz created_at
+    }
+
+    rbac_swimlane_permissions {
+        uuid tenant_id PK,FK
+        uuid group_id PK,FK
+        text department PK
+        text permission_level "minimum | view | edit | admin"
+        timestamptz updated_at
+    }
+
+    rbac_node_permissions {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid group_id FK
+        uuid agent_id FK "nullable (num_nonnulls(agent_id, context_id) = 1)"
+        uuid context_id FK "nullable (num_nonnulls(agent_id, context_id) = 1)"
+        text permission_level "minimum | view | edit | admin"
+        timestamptz updated_at
+    }
+
+    %% =========================================================================
+    %% 6. Connectors, Secret Vault & External Sync
+    %% =========================================================================
+    connector_connections {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        text connector_type "gong | zoom | salesforce | zendesk | jira | notion | github | cursor | tavus"
+        text name "UK per tenant"
+        text secret_ref "AWS Secrets Manager ARN | vault:<id> | env:<VAR>"
+        text masked_hint
+        jsonb metadata
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    secret_vault_entries {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        text secret_ref UK
+        text ciphertext_b64
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    connector_cursors {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid connection_id FK
+        uuid agent_id FK
+        jsonb cursor_state
+        timestamptz last_synced_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    external_object_links {
+        uuid id PK "UUIDv7"
+        uuid tenant_id FK
+        uuid connection_id FK
+        uuid context_id FK
+        text external_system
+        text external_type
+        text external_id
+        text direction "inbound | outbound | bidirectional"
+        uuid last_synced_version_id FK "nullable"
+        timestamptz last_synced_at "nullable"
+        jsonb metadata
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    %% =========================================================================
+    %% 7. Canvas Layout & Edge Routing (UI Only)
+    %% =========================================================================
+    graph_node_positions {
+        uuid tenant_id PK,FK
+        text layout_name PK
+        text node_type PK "context | agent"
+        uuid node_id PK
+        double_precision x
+        double_precision y
+        timestamptz updated_at
+    }
+
+    graph_edge_routes {
+        uuid tenant_id PK,FK
+        text layout_name PK
+        uuid source_node_id PK
+        uuid target_node_id PK
+        jsonb points
+        timestamptz updated_at
+    }
+
+    %% =========================================================================
+    %% Relationships
+    %% =========================================================================
+    tenants ||--o{ blobs : "owns"
+    blobs o|--o{ blobs : "base_sha256"
+
+    tenants ||--o{ contexts : "owns"
+    contexts o|--o{ contexts : "parent_context_id (collection -> items)"
+    contexts ||--o{ context_versions : "versions"
+    context_versions o|--o| contexts : "current_version_id"
+    context_versions o|--o{ context_versions : "parent_version_id"
+    context_versions o|--o{ context_versions : "reverted_to_version_id"
+    blobs ||--o{ context_versions : "blob_sha256"
+
+    context_versions ||--o{ version_sources : "context_version_id"
+    context_versions ||--o{ version_sources : "source_version_id"
+
+    contexts ||--o{ context_chunks : "indexed chunks"
+    context_versions ||--o{ context_chunks : "version chunks"
+    context_versions ||--o{ version_citations : "context_version_id"
+    context_versions ||--o{ version_citations : "source_version_id"
+    context_chunks o|--o{ version_citations : "source_chunk_id"
+
+    contexts ||--o| crm_accounts : "1:1 projection"
+    contexts ||--o| crm_opportunities : "1:1 projection"
+    contexts ||--o| crm_contacts : "1:1 projection"
+    crm_accounts ||--o{ crm_opportunities : "account_context_id"
+    crm_accounts ||--o{ crm_contacts : "account_context_id"
+
+    contexts ||--o{ context_entity_links : "source_context_id"
+    contexts ||--o{ context_entity_links : "entity_context_id"
+    context_versions o|--o{ context_entity_links : "source_version_id"
+
+    tenants ||--o{ agents : "owns"
+    agents ||--o{ agent_versions : "versions"
+    agent_versions o|--o| agents : "active_version_id"
+    node_templates o|--o{ agent_versions : "template_ref"
+    connector_connections o|--o{ agent_versions : "connection_id"
+
+    agent_versions ||--o{ agent_version_sources : "inputs"
+    contexts ||--o{ agent_version_sources : "source_context_id"
+
+    agent_versions ||--o{ agent_version_outputs : "outputs"
+    contexts o|--o{ agent_version_outputs : "target_context_id"
+    agents o|--o{ agent_version_outputs : "target_agent_id"
+
+    agents ||--o{ agent_dependencies : "upstream_agent_id"
+    agents ||--o{ agent_dependencies : "downstream_agent_id"
+
+    agents ||--o{ agent_runs : "executes"
+    agent_versions ||--o{ agent_runs : "agent_version_id"
+    agent_runs o|--o{ agent_runs : "blocked_by_run_id"
+    agent_runs o|--o{ context_versions : "run_id"
+    agent_versions o|--o{ context_versions : "agent_version_id"
+
+    agents ||--o{ agent_surfaces : "exposes"
+    agents ||--o{ agent_sessions : "hosts"
+    agent_versions ||--o{ agent_sessions : "agent_version_id"
+    agent_surfaces o|--o{ agent_sessions : "surface_id"
+
+    tenants ||--o{ usage_events : "meters"
+    agents o|--o{ usage_events : "agent_id"
+    agent_versions o|--o{ usage_events : "agent_version_id"
+
+    tenants ||--o{ node_flags : "owns"
+    agents o|--o{ node_flags : "agent_id"
+    contexts o|--o{ node_flags : "context_id"
+    node_templates o|--o{ node_flags : "suggested_template_ref"
+
+    tenants ||--o{ rbac_groups : "owns"
+    rbac_groups ||--o{ rbac_group_members : "members"
+    rbac_groups ||--o{ rbac_swimlane_permissions : "swimlane rules"
+    rbac_groups ||--o{ rbac_node_permissions : "node overrides"
+    agents o|--o{ rbac_node_permissions : "agent_id"
+    contexts o|--o{ rbac_node_permissions : "context_id"
+
+    tenants ||--o{ connector_connections : "owns"
+    tenants ||--o{ secret_vault_entries : "owns"
+    connector_connections ||--o{ connector_cursors : "connection_id"
+    agents ||--o{ connector_cursors : "agent_id"
+    connector_connections ||--o{ external_object_links : "connection_id"
+    contexts ||--o{ external_object_links : "context_id"
+    context_versions o|--o{ external_object_links : "last_synced_version_id"
+
+    tenants ||--o{ graph_node_positions : "layout positions"
+    tenants ||--o{ graph_edge_routes : "layout routes"
