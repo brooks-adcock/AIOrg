@@ -11,6 +11,10 @@
 
 export type NodeKind = 'document' | 'guidance' | 'collection' | 'agent-llm' | 'agent-specialist' | 'connector'
 
+export type PermissionLevel = 'minimum' | 'view' | 'edit' | 'admin'
+
+export type CollectionMode = 'append_only' | 'keyed'
+
 export type RunStatus =
   | 'pending'
   | 'running'
@@ -136,5 +140,12 @@ export interface GraphNodeData {
   status?: RunStatus
   schemaRef?: string
   department?: string
+  nodeType?: 'context' | 'agent'
+  slug?: string
+  description?: string
+  isEnabled?: boolean
+  openFlagCount?: number
+  collectionMode?: CollectionMode | null
+  effectivePermission?: PermissionLevel
   [key: string]: unknown
 }

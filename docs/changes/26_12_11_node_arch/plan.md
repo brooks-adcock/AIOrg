@@ -69,7 +69,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Verify all new tenant tables enforce `tenant_isolation_policy` RLS under `app_user` and real FK constraints (`check (num_nonnulls(agent_id, context_id) = 1)`) on `node_flags` and `rbac_node_permissions`.
 - Verify `/v1/graph` returns only `inbound-sdr`, `in-app-ai-support`, and `agent-supervisor` as `agent-specialist`, returns the 4 reclassified nodes as `agent-llm`, and includes `collection_mode`, `description`, `is_enabled`, and `open_flag_count`.
 **Depends on:** Phase 2
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -91,7 +91,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Verify `IdentityProvider`, `SecretVault`, and `LlmRuntime` resolve their local vs. prod implementations via env configuration and fail closed (`RuntimeError`) when `APP_ENV=prod` is paired with any dev adapter (`AUTH_MODE=dev_bypass`, `SECRET_BACKEND=local_vault`, `LLM_BACKEND=local_deterministic`), and verify `AwsSecretsManagerVault` against mocked `boto3` Secrets Manager calls.
 - Verify `POST /v1/secrets` stores write-only values in `SecretVault` and never returns plaintext, `GET /v1/secrets` (with optional `?connector_type=`) returns full details (`masked_hint`, `metadata`, `used_by`) for `can_manage_secrets` callers and minimal `{id, name, connector_type}` for standard callers, `PATCH /v1/secrets/{id}` rotates secrets in place without changing `id`, `DELETE /v1/secrets/{id}` returns `409 Conflict` when bound to any `agent_versions.connection_id`, and callers without `can_manage_secrets` receive `403 Forbidden` on `POST`/`PATCH`/`DELETE`.
 **Depends on:** Phase 3
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -112,7 +112,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Verify `POST /v1/agents` creates a custom agent with v1 wiring/coordinates and `DELETE /v1/agents/{id}` detaches upstream `target_agent_id` edges by minting new `agent_versions` on affected upstream agents.
 - Verify `POST /v1/agents/{id}/coedit` returns a non-persisted draft, `POST /v1/agents/{id}/versions` and `PUT /v1/agents/{id}/connections` mint immutable `agent_versions` (enforcing `guidance` zero-writer `400`, `document` single-writer `409`, and cycle check `400`), and `GET /v1/agents/{id}/versions/{version_id}` + `POST .../revert` inspect and roll back versions with historical `inputs`/`outputs`.
 **Depends on:** Phase 3, Phase 4
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -131,7 +131,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Verify `POST /v1/contexts` and `DELETE /v1/contexts/{id}` create and archive contexts while detaching active agent edges via new `agent_versions`.
 - Verify `GET/POST /v1/contexts/{id}/versions`, `GET /v1/contexts/{id}/versions/{version_id}`, `POST /v1/contexts/{id}/versions/{version_id}/revert`, and `GET/POST /v1/contexts/{collection_id}/children` read/write/revert `Properties + Markdown Body` across `document`, `guidance` (human-only), `append_only` collections (`409 Conflict` on child mutation after v1), and `keyed` collections (keyed upsert + CRM projection sync).
 **Depends on:** Phase 5
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -147,7 +147,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Run `docker exec aiorg-ui-1 npm run lint` (`oxlint` + `check-tokens.mjs`) and `docker exec aiorg-ui-1 npm run build`.
 - Verify in browser: create a provider-scoped secret, rotate it in place, verify delete is blocked when bound to a connector, and create/update a group's `can_manage_secrets` flag and swimlane permissions in `Users & Access`.
 **Depends on:** Phase 4, Phase 5, Phase 6
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -168,4 +168,4 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
   - Pinned header (`name`, `description`, `type`, `on/off`) and all 5 tabs (`Configure` with version inspect/revert, `Status` nodelets, `Connections` with accurate upstream `inputs` and downstream `outputs`, `Flags` create/address, `Access` swimlane inheritance + node override)
   - Clicking **Expand** on a `document` and a `collection` (both from `Configure` and from a connected context row in `Connections`) opens `ContextExpandDialog` and returns to the active drawer on `Esc`.
 **Depends on:** Phase 6, Phase 7
-**Status:** 🔲
+**Status:** ✅

@@ -1,0 +1,3732 @@
+"""Canvas node domain logic: RBAC, agents, flags, templates, and DAG dependencies."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from psycopg.errors import CheckViolation, UniqueViolation
+
+from aiorg import blobs, commit, db
+from aiorg.auth import AuthContext
+from aiorg.llm import get_llm_runtime
+from aiorg.uuid7 import uuid7
+
+SWIMLANE_DEPARTMENTS = ("sales", "marketing", "product", "engineering", "cx", "operations")
+
+PERMISSION_RANK = {"minimum": 0, "view": 1, "edit": 2, "admin": 3}
+
+
+class NodeNotFoundError(LookupError):
+    """Target node or related resource does not exist."""
+
+
+class NodePermissionError(PermissionError):
+    """Caller lacks required RBAC permission."""
+
+
+class NodeConflictError(ValueError):
+    """Conflict with graph invariants or unique constraints."""
+
+
+class NodeValidationError(ValueError):
+    """Invalid wiring, cycles, or payload."""
+
+
+def has_min_permission(effective: str, required: str) -> bool:
+    return PERMISSION_RANK.get(effective, -1) >= PERMISSION_RANK[required]
+
+
+def require_permission(effective: str, required: str) -> None:
+    if not has_min_permission(effective, required):
+        raise NodePermissionError(
+            f"requires {required} permission (current: {effective})",
+        )
+
+
+def _highest_permission(levels: list[str]) -> str:
+    if not levels:
+        return "minimum"
+    return max(levels, key=lambda level: PERMISSION_RANK.get(level, -1))
+
+
+def _iso(value: Any) -> Any:
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
+def _kind_for_agent(executor_kind: str) -> str:
+    if executor_kind == "python_connector":
+        return "connector"
+    if executor_kind == "specialist":
+        return "agent-specialist"
+    return "agent-llm"
+
+
+def _group_swimlane_level(
+    *,
+    group_id: UUID,
+    department: str,
+    swimlane_by_group_dept: dict[tuple[UUID, str], str],
+    is_tenant_admin: bool,
+) -> str:
+    if (group_id, department) in swimlane_by_group_dept:
+        return swimlane_by_group_dept[(group_id, department)]
+    if (group_id, "*") in swimlane_by_group_dept:
+        return swimlane_by_group_dept[(group_id, "*")]
+    return "admin" if is_tenant_admin else "minimum"
+
+
+def _load_group_meta(
+    conn,
+    *,
+    tenant_id: UUID,
+    group_ids: tuple[UUID, ...],
+) -> dict[UUID, dict[str, Any]]:
+    if not group_ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, slug, name, is_tenant_admin, can_manage_secrets
+            from rbac_groups
+            where tenant_id = %s and id = any(%s)
+            """,
+            (tenant_id, list(group_ids)),
+        )
+        rows = cur.fetchall()
+    return {row["id"]: row for row in rows}
+
+
+def _load_swimlane_rows(
+    conn,
+    *,
+    tenant_id: UUID,
+    group_ids: tuple[UUID, ...],
+) -> dict[tuple[UUID, str], str]:
+    if not group_ids:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select group_id, department, permission_level
+            from rbac_swimlane_permissions
+            where tenant_id = %s and group_id = any(%s)
+            """,
+            (tenant_id, list(group_ids)),
+        )
+        rows = cur.fetchall()
+    return {(row["group_id"], row["department"]): row["permission_level"] for row in rows}
+
+
+def resolve_swimlane_permissions(conn, *, auth: AuthContext) -> dict[str, str]:
+    if not auth.group_ids:
+        default = "admin" if auth.is_admin else "minimum"
+        return dict.fromkeys(SWIMLANE_DEPARTMENTS, default)
+
+    group_meta = _load_group_meta(conn, tenant_id=auth.tenant_id, group_ids=auth.group_ids)
+    swimlanes = _load_swimlane_rows(
+        conn, tenant_id=auth.tenant_id, group_ids=auth.group_ids
+    )
+    resolved: dict[str, str] = {}
+    for department in SWIMLANE_DEPARTMENTS:
+        per_group: list[str] = []
+        for gid in auth.group_ids:
+            meta = group_meta.get(gid)
+            if not meta:
+                continue
+            per_group.append(
+                _group_swimlane_level(
+                    group_id=gid,
+                    department=department,
+                    swimlane_by_group_dept=swimlanes,
+                    is_tenant_admin=bool(meta["is_tenant_admin"]),
+                )
+            )
+        resolved[department] = _highest_permission(per_group)
+    return resolved
+
+
+def resolve_node_permission(
+    conn,
+    *,
+    auth: AuthContext,
+    department: str,
+    agent_id: UUID | None = None,
+    context_id: UUID | None = None,
+) -> str:
+    if not auth.group_ids:
+        return "admin" if auth.is_admin else "minimum"
+
+    group_meta = _load_group_meta(conn, tenant_id=auth.tenant_id, group_ids=auth.group_ids)
+    swimlanes = _load_swimlane_rows(
+        conn, tenant_id=auth.tenant_id, group_ids=auth.group_ids
+    )
+
+    node_by_group: dict[UUID, str] = {}
+    with conn.cursor() as cur:
+        if agent_id is not None:
+            cur.execute(
+                """
+                select group_id, permission_level
+                from rbac_node_permissions
+                where tenant_id = %s and agent_id = %s and group_id = any(%s)
+                """,
+                (auth.tenant_id, agent_id, list(auth.group_ids)),
+            )
+        else:
+            cur.execute(
+                """
+                select group_id, permission_level
+                from rbac_node_permissions
+                where tenant_id = %s and context_id = %s and group_id = any(%s)
+                """,
+                (auth.tenant_id, context_id, list(auth.group_ids)),
+            )
+        for row in cur.fetchall():
+            node_by_group[row["group_id"]] = row["permission_level"]
+
+    per_group: list[str] = []
+    for gid in auth.group_ids:
+        meta = group_meta.get(gid)
+        if not meta:
+            continue
+        if gid in node_by_group:
+            per_group.append(node_by_group[gid])
+        else:
+            per_group.append(
+                _group_swimlane_level(
+                    group_id=gid,
+                    department=department,
+                    swimlane_by_group_dept=swimlanes,
+                    is_tenant_admin=bool(meta["is_tenant_admin"]),
+                )
+            )
+    return _highest_permission(per_group)
+
+
+def resolve_all_node_permissions(
+    conn,
+    *,
+    auth: AuthContext,
+    contexts: list[dict[str, Any]],
+    agents: list[dict[str, Any]],
+) -> tuple[dict[UUID, str], dict[UUID, str]]:
+    if not auth.group_ids:
+        default = "admin" if auth.is_admin else "minimum"
+        return (
+            {row["id"]: default for row in contexts},
+            {row["id"]: default for row in agents},
+        )
+
+    group_meta = _load_group_meta(conn, tenant_id=auth.tenant_id, group_ids=auth.group_ids)
+    swimlanes = _load_swimlane_rows(
+        conn, tenant_id=auth.tenant_id, group_ids=auth.group_ids
+    )
+
+    agent_ids = [row["id"] for row in agents]
+    context_ids = [row["id"] for row in contexts]
+
+    node_rules: dict[tuple[UUID, UUID], str] = {}
+    with conn.cursor() as cur:
+        if agent_ids:
+            cur.execute(
+                """
+                select group_id, agent_id, permission_level
+                from rbac_node_permissions
+                where tenant_id = %s and agent_id = any(%s) and group_id = any(%s)
+                """,
+                (auth.tenant_id, agent_ids, list(auth.group_ids)),
+            )
+            for row in cur.fetchall():
+                node_rules[(row["group_id"], row["agent_id"])] = row["permission_level"]
+        if context_ids:
+            cur.execute(
+                """
+                select group_id, context_id, permission_level
+                from rbac_node_permissions
+                where tenant_id = %s and context_id = any(%s) and group_id = any(%s)
+                """,
+                (auth.tenant_id, context_ids, list(auth.group_ids)),
+            )
+            for row in cur.fetchall():
+                node_rules[(row["group_id"], row["context_id"])] = row["permission_level"]
+
+    def resolve_node(*, node_id: UUID, department: str) -> str:
+        per_group: list[str] = []
+        for gid in auth.group_ids:
+            meta = group_meta.get(gid)
+            if not meta:
+                continue
+            key = (gid, node_id)
+            if key in node_rules:
+                per_group.append(node_rules[key])
+            else:
+                per_group.append(
+                    _group_swimlane_level(
+                        group_id=gid,
+                        department=department,
+                        swimlane_by_group_dept=swimlanes,
+                        is_tenant_admin=bool(meta["is_tenant_admin"]),
+                    )
+                )
+        return _highest_permission(per_group)
+
+    context_perms = {
+        row["id"]: resolve_node(node_id=row["id"], department=row["department"])
+        for row in contexts
+    }
+    agent_perms = {
+        row["id"]: resolve_node(node_id=row["id"], department=row["department"])
+        for row in agents
+    }
+    return context_perms, agent_perms
+
+
+def get_node_access_payload(
+    conn,
+    *,
+    auth: AuthContext,
+    department: str,
+    agent_id: UUID | None = None,
+    context_id: UUID | None = None,
+) -> dict[str, Any]:
+    caller_effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=department,
+        agent_id=agent_id,
+        context_id=context_id,
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, slug, name, is_tenant_admin
+            from rbac_groups
+            where tenant_id = %s
+            order by slug
+            """,
+            (auth.tenant_id,),
+        )
+        groups = cur.fetchall()
+
+        cur.execute(
+            """
+            select group_id, permission_level
+            from rbac_swimlane_permissions
+            where tenant_id = %s and department = %s
+            """,
+            (auth.tenant_id, department),
+        )
+        swimlane_for_dept = {row["group_id"]: row["permission_level"] for row in cur.fetchall()}
+
+        cur.execute(
+            """
+            select group_id, permission_level
+            from rbac_swimlane_permissions
+            where tenant_id = %s and department = '*'
+            """,
+            (auth.tenant_id,),
+        )
+        swimlane_wildcard = {row["group_id"]: row["permission_level"] for row in cur.fetchall()}
+
+        if agent_id is not None:
+            cur.execute(
+                """
+                select group_id, permission_level
+                from rbac_node_permissions
+                where tenant_id = %s and agent_id = %s
+                """,
+                (auth.tenant_id, agent_id),
+            )
+        else:
+            cur.execute(
+                """
+                select group_id, permission_level
+                from rbac_node_permissions
+                where tenant_id = %s and context_id = %s
+                """,
+                (auth.tenant_id, context_id),
+            )
+        node_overrides = {row["group_id"]: row["permission_level"] for row in cur.fetchall()}
+
+    rules: list[dict[str, Any]] = []
+    for group in groups:
+        gid = group["id"]
+        swimlane = swimlane_for_dept.get(gid) or swimlane_wildcard.get(gid)
+        if swimlane is None:
+            swimlane = "admin" if group["is_tenant_admin"] else "minimum"
+        node_permission = node_overrides.get(gid)
+        rules.append(
+            {
+                "group_id": str(gid),
+                "group_slug": group["slug"],
+                "group_name": group["name"],
+                "swimlane_permission": swimlane,
+                "node_permission": node_permission,
+                "effective_permission": node_permission or swimlane,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "effective_permission": caller_effective,
+        "department": department,
+        "rules": rules,
+    }
+    if agent_id is not None:
+        payload["agent_id"] = str(agent_id)
+    else:
+        payload["context_id"] = str(context_id)
+    return payload
+
+
+def put_node_access_overrides(
+    conn,
+    *,
+    auth: AuthContext,
+    overrides: list[dict[str, Any]],
+    agent_id: UUID | None = None,
+    context_id: UUID | None = None,
+) -> dict[str, Any]:
+    department = _node_department(
+        conn, tenant_id=auth.tenant_id, agent_id=agent_id, context_id=context_id
+    )
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=department,
+        agent_id=agent_id,
+        context_id=context_id,
+    )
+    require_permission(effective, "admin")
+
+    with conn.cursor() as cur:
+        for item in overrides:
+            group_id = UUID(str(item["group_id"]))
+            permission_level = item.get("permission_level")
+            if permission_level is None:
+                if agent_id is not None:
+                    cur.execute(
+                        """
+                        delete from rbac_node_permissions
+                        where tenant_id = %s and group_id = %s and agent_id = %s
+                        """,
+                        (auth.tenant_id, group_id, agent_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        delete from rbac_node_permissions
+                        where tenant_id = %s and group_id = %s and context_id = %s
+                        """,
+                        (auth.tenant_id, group_id, context_id),
+                    )
+                continue
+            if permission_level not in PERMISSION_RANK:
+                raise NodeValidationError(f"invalid permission_level: {permission_level}")
+            if agent_id is not None:
+                cur.execute(
+                    """
+                    insert into rbac_node_permissions (
+                      id, tenant_id, group_id, agent_id, permission_level
+                    ) values (%s, %s, %s, %s, %s)
+                    on conflict (tenant_id, group_id, agent_id)
+                    where agent_id is not null
+                    do update set permission_level = excluded.permission_level, updated_at = now()
+                    """,
+                    (uuid7(), auth.tenant_id, group_id, agent_id, permission_level),
+                )
+            else:
+                cur.execute(
+                    """
+                    insert into rbac_node_permissions (
+                      id, tenant_id, group_id, context_id, permission_level
+                    ) values (%s, %s, %s, %s, %s)
+                    on conflict (tenant_id, group_id, context_id)
+                    where context_id is not null
+                    do update set permission_level = excluded.permission_level, updated_at = now()
+                    """,
+                    (uuid7(), auth.tenant_id, group_id, context_id, permission_level),
+                )
+
+    return get_node_access_payload(
+        conn,
+        auth=auth,
+        department=department,
+        agent_id=agent_id,
+        context_id=context_id,
+    )
+
+
+def _node_department(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID | None,
+    context_id: UUID | None,
+) -> str:
+    with conn.cursor() as cur:
+        if agent_id is not None:
+            cur.execute(
+                "select department from agents where tenant_id = %s and id = %s",
+                (tenant_id, agent_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise NodeNotFoundError(f"agent not found: {agent_id}")
+            return row["department"]
+        cur.execute(
+            "select department from contexts where tenant_id = %s and id = %s",
+            (tenant_id, context_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"context not found: {context_id}")
+        return row["department"]
+
+
+def _membership_groups(conn, *, tenant_id: UUID, user_id: str) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select g.id, g.slug, g.name, g.is_tenant_admin, g.can_manage_secrets
+            from rbac_group_members m
+            join rbac_groups g on g.id = m.group_id and g.tenant_id = m.tenant_id
+            where m.tenant_id = %s and m.user_id = %s
+            order by g.slug
+            """,
+            (tenant_id, user_id),
+        )
+        return cur.fetchall()
+
+
+def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
+    if auth.group_ids:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select id, slug, name, is_tenant_admin, can_manage_secrets
+                from rbac_groups
+                where tenant_id = %s and id = any(%s)
+                order by slug
+                """,
+                (auth.tenant_id, list(auth.group_ids)),
+            )
+            group_rows = cur.fetchall()
+    else:
+        group_rows = _membership_groups(conn, tenant_id=auth.tenant_id, user_id=auth.actor_id)
+
+    return {
+        "actor_id": auth.actor_id,
+        "tenant_id": str(auth.tenant_id),
+        "tenant_slug": auth.tenant_slug,
+        "is_admin": auth.is_admin,
+        "can_manage_secrets": auth.can_manage_secrets,
+        "groups": [
+            {
+                "id": str(row["id"]),
+                "slug": row["slug"],
+                "name": row["name"],
+                "is_tenant_admin": bool(row["is_tenant_admin"]),
+                "can_manage_secrets": bool(row["can_manage_secrets"]),
+            }
+            for row in group_rows
+        ],
+        "swimlane_permissions": resolve_swimlane_permissions(conn, auth=auth),
+    }
+
+
+def list_rbac_groups(conn, *, tenant_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, slug, name, description, idp_group_name,
+                   is_tenant_admin, can_manage_secrets, created_at
+            from rbac_groups
+            where tenant_id = %s
+            order by slug
+            """,
+            (tenant_id,),
+        )
+        groups = cur.fetchall()
+
+        cur.execute(
+            """
+            select group_id, array_agg(user_id order by user_id) as members
+            from rbac_group_members
+            where tenant_id = %s
+            group by group_id
+            """,
+            (tenant_id,),
+        )
+        members_by_group = {row["group_id"]: list(row["members"] or []) for row in cur.fetchall()}
+
+        cur.execute(
+            """
+            select group_id, department, permission_level
+            from rbac_swimlane_permissions
+            where tenant_id = %s
+            """,
+            (tenant_id,),
+        )
+        swimlane_rows = cur.fetchall()
+
+        cur.execute(
+            """
+            select group_id, count(*)::int as n
+            from rbac_node_permissions
+            where tenant_id = %s
+            group by group_id
+            """,
+            (tenant_id,),
+        )
+        override_counts = {row["group_id"]: row["n"] for row in cur.fetchall()}
+
+    swimlane_by_group: dict[UUID, dict[str, str]] = {}
+    for row in swimlane_rows:
+        swimlane_by_group.setdefault(row["group_id"], {})[row["department"]] = row[
+            "permission_level"
+        ]
+
+    return [
+        {
+            "id": str(g["id"]),
+            "slug": g["slug"],
+            "name": g["name"],
+            "description": g["description"],
+            "idp_group_name": g["idp_group_name"],
+            "is_tenant_admin": bool(g["is_tenant_admin"]),
+            "can_manage_secrets": bool(g["can_manage_secrets"]),
+            "members": members_by_group.get(g["id"], []),
+            "swimlane_permissions": swimlane_by_group.get(g["id"], {}),
+            "node_override_count": override_counts.get(g["id"], 0),
+            "created_at": _iso(g["created_at"]),
+        }
+        for g in groups
+    ]
+
+
+def create_rbac_group(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    group_id = uuid7()
+    slug = str(body["slug"]).strip()
+    name = str(body["name"]).strip()
+    description = str(body.get("description") or "")
+    idp_group_name = body.get("idp_group_name")
+    is_tenant_admin = bool(body.get("is_tenant_admin", False))
+    can_manage_secrets = bool(body.get("can_manage_secrets", False)) or is_tenant_admin
+
+    with conn.cursor() as cur:
+        try:
+            cur.execute(
+                """
+                insert into rbac_groups (
+                  id, tenant_id, slug, name, description, idp_group_name,
+                  is_tenant_admin, can_manage_secrets
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    group_id,
+                    auth.tenant_id,
+                    slug,
+                    name,
+                    description,
+                    idp_group_name,
+                    is_tenant_admin,
+                    can_manage_secrets,
+                ),
+            )
+        except UniqueViolation as exc:
+            raise NodeConflictError(f"group slug already exists: {slug}") from exc
+
+        for user_id in body.get("members") or []:
+            cur.execute(
+                """
+                insert into rbac_group_members (tenant_id, group_id, user_id)
+                values (%s, %s, %s)
+                on conflict do nothing
+                """,
+                (auth.tenant_id, group_id, str(user_id)),
+            )
+
+        for department, permission_level in (body.get("swimlane_permissions") or {}).items():
+            if permission_level not in PERMISSION_RANK:
+                raise NodeValidationError(f"invalid permission_level: {permission_level}")
+            cur.execute(
+                """
+                insert into rbac_swimlane_permissions (
+                  tenant_id, group_id, department, permission_level
+                ) values (%s, %s, %s, %s)
+                on conflict (tenant_id, group_id, department)
+                do update set permission_level = excluded.permission_level, updated_at = now()
+                """,
+                (auth.tenant_id, group_id, department, permission_level),
+            )
+
+    groups = list_rbac_groups(conn, tenant_id=auth.tenant_id)
+    created = next(g for g in groups if g["id"] == str(group_id))
+    return created
+
+
+def patch_rbac_group(
+    conn,
+    *,
+    auth: AuthContext,
+    group_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, slug from rbac_groups
+            where tenant_id = %s and id = %s
+            for update
+            """,
+            (auth.tenant_id, group_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"group not found: {group_id}")
+
+        updates: list[str] = []
+        params: list[Any] = []
+        for field in ("name", "description", "idp_group_name"):
+            if field in body and body[field] is not None:
+                updates.append(f"{field} = %s")
+                params.append(body[field])
+        if "is_tenant_admin" in body and body["is_tenant_admin"] is not None:
+            updates.append("is_tenant_admin = %s")
+            params.append(bool(body["is_tenant_admin"]))
+        if "can_manage_secrets" in body and body["can_manage_secrets"] is not None:
+            updates.append("can_manage_secrets = %s")
+            params.append(bool(body["can_manage_secrets"]))
+        if updates:
+            params.extend([auth.tenant_id, group_id])
+            cur.execute(
+                f"update rbac_groups set {', '.join(updates)} where tenant_id = %s and id = %s",
+                params,
+            )
+
+        if "members" in body and body["members"] is not None:
+            cur.execute(
+                "delete from rbac_group_members where tenant_id = %s and group_id = %s",
+                (auth.tenant_id, group_id),
+            )
+            for user_id in body["members"]:
+                cur.execute(
+                    """
+                    insert into rbac_group_members (tenant_id, group_id, user_id)
+                    values (%s, %s, %s)
+                    on conflict do nothing
+                    """,
+                    (auth.tenant_id, group_id, str(user_id)),
+                )
+
+        if body.get("swimlane_permissions") is not None:
+            for department, permission_level in body["swimlane_permissions"].items():
+                if permission_level not in PERMISSION_RANK:
+                    raise NodeValidationError(f"invalid permission_level: {permission_level}")
+                cur.execute(
+                    """
+                    insert into rbac_swimlane_permissions (
+                      tenant_id, group_id, department, permission_level
+                    ) values (%s, %s, %s, %s)
+                    on conflict (tenant_id, group_id, department)
+                    do update set permission_level = excluded.permission_level, updated_at = now()
+                    """,
+                    (auth.tenant_id, group_id, department, permission_level),
+                )
+
+    groups = list_rbac_groups(conn, tenant_id=auth.tenant_id)
+    return next(g for g in groups if g["id"] == str(group_id))
+
+
+def delete_rbac_group(conn, *, auth: AuthContext, group_id: UUID) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "select slug from rbac_groups where tenant_id = %s and id = %s",
+            (auth.tenant_id, group_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"group not found: {group_id}")
+        if row["slug"] == "admins":
+            raise NodeValidationError("admins group cannot be deleted")
+        cur.execute(
+            "delete from rbac_groups where tenant_id = %s and id = %s",
+            (auth.tenant_id, group_id),
+        )
+    return {"ok": True, "deleted_group_id": str(group_id)}
+
+
+def list_templates(
+    conn,
+    *,
+    executor_kind: str | None = None,
+    target_connector_type: str | None = None,
+) -> list[dict[str, Any]]:
+    clauses = ["1=1"]
+    params: list[Any] = []
+    if executor_kind is not None:
+        clauses.append("executor_kind = %s")
+        params.append(executor_kind)
+    if target_connector_type is not None:
+        clauses.append("target_connector_type = %s")
+        params.append(target_connector_type)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            select slug, name, description, executor_kind, target_connector_type,
+                   default_model, default_prompt, default_allow_internet_access, default_config
+            from node_templates
+            where {' and '.join(clauses)}
+            order by slug
+            """,
+            params,
+        )
+        rows = cur.fetchall()
+    return [
+        {
+            "slug": row["slug"],
+            "name": row["name"],
+            "description": row["description"],
+            "executor_kind": row["executor_kind"],
+            "target_connector_type": row["target_connector_type"],
+            "default_model": row["default_model"],
+            "default_prompt": row["default_prompt"],
+            "default_allow_internet_access": bool(row["default_allow_internet_access"]),
+            "default_config": row["default_config"] or {},
+        }
+        for row in rows
+    ]
+
+
+def list_models() -> list[dict[str, str]]:
+    return get_llm_runtime().list_models()
+
+
+def _serialize_flag(row: dict[str, Any], *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": str(row["id"]),
+        "agent_id": str(row["agent_id"]) if row.get("agent_id") else None,
+        "context_id": str(row["context_id"]) if row.get("context_id") else None,
+        "concern": row["concern"],
+        "suggested_template_ref": row.get("suggested_template_ref"),
+        "author_type": row["author_type"],
+        "author_id": row["author_id"],
+        "addressed": bool(row["addressed"]),
+        "addressed_by": row.get("addressed_by"),
+        "addressed_at": _iso(row.get("addressed_at")),
+        "created_at": _iso(row["created_at"]),
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def list_flags(
+    conn,
+    *,
+    tenant_id: UUID,
+    addressed: bool | None = None,
+    agent_id: UUID | None = None,
+    context_id: UUID | None = None,
+) -> list[dict[str, Any]]:
+    clauses = ["f.tenant_id = %s"]
+    params: list[Any] = [tenant_id]
+    if addressed is not None:
+        clauses.append("f.addressed = %s")
+        params.append(addressed)
+    if agent_id is not None:
+        clauses.append("f.agent_id = %s")
+        params.append(agent_id)
+    if context_id is not None:
+        clauses.append("f.context_id = %s")
+        params.append(context_id)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            select f.*,
+                   coalesce(a.name, c.title) as node_title,
+                   case when f.agent_id is not null then av.executor_kind else c.node_kind end as node_kind_raw,
+                   case when f.agent_id is not null then 'agent' else 'context' end as node_type,
+                   coalesce(a.department, c.department) as department,
+                   f.agent_id as join_agent_id
+            from node_flags f
+            left join agents a on a.id = f.agent_id and a.tenant_id = f.tenant_id
+            left join agent_versions av on av.id = a.active_version_id
+            left join contexts c on c.id = f.context_id and c.tenant_id = f.tenant_id
+            where {' and '.join(clauses)}
+            order by f.addressed asc, f.created_at desc
+            """,
+            params,
+        )
+        rows = cur.fetchall()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        if row["node_type"] == "agent":
+            kind = _kind_for_agent(row["node_kind_raw"] or "llm")
+        else:
+            kind = row["node_kind_raw"]
+        results.append(
+            _serialize_flag(
+                row,
+                extra={
+                    "node_type": row["node_type"],
+                    "node_title": row["node_title"],
+                    "kind": kind,
+                    "department": row["department"],
+                },
+            )
+        )
+    return results
+
+
+def create_flag(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+    agent_id = body.get("agent_id")
+    context_id = body.get("context_id")
+    has_agent = agent_id is not None
+    has_context = context_id is not None
+    if has_agent == has_context:
+        raise NodeValidationError("exactly one of agent_id or context_id is required")
+
+    agent_uuid = UUID(str(agent_id)) if has_agent else None
+    context_uuid = UUID(str(context_id)) if has_context else None
+
+    if agent_uuid is not None:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select id, department from agents where tenant_id = %s and id = %s",
+                (auth.tenant_id, agent_uuid),
+            )
+            target = cur.fetchone()
+        if not target:
+            raise NodeNotFoundError(f"agent not found: {agent_uuid}")
+        department = target["department"]
+    else:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select id, department from contexts where tenant_id = %s and id = %s",
+                (auth.tenant_id, context_uuid),
+            )
+            target = cur.fetchone()
+        if not target:
+            raise NodeNotFoundError(f"context not found: {context_uuid}")
+        department = target["department"]
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=department,
+        agent_id=agent_uuid,
+        context_id=context_uuid,
+    )
+    require_permission(effective, "edit")
+
+    flag_id = uuid7()
+    author_type = body.get("author_type") or "human"
+    author_id = body.get("author_id") or auth.actor_id
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into node_flags (
+              id, tenant_id, agent_id, context_id, concern, suggested_template_ref,
+              author_type, author_id
+            ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+            returning *
+            """,
+            (
+                flag_id,
+                auth.tenant_id,
+                agent_uuid,
+                context_uuid,
+                body["concern"],
+                body.get("suggested_template_ref"),
+                author_type,
+                author_id,
+            ),
+        )
+        row = cur.fetchone()
+    return _serialize_flag(row)
+
+
+def patch_flag(
+    conn,
+    *,
+    auth: AuthContext,
+    flag_id: UUID,
+    addressed: bool,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select * from node_flags where tenant_id = %s and id = %s",
+            (auth.tenant_id, flag_id),
+        )
+        flag = cur.fetchone()
+        if not flag:
+            raise NodeNotFoundError(f"flag not found: {flag_id}")
+
+        agent_uuid = flag["agent_id"]
+        context_uuid = flag["context_id"]
+        if agent_uuid is not None:
+            cur.execute(
+                "select department from agents where tenant_id = %s and id = %s",
+                (auth.tenant_id, agent_uuid),
+            )
+        else:
+            cur.execute(
+                "select department from contexts where tenant_id = %s and id = %s",
+                (auth.tenant_id, context_uuid),
+            )
+        dept_row = cur.fetchone()
+        if not dept_row:
+            raise NodeNotFoundError("flag target node not found")
+
+        effective = resolve_node_permission(
+            conn,
+            auth=auth,
+            department=dept_row["department"],
+            agent_id=agent_uuid,
+            context_id=context_uuid,
+        )
+        require_permission(effective, "edit")
+
+        addressed_by = auth.actor_id if addressed else None
+        addressed_at = datetime.now(timezone.utc) if addressed else None
+        cur.execute(
+            """
+            update node_flags
+            set addressed = %s, addressed_by = %s, addressed_at = %s
+            where tenant_id = %s and id = %s
+            returning *
+            """,
+            (addressed, addressed_by, addressed_at, auth.tenant_id, flag_id),
+        )
+        row = cur.fetchone()
+    return _serialize_flag(row)
+
+
+def _has_cycle(edges: list[tuple[UUID, UUID]]) -> bool:
+    adj: dict[UUID, list[UUID]] = {}
+    nodes: set[UUID] = set()
+    for upstream, downstream in edges:
+        nodes.add(upstream)
+        nodes.add(downstream)
+        adj.setdefault(upstream, []).append(downstream)
+
+    visiting: set[UUID] = set()
+    visited: set[UUID] = set()
+
+    def dfs(node: UUID) -> bool:
+        if node in visiting:
+            return True
+        if node in visited:
+            return False
+        visiting.add(node)
+        for nxt in adj.get(node, []):
+            if dfs(nxt):
+                return True
+        visiting.remove(node)
+        visited.add(node)
+        return False
+
+    return any(dfs(node) for node in nodes)
+
+
+def recompute_agent_dependencies(conn, *, tenant_id: UUID) -> None:
+    edges: list[tuple[UUID, UUID]] = []
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select distinct up_a.id as upstream_agent_id, down_a.id as downstream_agent_id
+            from agents up_a
+            join agent_version_outputs avo
+              on avo.agent_version_id = up_a.active_version_id
+             and avo.tenant_id = up_a.tenant_id
+            join agent_version_sources avs
+              on avs.source_context_id = avo.target_context_id
+             and avs.tenant_id = avo.tenant_id
+             and avs.triggers_run = true
+            join agents down_a
+              on down_a.active_version_id = avs.agent_version_id
+             and down_a.tenant_id = avs.tenant_id
+            where up_a.tenant_id = %s
+              and down_a.tenant_id = %s
+              and up_a.active_version_id is not null
+              and down_a.active_version_id is not null
+              and avo.target_context_id is not null
+              and up_a.id <> down_a.id
+            """,
+            (tenant_id, tenant_id),
+        )
+        for row in cur.fetchall():
+            edges.append((row["upstream_agent_id"], row["downstream_agent_id"]))
+
+        cur.execute(
+            """
+            select distinct up_a.id as upstream_agent_id, avo.target_agent_id as downstream_agent_id
+            from agents up_a
+            join agent_version_outputs avo
+              on avo.agent_version_id = up_a.active_version_id
+             and avo.tenant_id = up_a.tenant_id
+            where up_a.tenant_id = %s
+              and up_a.active_version_id is not null
+              and avo.target_agent_id is not null
+            """,
+            (tenant_id,),
+        )
+        for row in cur.fetchall():
+            upstream = row["upstream_agent_id"]
+            downstream = row["downstream_agent_id"]
+            if upstream == downstream:
+                raise NodeValidationError("self-loop agent edge is forbidden")
+            edges.append((upstream, downstream))
+
+    if _has_cycle(edges):
+        raise NodeValidationError("cycle detected in agent_dependencies")
+
+    with conn.cursor() as cur:
+        cur.execute("delete from agent_dependencies where tenant_id = %s", (tenant_id,))
+        for upstream, downstream in edges:
+            cur.execute(
+                """
+                insert into agent_dependencies (
+                  tenant_id, upstream_agent_id, downstream_agent_id
+                ) values (%s, %s, %s)
+                on conflict do nothing
+                """,
+                (tenant_id, upstream, downstream),
+            )
+
+
+def _context_exists(conn, *, tenant_id: UUID, context_id: UUID) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select 1 from contexts where tenant_id = %s and id = %s",
+            (tenant_id, context_id),
+        )
+        return cur.fetchone() is not None
+
+
+def _validate_and_write_agent_wiring(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    version_id: UUID,
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+) -> None:
+    with conn.cursor() as cur:
+        for item in inputs:
+            source_context_id = UUID(str(item["source_context_id"]))
+            read_mode = item.get("read_mode") or "full_doc"
+            if read_mode not in ("full_doc", "retrieval"):
+                raise NodeValidationError(f"invalid read_mode: {read_mode}")
+            if not _context_exists(conn, tenant_id=tenant_id, context_id=source_context_id):
+                raise NodeNotFoundError(f"context not found: {source_context_id}")
+            cur.execute(
+                """
+                insert into agent_version_sources (
+                  id, tenant_id, agent_version_id, source_context_id, slot_name,
+                  metadata_filter, read_mode, triggers_run
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    uuid7(),
+                    tenant_id,
+                    version_id,
+                    source_context_id,
+                    item.get("slot_name"),
+                    db.jsonb(item.get("metadata_filter") or {}),
+                    read_mode,
+                    bool(item.get("triggers_run", True)),
+                ),
+            )
+
+        for item in outputs:
+            target_context_id = item.get("target_context_id")
+            target_agent_id = item.get("target_agent_id")
+            has_context = target_context_id is not None
+            has_agent = target_agent_id is not None
+            if has_context == has_agent:
+                raise NodeValidationError(
+                    "each output must have exactly one of target_context_id or target_agent_id",
+                )
+            if target_agent_id is not None:
+                target_agent_uuid = UUID(str(target_agent_id))
+                if target_agent_uuid == agent_id:
+                    raise NodeValidationError("self-loop edge is forbidden")
+            try:
+                cur.execute(
+                    """
+                    insert into agent_version_outputs (
+                      id, tenant_id, agent_version_id, target_context_id,
+                      target_agent_id, slot_name
+                    ) values (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        uuid7(),
+                        tenant_id,
+                        version_id,
+                        UUID(str(target_context_id)) if target_context_id else None,
+                        UUID(str(target_agent_id)) if target_agent_id else None,
+                        item.get("slot_name"),
+                    ),
+                )
+            except CheckViolation as exc:
+                raise NodeValidationError(
+                    "guidance contexts cannot have upstream agent writers",
+                ) from exc
+            except UniqueViolation as exc:
+                raise NodeConflictError(
+                    "document context already has an owning writer agent",
+                ) from exc
+
+
+def _clone_version_wiring(
+    conn,
+    *,
+    tenant_id: UUID,
+    source_version_id: UUID,
+    dest_version_id: UUID,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select source_context_id, slot_name, metadata_filter, read_mode, triggers_run
+            from agent_version_sources
+            where agent_version_id = %s
+            """,
+            (source_version_id,),
+        )
+        for row in cur.fetchall():
+            cur.execute(
+                """
+                insert into agent_version_sources (
+                  id, tenant_id, agent_version_id, source_context_id, slot_name,
+                  metadata_filter, read_mode, triggers_run
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    uuid7(),
+                    tenant_id,
+                    dest_version_id,
+                    row["source_context_id"],
+                    row["slot_name"],
+                    db.jsonb(row["metadata_filter"] or {}),
+                    row["read_mode"],
+                    row["triggers_run"],
+                ),
+            )
+        cur.execute(
+            """
+            select target_context_id, target_agent_id, slot_name
+            from agent_version_outputs
+            where agent_version_id = %s
+            """,
+            (source_version_id,),
+        )
+        for row in cur.fetchall():
+            cur.execute(
+                """
+                insert into agent_version_outputs (
+                  id, tenant_id, agent_version_id, target_context_id,
+                  target_agent_id, slot_name
+                ) values (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    uuid7(),
+                    tenant_id,
+                    dest_version_id,
+                    row["target_context_id"],
+                    row["target_agent_id"],
+                    row["slot_name"],
+                ),
+            )
+
+
+def _insert_agent_version_from_row(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    version_num: int,
+    source: dict[str, Any],
+    created_by: str,
+    overrides: dict[str, Any] | None = None,
+) -> UUID:
+    overrides = overrides or {}
+    version_id = uuid7()
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into agent_versions (
+              id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
+              allow_internet_access, template_ref, handler_ref, connection_id,
+              config, trigger_mode, debounce_seconds, max_wait_seconds, schedule_cron,
+              created_by
+            ) values (
+              %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            """,
+            (
+                version_id,
+                tenant_id,
+                agent_id,
+                version_num,
+                overrides.get("executor_kind", source["executor_kind"]),
+                overrides.get("prompt", source.get("prompt")),
+                overrides.get("model", source.get("model")),
+                overrides.get(
+                    "allow_internet_access",
+                    source.get("allow_internet_access", False),
+                ),
+                overrides.get("template_ref", source.get("template_ref")),
+                overrides.get("handler_ref", source.get("handler_ref")),
+                overrides.get("connection_id", source.get("connection_id")),
+                db.jsonb(overrides.get("config", source.get("config") or {})),
+                overrides.get("trigger_mode", source.get("trigger_mode", "reactive")),
+                overrides.get("debounce_seconds", source.get("debounce_seconds", 60)),
+                overrides.get("max_wait_seconds", source.get("max_wait_seconds", 900)),
+                overrides.get("schedule_cron", source.get("schedule_cron")),
+                created_by,
+            ),
+        )
+    return version_id
+
+
+def _next_version_num(conn, *, tenant_id: UUID, agent_id: UUID) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select coalesce(max(version_num), 0) as max_version
+            from agent_versions
+            where tenant_id = %s and agent_id = %s
+            """,
+            (tenant_id, agent_id),
+        )
+        return int(cur.fetchone()["max_version"]) + 1
+
+
+def _load_template(conn, template_ref: str) -> dict[str, Any] | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select slug, name, executor_kind, default_model, default_prompt,
+                   default_allow_internet_access, default_config
+            from node_templates
+            where slug = %s
+            """,
+            (template_ref,),
+        )
+        return cur.fetchone()
+
+
+def _agent_flags(conn, *, tenant_id: UUID, agent_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select * from node_flags
+            where tenant_id = %s and agent_id = %s
+            order by addressed asc, created_at desc
+            """,
+            (tenant_id, agent_id),
+        )
+        return [_serialize_flag(row) for row in cur.fetchall()]
+
+
+def _connector_type_for_version(conn, *, tenant_id: UUID, version: dict[str, Any]) -> str | None:
+    connection_id = version.get("connection_id")
+    if connection_id:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select connector_type from connector_connections
+                where tenant_id = %s and id = %s
+                """,
+                (tenant_id, connection_id),
+            )
+            row = cur.fetchone()
+            if row:
+                return row["connector_type"]
+    if version.get("executor_kind") == "python_connector":
+        handler = version.get("handler_ref") or ""
+        if handler.startswith("connector."):
+            return handler.split(".", 1)[1]
+    return None
+
+
+def _connection_endpoints(
+    conn,
+    *,
+    tenant_id: UUID,
+    version_id: UUID,
+) -> dict[str, list[dict[str, Any]]]:
+    inputs: list[dict[str, Any]] = []
+    outputs: list[dict[str, Any]] = []
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select avs.slot_name, avs.read_mode, avs.triggers_run,
+                   c.id, c.node_kind, c.title, c.department
+            from agent_version_sources avs
+            join contexts c on c.id = avs.source_context_id
+            where avs.tenant_id = %s and avs.agent_version_id = %s
+            order by avs.slot_name nulls last, c.title
+            """,
+            (tenant_id, version_id),
+        )
+        for row in cur.fetchall():
+            inputs.append(
+                {
+                    "node_id": str(row["id"]),
+                    "node_type": "context",
+                    "kind": row["node_kind"],
+                    "title": row["title"],
+                    "department": row["department"],
+                    "slot_name": row["slot_name"],
+                    "read_mode": row["read_mode"],
+                    "triggers_run": bool(row["triggers_run"]),
+                }
+            )
+
+        cur.execute(
+            """
+            select avo.slot_name, avo.target_context_id, avo.target_agent_id,
+                   c.id as context_id, c.node_kind, c.title as context_title, c.department as context_department,
+                   a.id as agent_node_id, a.name as agent_name, a.department as agent_department,
+                   av.executor_kind
+            from agent_version_outputs avo
+            left join contexts c on c.id = avo.target_context_id
+            left join agents a on a.id = avo.target_agent_id
+            left join agent_versions av on av.id = a.active_version_id
+            where avo.tenant_id = %s and avo.agent_version_id = %s
+            order by avo.slot_name nulls last
+            """,
+            (tenant_id, version_id),
+        )
+        for row in cur.fetchall():
+            if row["target_context_id"] is not None:
+                outputs.append(
+                    {
+                        "node_id": str(row["context_id"]),
+                        "node_type": "context",
+                        "kind": row["node_kind"],
+                        "title": row["context_title"],
+                        "department": row["context_department"],
+                        "slot_name": row["slot_name"],
+                    }
+                )
+            else:
+                outputs.append(
+                    {
+                        "node_id": str(row["agent_node_id"]),
+                        "node_type": "agent",
+                        "kind": _kind_for_agent(row["executor_kind"] or "llm"),
+                        "title": row["agent_name"],
+                        "department": row["agent_department"],
+                        "slot_name": row["slot_name"],
+                    }
+                )
+    return {"inputs": inputs, "outputs": outputs}
+
+
+def get_agent_detail(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.id, a.tenant_id, a.slug, a.name, a.description, a.department,
+                   a.is_enabled, a.active_version_id,
+                   av.id as agent_version_id, av.version_num, av.executor_kind, av.prompt,
+                   av.model, av.allow_internet_access, av.template_ref, av.handler_ref,
+                   av.connection_id, av.config, av.trigger_mode, av.debounce_seconds
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        agent_id=agent_id,
+    )
+    if effective == "minimum":
+        raise NodePermissionError("requires view permission (current: minimum)")
+
+    version_id = row["active_version_id"]
+    agent_version_id = row["agent_version_id"]
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, version_num, model, allow_internet_access, template_ref,
+                   created_by, created_at
+            from agent_versions
+            where tenant_id = %s and agent_id = %s
+            order by version_num desc
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        version_rows = cur.fetchall()
+
+        cur.execute(
+            """
+            select id, status, trigger_reason, model, input_tokens, output_tokens,
+                   cost_usd, langfuse_trace_id, nodelet_count, completed_nodelet_count,
+                   started_at, finished_at, created_at
+            from agent_runs
+            where tenant_id = %s and agent_id = %s
+            order by created_at desc
+            limit 20
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        runs = cur.fetchall()
+
+        cur.execute(
+            """
+            select id, variant_key, external_session_id, status, duration_sec,
+                   metadata, created_at, ended_at
+            from agent_sessions
+            where tenant_id = %s and agent_id = %s
+            order by created_at desc
+            limit 20
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        sessions = cur.fetchall()
+
+    config = row["config"] or {}
+    read_only = row["slug"] == "agent-supervisor" or row["handler_ref"] == "specialist.agent_supervisor"
+    connector_type = _connector_type_for_version(
+        conn,
+        tenant_id=auth.tenant_id,
+        version=row,
+    )
+
+    summary_status = config.get("canvas_status")
+    if not summary_status and runs:
+        summary_status = runs[0]["status"]
+
+    active_sessions = sum(1 for s in sessions if s["status"] in ("pending", "active"))
+    access_payload = get_node_access_payload(
+        conn,
+        auth=auth,
+        department=row["department"],
+        agent_id=agent_id,
+    )
+
+    return {
+        "id": str(agent_id),
+        "node_type": "agent",
+        "slug": row["slug"],
+        "name": row["name"],
+        "description": row["description"],
+        "department": row["department"],
+        "kind": _kind_for_agent(row["executor_kind"]),
+        "executor_kind": row["executor_kind"],
+        "is_enabled": bool(row["is_enabled"]),
+        "effective_permission": effective,
+        "configure": {
+            "active_version_id": str(agent_version_id),
+            "version_num": row["version_num"],
+            "executor_kind": row["executor_kind"],
+            "model": row.get("model"),
+            "prompt": row.get("prompt"),
+            "allow_internet_access": bool(row.get("allow_internet_access", False)),
+            "template_ref": row.get("template_ref"),
+            "handler_ref": row.get("handler_ref"),
+            "connection_id": str(row["connection_id"]) if row.get("connection_id") else None,
+            "connector_type": connector_type,
+            "config": config,
+            "trigger_mode": row["trigger_mode"],
+            "debounce_seconds": row["debounce_seconds"],
+            "read_only": read_only,
+            "versions": [
+                {
+                    "id": str(v["id"]),
+                    "version_num": v["version_num"],
+                    "model": v.get("model"),
+                    "allow_internet_access": bool(v.get("allow_internet_access", False)),
+                    "template_ref": v.get("template_ref"),
+                    "created_by": v["created_by"],
+                    "created_at": _iso(v["created_at"]),
+                }
+                for v in version_rows
+            ],
+        },
+        "status": {
+            "summary_status": summary_status,
+            "active_nodelet_count": 0,
+            "active_session_count": active_sessions,
+            "runs": [
+                {
+                    "id": str(r["id"]),
+                    "status": r["status"],
+                    "trigger_reason": r["trigger_reason"],
+                    "model": r.get("model"),
+                    "input_tokens": int(r["input_tokens"]),
+                    "output_tokens": int(r["output_tokens"]),
+                    "cost_usd": str(r["cost_usd"]),
+                    "langfuse_trace_id": r.get("langfuse_trace_id"),
+                    "nodelet_count": int(r["nodelet_count"]),
+                    "completed_nodelet_count": int(r["completed_nodelet_count"]),
+                    "started_at": _iso(r.get("started_at")),
+                    "finished_at": _iso(r.get("finished_at")),
+                    "created_at": _iso(r["created_at"]),
+                }
+                for r in runs
+            ],
+            "sessions": [
+                {
+                    "id": str(s["id"]),
+                    "variant_key": s.get("variant_key"),
+                    "external_session_id": s.get("external_session_id"),
+                    "status": s["status"],
+                    "duration_sec": s.get("duration_sec"),
+                    "metadata": s.get("metadata") or {},
+                    "created_at": _iso(s["created_at"]),
+                    "ended_at": _iso(s.get("ended_at")),
+                }
+                for s in sessions
+            ],
+        },
+        "connections": _connection_endpoints(
+            conn, tenant_id=auth.tenant_id, version_id=version_id
+        ),
+        "flags": _agent_flags(conn, tenant_id=auth.tenant_id, agent_id=agent_id),
+        "access": {
+            "effective_permission": access_payload["effective_permission"],
+            "rules": access_payload["rules"],
+        },
+    }
+
+
+def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+    department = str(body["department"])
+    swimlane = resolve_swimlane_permissions(conn, auth=auth).get(department, "minimum")
+    if swimlane != "admin" and not auth.is_admin:
+        raise NodePermissionError(f"requires admin swimlane permission for {department}")
+
+    template_defaults: dict[str, Any] = {}
+    template_ref = body.get("template_ref")
+    if template_ref:
+        template = _load_template(conn, str(template_ref))
+        if not template:
+            raise NodeNotFoundError(f"template not found: {template_ref}")
+        template_defaults = {
+            "executor_kind": template["executor_kind"],
+            "model": template.get("default_model"),
+            "prompt": template.get("default_prompt"),
+            "allow_internet_access": bool(template.get("default_allow_internet_access", False)),
+            "config": template.get("default_config") or {},
+            "template_ref": template["slug"],
+        }
+
+    executor_kind = body.get("executor_kind") or template_defaults.get("executor_kind") or "llm"
+    agent_id = uuid7()
+    version_id = uuid7()
+
+    with conn.cursor() as cur:
+        try:
+            cur.execute(
+                """
+                insert into agents (
+                  id, tenant_id, slug, name, description, department, is_enabled
+                ) values (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    agent_id,
+                    auth.tenant_id,
+                    str(body["slug"]).strip(),
+                    str(body["name"]).strip(),
+                    str(body.get("description") or ""),
+                    department,
+                    bool(body.get("is_enabled", True)),
+                ),
+            )
+        except UniqueViolation as exc:
+            raise NodeConflictError(f"agent slug already exists: {body['slug']}") from exc
+
+        cur.execute(
+            """
+            insert into agent_versions (
+              id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
+              allow_internet_access, template_ref, handler_ref, connection_id,
+              config, trigger_mode, debounce_seconds, created_by
+            ) values (%s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                version_id,
+                auth.tenant_id,
+                agent_id,
+                executor_kind,
+                body.get("prompt", template_defaults.get("prompt")),
+                body.get("model", template_defaults.get("model")),
+                bool(
+                    body.get(
+                        "allow_internet_access",
+                        template_defaults.get("allow_internet_access", False),
+                    )
+                ),
+                body.get("template_ref", template_defaults.get("template_ref")),
+                body.get("handler_ref"),
+                body.get("connection_id"),
+                db.jsonb(body.get("config", template_defaults.get("config") or {})),
+                body.get("trigger_mode", "reactive"),
+                int(body.get("debounce_seconds", 60)),
+                auth.actor_id,
+            ),
+        )
+
+    _validate_and_write_agent_wiring(
+        conn,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        version_id=version_id,
+        inputs=body.get("inputs") or [],
+        outputs=body.get("outputs") or [],
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "update agents set active_version_id = %s, updated_at = now() where id = %s",
+            (version_id, agent_id),
+        )
+        if body.get("x") is not None and body.get("y") is not None:
+            cur.execute(
+                """
+                insert into graph_node_positions (
+                  tenant_id, layout_name, node_type, node_id, x, y
+                ) values (%s, 'default', 'agent', %s, %s, %s)
+                on conflict (tenant_id, layout_name, node_type, node_id)
+                do update set x = excluded.x, y = excluded.y, updated_at = now()
+                """,
+                (auth.tenant_id, agent_id, float(body["x"]), float(body["y"])),
+            )
+
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    return get_agent_detail(conn, auth=auth, agent_id=agent_id)
+
+
+def patch_agent(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id, department from agents where tenant_id = %s and id = %s for update",
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    needs_admin = "is_enabled" in body and body["is_enabled"] is not None
+    require_permission(effective, "admin" if needs_admin else "edit")
+
+    updates: list[str] = []
+    params: list[Any] = []
+    for field in ("name", "description", "department"):
+        if field in body and body[field] is not None:
+            updates.append(f"{field} = %s")
+            params.append(body[field])
+    if needs_admin:
+        updates.append("is_enabled = %s")
+        params.append(bool(body["is_enabled"]))
+    if updates:
+        updates.append("updated_at = now()")
+        params.extend([auth.tenant_id, agent_id])
+        with conn.cursor() as cur:
+            cur.execute(
+                f"update agents set {', '.join(updates)} where tenant_id = %s and id = %s",
+                params,
+            )
+
+    return get_agent_detail(conn, auth=auth, agent_id=agent_id)
+
+
+def delete_agent(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.id, a.department, a.active_version_id
+            from agents a
+            where a.tenant_id = %s and a.id = %s
+            for update
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "admin")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select distinct up_a.id as upstream_agent_id, up_a.active_version_id
+            from agents up_a
+            join agent_version_outputs avo on avo.agent_version_id = up_a.active_version_id
+            where up_a.tenant_id = %s
+              and avo.target_agent_id = %s
+              and up_a.active_version_id is not null
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        upstream_agents = cur.fetchall()
+
+    for upstream in upstream_agents:
+        _detach_upstream_target_agent(
+            conn,
+            tenant_id=auth.tenant_id,
+            upstream_agent_id=upstream["upstream_agent_id"],
+            active_version_id=upstream["active_version_id"],
+            target_agent_id=agent_id,
+            created_by=auth.actor_id,
+        )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            delete from agent_version_outputs
+            where tenant_id = %s and target_agent_id = %s
+              and agent_version_id not in (
+                select active_version_id from agents
+                where tenant_id = %s and active_version_id is not null
+              )
+            """,
+            (auth.tenant_id, agent_id, auth.tenant_id),
+        )
+
+        cur.execute(
+            """
+            update context_versions cv
+            set agent_version_id = null, run_id = null
+            where cv.tenant_id = %s
+              and (
+                cv.agent_version_id in (
+                  select id from agent_versions where tenant_id = %s and agent_id = %s
+                )
+                or cv.run_id in (
+                  select id from agent_runs where tenant_id = %s and agent_id = %s
+                )
+              )
+            """,
+            (
+                auth.tenant_id,
+                auth.tenant_id,
+                agent_id,
+                auth.tenant_id,
+                agent_id,
+            ),
+        )
+
+        cur.execute(
+            """
+            delete from graph_edge_routes
+            where tenant_id = %s and (source_node_id = %s or target_node_id = %s)
+            """,
+            (auth.tenant_id, agent_id, agent_id),
+        )
+        cur.execute(
+            "delete from graph_node_positions where tenant_id = %s and node_id = %s",
+            (auth.tenant_id, agent_id),
+        )
+        cur.execute(
+            "update agents set active_version_id = null, updated_at = now() where id = %s",
+            (agent_id,),
+        )
+        cur.execute(
+            "delete from agents where tenant_id = %s and id = %s",
+            (auth.tenant_id, agent_id),
+        )
+
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    return {"ok": True, "deleted_agent_id": str(agent_id)}
+
+
+def _detach_upstream_target_agent(
+    conn,
+    *,
+    tenant_id: UUID,
+    upstream_agent_id: UUID,
+    active_version_id: UUID,
+    target_agent_id: UUID,
+    created_by: str,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute("select * from agent_versions where id = %s", (active_version_id,))
+        source_version = cur.fetchone()
+        if not source_version:
+            return
+
+        version_num = _next_version_num(conn, tenant_id=tenant_id, agent_id=upstream_agent_id)
+        new_version_id = _insert_agent_version_from_row(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=upstream_agent_id,
+            version_num=version_num,
+            source=source_version,
+            created_by=created_by,
+        )
+
+        cur.execute(
+            """
+            select target_context_id, target_agent_id, slot_name
+            from agent_version_outputs
+            where agent_version_id = %s and target_agent_id is distinct from %s
+            """,
+            (active_version_id, target_agent_id),
+        )
+        kept_outputs = cur.fetchall()
+
+        cur.execute(
+            """
+            select source_context_id, slot_name, metadata_filter, read_mode, triggers_run
+            from agent_version_sources
+            where agent_version_id = %s
+            """,
+            (active_version_id,),
+        )
+        sources = cur.fetchall()
+
+        for src in sources:
+            cur.execute(
+                """
+                insert into agent_version_sources (
+                  id, tenant_id, agent_version_id, source_context_id, slot_name,
+                  metadata_filter, read_mode, triggers_run
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    uuid7(),
+                    tenant_id,
+                    new_version_id,
+                    src["source_context_id"],
+                    src["slot_name"],
+                    db.jsonb(src["metadata_filter"] or {}),
+                    src["read_mode"],
+                    src["triggers_run"],
+                ),
+            )
+
+        for out in kept_outputs:
+            cur.execute(
+                """
+                insert into agent_version_outputs (
+                  id, tenant_id, agent_version_id, target_context_id,
+                  target_agent_id, slot_name
+                ) values (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    uuid7(),
+                    tenant_id,
+                    new_version_id,
+                    out["target_context_id"],
+                    out["target_agent_id"],
+                    out["slot_name"],
+                ),
+            )
+
+        cur.execute(
+            "update agents set active_version_id = %s, updated_at = now() where id = %s",
+            (new_version_id, upstream_agent_id),
+        )
+
+
+def coedit_agent_draft(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.name, a.department, av.model, av.prompt, av.allow_internet_access
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "edit")
+
+    template = None
+    if body.get("template_slug"):
+        template = _load_template(conn, str(body["template_slug"]))
+
+    draft = get_llm_runtime().coedit_agent(
+        agent_name=agent["name"],
+        current_prompt=body.get("current_prompt") or agent.get("prompt") or "",
+        current_model=body.get("current_model") or agent.get("model") or "claude-sonnet-4-6",
+        current_allow_internet_access=bool(
+            body.get("current_allow_internet_access", agent.get("allow_internet_access", False))
+        ),
+        template=template,
+        instruction=body.get("instruction"),
+    )
+    return {"draft": draft}
+
+
+def list_agent_versions(conn, *, auth: AuthContext, agent_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id, department, active_version_id from agents where tenant_id = %s and id = %s",
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "view")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, version_num, executor_kind, model, allow_internet_access,
+                   template_ref, handler_ref, connection_id, trigger_mode,
+                   debounce_seconds, created_by, created_at
+            from agent_versions
+            where tenant_id = %s and agent_id = %s
+            order by version_num desc
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        rows = cur.fetchall()
+
+    active_id = agent["active_version_id"]
+    return [
+        {
+            "id": str(row["id"]),
+            "version_num": row["version_num"],
+            "is_active": row["id"] == active_id,
+            "executor_kind": row["executor_kind"],
+            "model": row.get("model"),
+            "allow_internet_access": bool(row.get("allow_internet_access", False)),
+            "template_ref": row.get("template_ref"),
+            "handler_ref": row.get("handler_ref"),
+            "connection_id": str(row["connection_id"]) if row.get("connection_id") else None,
+            "trigger_mode": row["trigger_mode"],
+            "debounce_seconds": row["debounce_seconds"],
+            "created_by": row["created_by"],
+            "created_at": _iso(row["created_at"]),
+        }
+        for row in rows
+    ]
+
+
+def create_agent_version(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.department, a.active_version_id,
+                   av.executor_kind, av.prompt, av.model, av.allow_internet_access,
+                   av.template_ref, av.handler_ref, av.connection_id, av.config,
+                   av.trigger_mode, av.debounce_seconds, av.max_wait_seconds, av.schedule_cron
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            for update of a
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "edit")
+
+    version_num = _next_version_num(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    overrides = {
+        k: body[k]
+        for k in (
+            "model",
+            "prompt",
+            "allow_internet_access",
+            "template_ref",
+            "connection_id",
+            "config",
+            "trigger_mode",
+            "debounce_seconds",
+        )
+        if k in body and body[k] is not None
+    }
+    new_version_id = _insert_agent_version_from_row(
+        conn,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        version_num=version_num,
+        source=row,
+        created_by=auth.actor_id,
+        overrides=overrides,
+    )
+    _clone_version_wiring(
+        conn,
+        tenant_id=auth.tenant_id,
+        source_version_id=row["active_version_id"],
+        dest_version_id=new_version_id,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "update agents set active_version_id = %s, updated_at = now() where id = %s",
+            (new_version_id, agent_id),
+        )
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    return {
+        "agent_id": str(agent_id),
+        "agent_version_id": str(new_version_id),
+        "version_num": version_num,
+    }
+
+
+def get_agent_version_detail(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+    version_id: UUID,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select department, active_version_id from agents where tenant_id = %s and id = %s",
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "view")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select * from agent_versions
+            where tenant_id = %s and agent_id = %s and id = %s
+            """,
+            (auth.tenant_id, agent_id, version_id),
+        )
+        version = cur.fetchone()
+        if not version:
+            raise NodeNotFoundError(f"agent version not found: {version_id}")
+
+    return {
+        "id": str(version["id"]),
+        "agent_id": str(agent_id),
+        "version_num": version["version_num"],
+        "is_active": version["id"] == agent["active_version_id"],
+        "executor_kind": version["executor_kind"],
+        "model": version.get("model"),
+        "prompt": version.get("prompt"),
+        "allow_internet_access": bool(version.get("allow_internet_access", False)),
+        "template_ref": version.get("template_ref"),
+        "handler_ref": version.get("handler_ref"),
+        "connection_id": str(version["connection_id"]) if version.get("connection_id") else None,
+        "config": version.get("config") or {},
+        "trigger_mode": version["trigger_mode"],
+        "debounce_seconds": version["debounce_seconds"],
+        "created_by": version["created_by"],
+        "created_at": _iso(version["created_at"]),
+        "connections": _connection_endpoints(
+            conn, tenant_id=auth.tenant_id, version_id=version_id
+        ),
+    }
+
+
+def revert_agent_version(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+    version_id: UUID,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select department from agents where tenant_id = %s and id = %s for update",
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "edit")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select * from agent_versions
+            where tenant_id = %s and agent_id = %s and id = %s
+            """,
+            (auth.tenant_id, agent_id, version_id),
+        )
+        source = cur.fetchone()
+        if not source:
+            raise NodeNotFoundError(f"agent version not found: {version_id}")
+
+    version_num = _next_version_num(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    new_version_id = _insert_agent_version_from_row(
+        conn,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        version_num=version_num,
+        source=source,
+        created_by=auth.actor_id,
+    )
+    _clone_version_wiring(
+        conn,
+        tenant_id=auth.tenant_id,
+        source_version_id=version_id,
+        dest_version_id=new_version_id,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "update agents set active_version_id = %s, updated_at = now() where id = %s",
+            (new_version_id, agent_id),
+        )
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    return {
+        "agent_id": str(agent_id),
+        "agent_version_id": str(new_version_id),
+        "reverted_to_version_id": str(version_id),
+        "version_num": version_num,
+    }
+
+
+def get_agent_connections(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select department, active_version_id from agents where tenant_id = %s and id = %s",
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+        if not agent or not agent["active_version_id"]:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "view")
+    return _connection_endpoints(
+        conn, tenant_id=auth.tenant_id, version_id=agent["active_version_id"]
+    )
+
+
+def put_agent_connections(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.department, a.active_version_id,
+                   av.executor_kind, av.prompt, av.model, av.allow_internet_access,
+                   av.template_ref, av.handler_ref, av.connection_id, av.config,
+                   av.trigger_mode, av.debounce_seconds, av.max_wait_seconds, av.schedule_cron
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            for update of a
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "edit")
+
+    version_num = _next_version_num(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    new_version_id = _insert_agent_version_from_row(
+        conn,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        version_num=version_num,
+        source=row,
+        created_by=auth.actor_id,
+    )
+    _validate_and_write_agent_wiring(
+        conn,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        version_id=new_version_id,
+        inputs=inputs,
+        outputs=outputs,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "update agents set active_version_id = %s, updated_at = now() where id = %s",
+            (new_version_id, agent_id),
+        )
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+
+    wired_inputs = [
+        {
+            "source_context_id": str(item["source_context_id"]),
+            "slot_name": item.get("slot_name"),
+            "read_mode": item.get("read_mode") or "full_doc",
+            "triggers_run": bool(item.get("triggers_run", True)),
+        }
+        for item in inputs
+    ]
+    wired_outputs = [
+        {
+            "target_context_id": str(item["target_context_id"])
+            if item.get("target_context_id")
+            else None,
+            "target_agent_id": str(item["target_agent_id"])
+            if item.get("target_agent_id")
+            else None,
+            "slot_name": item.get("slot_name"),
+        }
+        for item in outputs
+    ]
+    return {
+        "agent_id": str(agent_id),
+        "active_version_id": str(new_version_id),
+        "version_num": version_num,
+        "inputs": wired_inputs,
+        "outputs": wired_outputs,
+    }
+
+
+def _kind_for_executor(executor_kind: str) -> str:
+    return _kind_for_agent(executor_kind)
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug or "item"
+
+
+def _slot_name_from_path(path: str) -> str:
+    return path.split("/")[-1].replace("-", "_")
+
+
+def _normalize_agent_id_list(items: list[Any]) -> list[UUID]:
+    normalized: list[UUID] = []
+    for item in items:
+        if isinstance(item, dict):
+            raw = item.get("agent_id") or item.get("node_id")
+        else:
+            raw = item
+        if raw is None:
+            raise NodeValidationError("agent id entry is missing agent_id / node_id")
+        normalized.append(UUID(str(raw)))
+    return normalized
+
+
+def _context_department(conn, *, tenant_id: UUID, context_id: UUID) -> str:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select department from contexts where tenant_id = %s and id = %s",
+            (tenant_id, context_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise NodeNotFoundError(f"context not found: {context_id}")
+    return row["department"]
+
+
+def _fetch_context_row(
+    conn,
+    *,
+    tenant_id: UUID,
+    context_id: UUID,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select *
+            from contexts
+            where tenant_id = %s and id = %s and not is_archived
+            """,
+            (tenant_id, context_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise NodeNotFoundError(f"context not found: {context_id}")
+    return row
+
+
+def _context_flags(conn, *, tenant_id: UUID, context_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select * from node_flags
+            where tenant_id = %s and context_id = %s
+            order by addressed asc, created_at desc
+            """,
+            (tenant_id, context_id),
+        )
+        rows = cur.fetchall()
+    return [_serialize_flag(row) for row in rows]
+
+
+def _context_scope_ids(
+    conn,
+    *,
+    tenant_id: UUID,
+    row: dict[str, Any],
+) -> list[UUID]:
+    if row["node_kind"] != "collection":
+        return [row["id"]]
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from contexts
+            where tenant_id = %s and parent_context_id = %s and not is_archived
+            """,
+            (tenant_id, row["id"]),
+        )
+        child_ids = [child["id"] for child in cur.fetchall()]
+    return [row["id"], *child_ids]
+
+
+def _read_context_blob_properties_markdown(
+    conn,
+    *,
+    tenant_id: UUID,
+    blob_sha256: str,
+    fallback_metadata: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str]:
+    raw = blobs.get_blob_bytes(tenant_id=tenant_id, sha256=blob_sha256).decode("utf-8")
+    return commit.parse_properties_markdown(raw, fallback_metadata)
+
+
+def _commit_context_document(
+    conn,
+    *,
+    tenant_id: UUID,
+    context_id: UUID,
+    **kwargs: Any,
+) -> UUID:
+    try:
+        return commit.commit_document(
+            conn,
+            tenant_id=tenant_id,
+            context_id=context_id,
+            **kwargs,
+        )
+    except ValueError as exc:
+        if commit.APPEND_ONLY_IMMUTABLE_MSG in str(exc):
+            raise NodeConflictError(
+                "append_only collection items are immutable after creation",
+            ) from exc
+        raise
+
+
+def _agent_context_wiring_state(
+    conn,
+    *,
+    tenant_id: UUID,
+    active_version_id: UUID,
+    context_id: UUID,
+) -> tuple[bool, bool]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select 1 from agent_version_outputs
+            where tenant_id = %s and agent_version_id = %s and target_context_id = %s
+            """,
+            (tenant_id, active_version_id, context_id),
+        )
+        writes = cur.fetchone() is not None
+        cur.execute(
+            """
+            select 1 from agent_version_sources
+            where tenant_id = %s and agent_version_id = %s and source_context_id = %s
+            """,
+            (tenant_id, active_version_id, context_id),
+        )
+        reads = cur.fetchone() is not None
+    return writes, reads
+
+
+def _mint_agent_version_context_membership(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    context_id: UUID,
+    context_path: str,
+    should_write: bool,
+    should_read: bool,
+    created_by: str,
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.active_version_id, av.executor_kind, av.prompt, av.model,
+                   av.allow_internet_access, av.template_ref, av.handler_ref,
+                   av.connection_id, av.config, av.trigger_mode, av.debounce_seconds,
+                   av.max_wait_seconds, av.schedule_cron
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            for update of a
+            """,
+            (tenant_id, agent_id),
+        )
+        row = cur.fetchone()
+    if not row or not row["active_version_id"]:
+        return False
+
+    active_version_id = row["active_version_id"]
+    writes, reads = _agent_context_wiring_state(
+        conn,
+        tenant_id=tenant_id,
+        active_version_id=active_version_id,
+        context_id=context_id,
+    )
+    if writes == should_write and reads == should_read:
+        return False
+
+    version_num = _next_version_num(conn, tenant_id=tenant_id, agent_id=agent_id)
+    new_version_id = _insert_agent_version_from_row(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        version_num=version_num,
+        source=row,
+        created_by=created_by,
+    )
+
+    slot_name = _slot_name_from_path(context_path)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select source_context_id, slot_name, metadata_filter, read_mode, triggers_run
+            from agent_version_sources
+            where agent_version_id = %s
+            """,
+            (active_version_id,),
+        )
+        sources = cur.fetchall()
+        cur.execute(
+            """
+            select target_context_id, target_agent_id, slot_name
+            from agent_version_outputs
+            where agent_version_id = %s
+            """,
+            (active_version_id,),
+        )
+        outputs = cur.fetchall()
+
+    new_sources: list[dict[str, Any]] = []
+    for src in sources:
+        if src["source_context_id"] == context_id:
+            if should_read:
+                new_sources.append(
+                    {
+                        "source_context_id": src["source_context_id"],
+                        "slot_name": src["slot_name"],
+                        "metadata_filter": src["metadata_filter"] or {},
+                        "read_mode": src["read_mode"],
+                        "triggers_run": src["triggers_run"],
+                    }
+                )
+            continue
+        new_sources.append(
+            {
+                "source_context_id": src["source_context_id"],
+                "slot_name": src["slot_name"],
+                "metadata_filter": src["metadata_filter"] or {},
+                "read_mode": src["read_mode"],
+                "triggers_run": src["triggers_run"],
+            }
+        )
+    if should_read and not any(
+        item["source_context_id"] == context_id for item in new_sources
+    ):
+        new_sources.append(
+            {
+                "source_context_id": context_id,
+                "slot_name": slot_name,
+                "metadata_filter": {},
+                "read_mode": "full_doc",
+                "triggers_run": True,
+            }
+        )
+
+    new_outputs: list[dict[str, Any]] = []
+    for out in outputs:
+        if out["target_context_id"] == context_id:
+            if should_write:
+                new_outputs.append(
+                    {
+                        "target_context_id": out["target_context_id"],
+                        "target_agent_id": out["target_agent_id"],
+                        "slot_name": out["slot_name"],
+                    }
+                )
+            continue
+        new_outputs.append(
+            {
+                "target_context_id": out["target_context_id"],
+                "target_agent_id": out["target_agent_id"],
+                "slot_name": out["slot_name"],
+            }
+        )
+    if should_write and not any(
+        item.get("target_context_id") == context_id for item in new_outputs
+    ):
+        new_outputs.append(
+            {
+                "target_context_id": context_id,
+                "target_agent_id": None,
+                "slot_name": slot_name,
+            }
+        )
+
+    _validate_and_write_agent_wiring(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        version_id=new_version_id,
+        inputs=new_sources,
+        outputs=new_outputs,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "update agents set active_version_id = %s, updated_at = now() where id = %s",
+            (new_version_id, agent_id),
+        )
+    return True
+
+
+def _agents_linked_to_context(
+    conn,
+    *,
+    tenant_id: UUID,
+    context_id: UUID,
+) -> set[UUID]:
+    linked: set[UUID] = set()
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select distinct a.id
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            join agent_version_outputs avo on avo.agent_version_id = av.id
+            where a.tenant_id = %s and avo.target_context_id = %s
+            """,
+            (tenant_id, context_id),
+        )
+        linked.update(row["id"] for row in cur.fetchall())
+        cur.execute(
+            """
+            select distinct a.id
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            join agent_version_sources avs on avs.agent_version_id = av.id
+            where a.tenant_id = %s and avs.source_context_id = %s
+            """,
+            (tenant_id, context_id),
+        )
+        linked.update(row["id"] for row in cur.fetchall())
+    return linked
+
+
+def get_context_connections(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "view")
+
+    inputs: list[dict[str, Any]] = []
+    outputs: list[dict[str, Any]] = []
+    if row["node_kind"] != "guidance":
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select a.id, a.name, a.department, av.executor_kind, avo.slot_name
+                from agents a
+                join agent_versions av on av.id = a.active_version_id
+                join agent_version_outputs avo on avo.agent_version_id = av.id
+                where a.tenant_id = %s
+                  and avo.target_context_id = %s
+                order by a.name
+                """,
+                (auth.tenant_id, context_id),
+            )
+            for agent_row in cur.fetchall():
+                inputs.append(
+                    {
+                        "node_id": str(agent_row["id"]),
+                        "node_type": "agent",
+                        "kind": _kind_for_executor(agent_row["executor_kind"]),
+                        "title": agent_row["name"],
+                        "department": agent_row["department"],
+                        "slot_name": agent_row["slot_name"],
+                    }
+                )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.id, a.name, a.department, av.executor_kind,
+                   avs.slot_name, avs.read_mode, avs.triggers_run
+            from agents a
+            join agent_versions av on av.id = a.active_version_id
+            join agent_version_sources avs on avs.agent_version_id = av.id
+            where a.tenant_id = %s and avs.source_context_id = %s
+            order by a.name
+            """,
+            (auth.tenant_id, context_id),
+        )
+        for agent_row in cur.fetchall():
+            outputs.append(
+                {
+                    "node_id": str(agent_row["id"]),
+                    "node_type": "agent",
+                    "kind": _kind_for_executor(agent_row["executor_kind"]),
+                    "title": agent_row["name"],
+                    "department": agent_row["department"],
+                    "slot_name": agent_row["slot_name"],
+                    "read_mode": agent_row["read_mode"],
+                    "triggers_run": bool(agent_row["triggers_run"]),
+                }
+            )
+
+    return {"inputs": inputs, "outputs": outputs}
+
+
+def put_context_connections(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+    input_agent_ids: list[Any],
+    output_agent_ids: list[Any],
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "edit")
+
+    desired_writers = set(_normalize_agent_id_list(input_agent_ids))
+    desired_readers = set(_normalize_agent_id_list(output_agent_ids))
+
+    if row["node_kind"] == "guidance" and desired_writers:
+        raise NodeValidationError("guidance contexts cannot have agent writers")
+    if row["node_kind"] == "document" and len(desired_writers) > 1:
+        raise NodeConflictError("document contexts allow at most one writer agent")
+
+    for agent_id in desired_writers | desired_readers:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select id from agents where tenant_id = %s and id = %s",
+                (auth.tenant_id, agent_id),
+            )
+            if not cur.fetchone():
+                raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    affected = (
+        _agents_linked_to_context(
+            conn, tenant_id=auth.tenant_id, context_id=context_id
+        )
+        | desired_writers
+        | desired_readers
+    )
+    for agent_id in affected:
+        _mint_agent_version_context_membership(
+            conn,
+            tenant_id=auth.tenant_id,
+            agent_id=agent_id,
+            context_id=context_id,
+            context_path=row["path"],
+            should_write=agent_id in desired_writers,
+            should_read=agent_id in desired_readers,
+            created_by=auth.actor_id,
+        )
+
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    return get_context_connections(conn, auth=auth, context_id=context_id)
+
+
+def get_context_detail(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "view")
+
+    scope_ids = _context_scope_ids(conn, tenant_id=auth.tenant_id, row=row)
+    properties: dict[str, Any] = {}
+    markdown = ""
+    current_version_id = row.get("current_version_id")
+    version_num: int | None = None
+    version_rows: list[dict[str, Any]] = []
+    children: list[dict[str, Any]] = []
+
+    if row["node_kind"] == "collection":
+        properties = dict(row["metadata"] or {})
+        children = list_collection_children(
+            conn, auth=auth, collection_id=context_id
+        )
+    else:
+        fallback_metadata = dict(row["metadata"] or {})
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select id, version_num, blob_sha256, actor_type, actor_id,
+                       change_summary, reviewed_at, created_at
+                from context_versions
+                where tenant_id = %s and context_id = %s
+                order by version_num desc
+                """,
+                (auth.tenant_id, context_id),
+            )
+            version_rows = cur.fetchall()
+        if current_version_id:
+            current = next(
+                (v for v in version_rows if v["id"] == current_version_id),
+                None,
+            )
+            if current:
+                version_num = int(current["version_num"])
+                properties, markdown = _read_context_blob_properties_markdown(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    blob_sha256=current["blob_sha256"],
+                    fallback_metadata=fallback_metadata,
+                )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select count(*)::int as n from contexts
+            where tenant_id = %s and parent_context_id = %s and not is_archived
+            """,
+            (auth.tenant_id, context_id),
+        )
+        child_count = int(cur.fetchone()["n"])
+
+        cur.execute(
+            """
+            select count(*)::int as n
+            from context_versions cv
+            join contexts c on c.id = cv.context_id and c.tenant_id = cv.tenant_id
+            where cv.tenant_id = %s
+              and cv.context_id = any(%s)
+              and cv.actor_type = 'agent'
+              and cv.reviewed_at is null
+            """,
+            (auth.tenant_id, scope_ids),
+        )
+        unreviewed_count = int(cur.fetchone()["n"])
+
+        cur.execute(
+            """
+            select cv.id as version_id, cv.context_id, c.title, cv.version_num,
+                   cv.actor_type, cv.actor_id, cv.change_summary, cv.created_at
+            from context_versions cv
+            join contexts c on c.id = cv.context_id and c.tenant_id = cv.tenant_id
+            where cv.tenant_id = %s and cv.context_id = any(%s)
+            order by cv.created_at desc
+            limit 20
+            """,
+            (auth.tenant_id, scope_ids),
+        )
+        activity_rows = cur.fetchall()
+
+        cur.execute(
+            """
+            select count(*)::int as n, max(updated_at) as last_updated_at
+            from contexts
+            where tenant_id = %s and id = any(%s)
+            """,
+            (auth.tenant_id, scope_ids),
+        )
+        counts = cur.fetchone()
+        cur.execute(
+            """
+            select count(*)::int as n
+            from context_versions
+            where tenant_id = %s and context_id = any(%s)
+            """,
+            (auth.tenant_id, scope_ids),
+        )
+        version_count = int(cur.fetchone()["n"])
+
+    access_payload = get_node_access_payload(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+
+    return {
+        "id": str(context_id),
+        "node_type": "context",
+        "parent_context_id": str(row["parent_context_id"])
+        if row.get("parent_context_id")
+        else None,
+        "node_kind": row["node_kind"],
+        "collection_mode": row.get("collection_mode"),
+        "path": row["path"],
+        "title": row["title"],
+        "description": row.get("description") or "",
+        "department": row["department"],
+        "is_enabled": bool(row.get("is_enabled", True)),
+        "index_for_retrieval": bool(row.get("index_for_retrieval", False)),
+        "schema_ref": row.get("schema_ref"),
+        "effective_permission": effective,
+        "configure": {
+            "properties": properties,
+            "markdown": markdown,
+            "current_version_id": str(current_version_id) if current_version_id else None,
+            "version_num": version_num,
+            "versions": [
+                {
+                    "id": str(v["id"]),
+                    "version_num": v["version_num"],
+                    "actor_type": v["actor_type"],
+                    "actor_id": v["actor_id"],
+                    "change_summary": v["change_summary"],
+                    "reviewed_at": _iso(v.get("reviewed_at")),
+                    "created_at": _iso(v["created_at"]),
+                }
+                for v in version_rows
+            ],
+            "children": children,
+        },
+        "status": {
+            "last_updated_at": _iso(counts["last_updated_at"]),
+            "version_count": version_count,
+            "child_count": child_count,
+            "unreviewed_count": unreviewed_count,
+            "recent_activity": [
+                {
+                    "version_id": str(act["version_id"]),
+                    "context_id": str(act["context_id"]),
+                    "title": act["title"],
+                    "version_num": act["version_num"],
+                    "actor_type": act["actor_type"],
+                    "actor_id": act["actor_id"],
+                    "change_summary": act["change_summary"],
+                    "created_at": _iso(act["created_at"]),
+                }
+                for act in activity_rows
+            ],
+        },
+        "connections": get_context_connections(conn, auth=auth, context_id=context_id),
+        "flags": _context_flags(conn, tenant_id=auth.tenant_id, context_id=context_id),
+        "access": {
+            "effective_permission": access_payload["effective_permission"],
+            "rules": access_payload["rules"],
+        },
+    }
+
+
+def create_context(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+    title = str(body["title"])
+    path = str(body["path"])
+    department = str(body["department"])
+    node_kind = str(body["node_kind"])
+    if node_kind not in ("document", "collection", "guidance"):
+        raise NodeValidationError("node_kind must be document, collection, or guidance")
+    if department not in SWIMLANE_DEPARTMENTS:
+        raise NodeValidationError(f"invalid department: {department}")
+
+    collection_mode = body.get("collection_mode")
+    if node_kind == "collection":
+        if collection_mode not in ("append_only", "keyed"):
+            raise NodeValidationError("collection_mode is required for collection contexts")
+    elif collection_mode is not None:
+        raise NodeValidationError("collection_mode must be null for document and guidance")
+
+    effective = resolve_node_permission(conn, auth=auth, department=department)
+    require_permission(effective, "admin")
+
+    properties = body.get("properties") or {}
+    context_id = uuid7()
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into contexts (
+              id, tenant_id, parent_context_id, node_kind, path, title, description,
+              department, collection_mode, schema_ref, index_for_retrieval, is_enabled,
+              metadata
+            ) values (%s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                context_id,
+                auth.tenant_id,
+                node_kind,
+                path,
+                title,
+                body.get("description") or "",
+                department,
+                collection_mode,
+                body.get("schema_ref"),
+                bool(body.get("index_for_retrieval", False)),
+                bool(body.get("is_enabled", True)),
+                db.jsonb(properties),
+            ),
+        )
+        if body.get("x") is not None and body.get("y") is not None:
+            cur.execute(
+                """
+                insert into graph_node_positions (
+                  tenant_id, layout_name, node_type, node_id, x, y
+                ) values (%s, 'default', 'context', %s, %s, %s)
+                on conflict (tenant_id, layout_name, node_type, node_id)
+                do update set x = excluded.x, y = excluded.y, updated_at = now()
+                """,
+                (
+                    auth.tenant_id,
+                    context_id,
+                    float(body["x"]),
+                    float(body["y"]),
+                ),
+            )
+
+    if node_kind in ("document", "guidance"):
+        markdown = body.get("markdown") or f"# {title}\n"
+        _commit_context_document(
+            conn,
+            tenant_id=auth.tenant_id,
+            context_id=context_id,
+            markdown=markdown,
+            properties=properties,
+            replace_metadata=True,
+            actor_type="human",
+            actor_id=auth.actor_id,
+            change_summary=body.get("change_summary") or "Initial version",
+        )
+
+    if body.get("input_agent_ids") or body.get("output_agent_ids"):
+        put_context_connections(
+            conn,
+            auth=auth,
+            context_id=context_id,
+            input_agent_ids=body.get("input_agent_ids") or [],
+            output_agent_ids=body.get("output_agent_ids") or [],
+        )
+
+    return get_context_detail(conn, auth=auth, context_id=context_id)
+
+
+def patch_context(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    needs_admin = any(
+        key in body and body[key] is not None for key in ("is_enabled", "department")
+    )
+    require_permission(effective, "admin" if needs_admin else "edit")
+
+    updates: list[str] = []
+    params: list[Any] = []
+    for field in (
+        "title",
+        "description",
+        "department",
+        "index_for_retrieval",
+        "schema_ref",
+    ):
+        if field in body and body[field] is not None:
+            updates.append(f"{field} = %s")
+            params.append(body[field])
+    if "is_enabled" in body and body["is_enabled"] is not None:
+        updates.append("is_enabled = %s")
+        params.append(bool(body["is_enabled"]))
+    if updates:
+        updates.append("updated_at = now()")
+        params.extend([auth.tenant_id, context_id])
+        with conn.cursor() as cur:
+            cur.execute(
+                f"update contexts set {', '.join(updates)} where tenant_id = %s and id = %s",
+                params,
+            )
+
+    if row["node_kind"] == "collection":
+        if "properties" in body and body["properties"] is not None:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    update contexts
+                    set metadata = %s::jsonb, updated_at = now()
+                    where tenant_id = %s and id = %s
+                    """,
+                    (db.jsonb(body["properties"]), auth.tenant_id, context_id),
+                )
+    elif "properties" in body or "markdown" in body:
+        cur_props = dict(row["metadata"] or {})
+        cur_md = ""
+        if row.get("current_version_id") and (
+            "properties" not in body or "markdown" not in body
+        ):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select blob_sha256 from context_versions where id = %s",
+                    (row["current_version_id"],),
+                )
+                version_row = cur.fetchone()
+            if version_row:
+                cur_props, cur_md = _read_context_blob_properties_markdown(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    blob_sha256=version_row["blob_sha256"],
+                    fallback_metadata=cur_props,
+                )
+        properties = body["properties"] if "properties" in body else cur_props
+        markdown = body["markdown"] if "markdown" in body else cur_md
+        _commit_context_document(
+            conn,
+            tenant_id=auth.tenant_id,
+            context_id=context_id,
+            markdown=str(markdown),
+            properties=properties,
+            actor_type="human",
+            actor_id=auth.actor_id,
+            change_summary=body.get("change_summary") or "",
+        )
+
+    return get_context_detail(conn, auth=auth, context_id=context_id)
+
+
+def delete_context(conn, *, auth: AuthContext, context_id: UUID) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, department, path, node_kind
+            from contexts
+            where tenant_id = %s and id = %s and not is_archived
+            for update
+            """,
+            (auth.tenant_id, context_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise NodeNotFoundError(f"context not found: {context_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "admin")
+
+    for agent_id in _agents_linked_to_context(
+        conn, tenant_id=auth.tenant_id, context_id=context_id
+    ):
+        _mint_agent_version_context_membership(
+            conn,
+            tenant_id=auth.tenant_id,
+            agent_id=agent_id,
+            context_id=context_id,
+            context_path=row["path"],
+            should_write=False,
+            should_read=False,
+            created_by=auth.actor_id,
+        )
+
+    recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update contexts
+            set is_archived = true, is_enabled = false, updated_at = now()
+            where tenant_id = %s and (id = %s or parent_context_id = %s)
+            """,
+            (auth.tenant_id, context_id, context_id),
+        )
+        cur.execute(
+            """
+            delete from graph_edge_routes
+            where tenant_id = %s and (source_node_id = %s or target_node_id = %s)
+            """,
+            (auth.tenant_id, context_id, context_id),
+        )
+        cur.execute(
+            "delete from graph_node_positions where tenant_id = %s and node_id = %s",
+            (auth.tenant_id, context_id),
+        )
+
+    return {"ok": True, "deleted_context_id": str(context_id)}
+
+
+def list_context_versions(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+) -> list[dict[str, Any]]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "view")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, version_num, parent_version_id, reverted_to_version_id, blob_sha256,
+                   actor_type, actor_id, agent_version_id, run_id, change_summary,
+                   reviewed_at, reviewed_by, created_at
+            from context_versions
+            where tenant_id = %s and context_id = %s
+            order by version_num desc
+            """,
+            (auth.tenant_id, context_id),
+        )
+        rows = cur.fetchall()
+
+    current_version_id = row.get("current_version_id")
+    return [
+        {
+            "id": str(v["id"]),
+            "version_num": v["version_num"],
+            "is_current": v["id"] == current_version_id,
+            "parent_version_id": str(v["parent_version_id"])
+            if v.get("parent_version_id")
+            else None,
+            "reverted_to_version_id": str(v["reverted_to_version_id"])
+            if v.get("reverted_to_version_id")
+            else None,
+            "blob_sha256": v["blob_sha256"],
+            "actor_type": v["actor_type"],
+            "actor_id": v["actor_id"],
+            "agent_version_id": str(v["agent_version_id"])
+            if v.get("agent_version_id")
+            else None,
+            "run_id": str(v["run_id"]) if v.get("run_id") else None,
+            "change_summary": v["change_summary"],
+            "reviewed_at": _iso(v.get("reviewed_at")),
+            "reviewed_by": v.get("reviewed_by"),
+            "created_at": _iso(v["created_at"]),
+        }
+        for v in rows
+    ]
+
+
+def create_context_version(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "edit")
+
+    if row["node_kind"] == "collection":
+        raise NodeValidationError("collection containers do not have versions")
+
+    version_id = _commit_context_document(
+        conn,
+        tenant_id=auth.tenant_id,
+        context_id=context_id,
+        markdown=str(body.get("markdown") or ""),
+        properties=body.get("properties"),
+        actor_type=str(body.get("actor_type") or "human"),
+        actor_id=str(body.get("actor_id") or auth.actor_id),
+        change_summary=str(body.get("change_summary") or ""),
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "select version_num from context_versions where id = %s",
+            (version_id,),
+        )
+        version_num = int(cur.fetchone()["version_num"])
+
+    return {
+        "context_id": str(context_id),
+        "context_version_id": str(version_id),
+        "version_num": version_num,
+    }
+
+
+def get_context_version_detail(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+    version_id: UUID,
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "view")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select *
+            from context_versions
+            where tenant_id = %s and context_id = %s and id = %s
+            """,
+            (auth.tenant_id, context_id, version_id),
+        )
+        version = cur.fetchone()
+    if not version:
+        raise NodeNotFoundError(f"context version not found: {version_id}")
+
+    properties, markdown = _read_context_blob_properties_markdown(
+        conn,
+        tenant_id=auth.tenant_id,
+        blob_sha256=version["blob_sha256"],
+        fallback_metadata=dict(row["metadata"] or {}),
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select vs.source_version_id, cv.context_id, c.path, c.title, cv.version_num
+            from version_sources vs
+            join context_versions cv on cv.id = vs.source_version_id
+            join contexts c on c.id = cv.context_id and c.tenant_id = cv.tenant_id
+            where vs.tenant_id = %s and vs.context_version_id = %s
+            order by c.path
+            """,
+            (auth.tenant_id, version_id),
+        )
+        source_rows = cur.fetchall()
+        cur.execute(
+            """
+            select id, source_version_id, source_chunk_id, quote, note, created_at
+            from version_citations
+            where tenant_id = %s and context_version_id = %s
+            order by created_at
+            """,
+            (auth.tenant_id, version_id),
+        )
+        citation_rows = cur.fetchall()
+
+    current_version_id = row.get("current_version_id")
+    return {
+        "id": str(version["id"]),
+        "context_id": str(context_id),
+        "version_num": version["version_num"],
+        "is_current": version["id"] == current_version_id,
+        "parent_version_id": str(version["parent_version_id"])
+        if version.get("parent_version_id")
+        else None,
+        "reverted_to_version_id": str(version["reverted_to_version_id"])
+        if version.get("reverted_to_version_id")
+        else None,
+        "actor_type": version["actor_type"],
+        "actor_id": version["actor_id"],
+        "agent_version_id": str(version["agent_version_id"])
+        if version.get("agent_version_id")
+        else None,
+        "run_id": str(version["run_id"]) if version.get("run_id") else None,
+        "change_summary": version["change_summary"],
+        "reviewed_at": _iso(version.get("reviewed_at")),
+        "reviewed_by": version.get("reviewed_by"),
+        "created_at": _iso(version["created_at"]),
+        "properties": properties,
+        "markdown": markdown,
+        "sources": [
+            {
+                "source_version_id": str(src["source_version_id"]),
+                "context_id": str(src["context_id"]),
+                "path": src["path"],
+                "title": src["title"],
+                "version_num": src["version_num"],
+            }
+            for src in source_rows
+        ],
+        "citations": [
+            {
+                "id": str(cite["id"]),
+                "source_version_id": str(cite["source_version_id"]),
+                "source_chunk_id": str(cite["source_chunk_id"])
+                if cite.get("source_chunk_id")
+                else None,
+                "quote": cite.get("quote"),
+                "note": cite.get("note"),
+                "created_at": _iso(cite["created_at"]),
+            }
+            for cite in citation_rows
+        ],
+    }
+
+
+def revert_context_version(
+    conn,
+    *,
+    auth: AuthContext,
+    context_id: UUID,
+    version_id: UUID,
+) -> dict[str, Any]:
+    row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=row["department"],
+        context_id=context_id,
+    )
+    require_permission(effective, "edit")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select version_num, blob_sha256
+            from context_versions
+            where tenant_id = %s and context_id = %s and id = %s
+            """,
+            (auth.tenant_id, context_id, version_id),
+        )
+        target = cur.fetchone()
+    if not target:
+        raise NodeNotFoundError(f"context version not found: {version_id}")
+
+    properties, markdown = _read_context_blob_properties_markdown(
+        conn,
+        tenant_id=auth.tenant_id,
+        blob_sha256=target["blob_sha256"],
+        fallback_metadata=dict(row["metadata"] or {}),
+    )
+    new_version_id = _commit_context_document(
+        conn,
+        tenant_id=auth.tenant_id,
+        context_id=context_id,
+        markdown=markdown,
+        properties=properties,
+        replace_metadata=True,
+        reverted_to_version_id=version_id,
+        change_summary=f"Reverted to version {target['version_num']}",
+        actor_type="human",
+        actor_id=auth.actor_id,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "select version_num from context_versions where id = %s",
+            (new_version_id,),
+        )
+        new_version_num = int(cur.fetchone()["version_num"])
+
+    return {
+        "context_id": str(context_id),
+        "context_version_id": str(new_version_id),
+        "reverted_to_version_id": str(version_id),
+        "version_num": new_version_num,
+    }
+
+
+def list_collection_children(
+    conn,
+    *,
+    auth: AuthContext,
+    collection_id: UUID,
+) -> list[dict[str, Any]]:
+    collection = _fetch_context_row(
+        conn, tenant_id=auth.tenant_id, context_id=collection_id
+    )
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=collection["department"],
+        context_id=collection_id,
+    )
+    require_permission(effective, "view")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, path, title, description, metadata, schema_ref,
+                   current_version_id, created_at, updated_at
+            from contexts
+            where tenant_id = %s and parent_context_id = %s and not is_archived
+            order by updated_at desc, created_at desc
+            """,
+            (auth.tenant_id, collection_id),
+        )
+        rows = cur.fetchall()
+
+    return [
+        {
+            "id": str(child["id"]),
+            "path": child["path"],
+            "title": child["title"],
+            "description": child.get("description") or "",
+            "properties": dict(child["metadata"] or {}),
+            "metadata": dict(child["metadata"] or {}),
+            "schema_ref": child.get("schema_ref"),
+            "current_version_id": str(child["current_version_id"])
+            if child.get("current_version_id")
+            else None,
+            "created_at": _iso(child["created_at"]),
+            "updated_at": _iso(child["updated_at"]),
+        }
+        for child in rows
+    ]
+
+
+def upsert_collection_child(
+    conn,
+    *,
+    auth: AuthContext,
+    collection_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    collection = _fetch_context_row(
+        conn, tenant_id=auth.tenant_id, context_id=collection_id
+    )
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=collection["department"],
+        context_id=collection_id,
+    )
+    require_permission(effective, "edit")
+    if collection["node_kind"] != "collection":
+        raise NodeValidationError("parent context must be a collection")
+
+    explicit_path = body.get("path")
+    key = body.get("key") or body.get("slug")
+    if not key and not explicit_path:
+        key = _slugify(str(body.get("title") or "item"))
+    elif not key and explicit_path:
+        key = explicit_path.rstrip("/").split("/")[-1]
+
+    child_path = explicit_path or f"{collection['path'].rstrip('/')}/{key}"
+    title = str(body.get("title") or key.replace("-", " ").title())
+    properties = body.get("properties")
+    markdown = str(body.get("markdown") or f"# {title}\n")
+    change_summary = str(body.get("change_summary") or "Initial version")
+
+    if collection["collection_mode"] == "append_only":
+        with conn.cursor() as cur:
+            cur.execute(
+                "select id from contexts where tenant_id = %s and path = %s",
+                (auth.tenant_id, child_path),
+            )
+            existing = cur.fetchone()
+        if existing:
+            if body.get("key") or body.get("slug") or body.get("path"):
+                raise NodeConflictError(
+                    "append_only collection cannot overwrite existing item key",
+                )
+            child_path = f"{collection['path'].rstrip('/')}/{key}-{str(uuid7())[:8]}"
+        child_id, _ = commit.create_collection_child_document(
+            conn,
+            tenant_id=auth.tenant_id,
+            parent_collection_id=collection_id,
+            path=child_path,
+            title=title,
+            description=str(body.get("description") or ""),
+            markdown=markdown,
+            properties=properties,
+            actor_type="human",
+            actor_id=auth.actor_id,
+            change_summary=change_summary,
+            schema_ref=body.get("schema_ref") or collection.get("schema_ref"),
+        )
+        return get_context_detail(conn, auth=auth, context_id=child_id)
+
+    existing_child_id: UUID | None = None
+    body_id = body.get("id")
+    with conn.cursor() as cur:
+        if body_id is not None:
+            cur.execute(
+                """
+                select id from contexts
+                where tenant_id = %s and parent_context_id = %s and id = %s and not is_archived
+                """,
+                (auth.tenant_id, collection_id, UUID(str(body_id))),
+            )
+            row = cur.fetchone()
+            if row:
+                existing_child_id = row["id"]
+        if existing_child_id is None:
+            cur.execute(
+                """
+                select id from contexts
+                where tenant_id = %s and parent_context_id = %s and path = %s and not is_archived
+                """,
+                (auth.tenant_id, collection_id, child_path),
+            )
+            row = cur.fetchone()
+            if row:
+                existing_child_id = row["id"]
+
+    if existing_child_id is not None:
+        _commit_context_document(
+            conn,
+            tenant_id=auth.tenant_id,
+            context_id=existing_child_id,
+            markdown=markdown,
+            properties=properties,
+            replace_metadata=True,
+            actor_type="human",
+            actor_id=auth.actor_id,
+            change_summary=change_summary,
+        )
+        if body.get("description") is not None or body.get("title") is not None:
+            updates: list[str] = []
+            params: list[Any] = []
+            if body.get("title") is not None:
+                updates.append("title = %s")
+                params.append(body["title"])
+            if body.get("description") is not None:
+                updates.append("description = %s")
+                params.append(body["description"])
+            if updates:
+                updates.append("updated_at = now()")
+                params.extend([auth.tenant_id, existing_child_id])
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"update contexts set {', '.join(updates)} where tenant_id = %s and id = %s",
+                        params,
+                    )
+        return get_context_detail(conn, auth=auth, context_id=existing_child_id)
+
+    child_id, _ = commit.create_collection_child_document(
+        conn,
+        tenant_id=auth.tenant_id,
+        parent_collection_id=collection_id,
+        path=child_path,
+        title=title,
+        description=str(body.get("description") or ""),
+        markdown=markdown,
+        properties=properties,
+        actor_type="human",
+        actor_id=auth.actor_id,
+        change_summary=change_summary,
+        schema_ref=body.get("schema_ref") or collection.get("schema_ref"),
+    )
+    return get_context_detail(conn, auth=auth, context_id=child_id)

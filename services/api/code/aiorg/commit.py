@@ -2,11 +2,53 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID
 
 from aiorg import blobs, db
 from aiorg.uuid7 import uuid7
+
+PROPERTIES_PREFIX = "<!-- aiorg-properties: "
+PROPERTIES_SUFFIX = " -->\n"
+
+APPEND_ONLY_IMMUTABLE_MSG = "append_only collection items cannot be modified after creation"
+
+
+def serialize_properties_markdown(properties: dict[str, Any] | None, markdown: str) -> str:
+    if properties is not None:
+        return (
+            f"{PROPERTIES_PREFIX}"
+            f"{json.dumps(properties, sort_keys=True, default=str)}"
+            f"{PROPERTIES_SUFFIX}{markdown}"
+        )
+    return markdown
+
+
+def parse_properties_markdown(
+    raw: str | None,
+    fallback_metadata: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    if raw is None:
+        return (dict(fallback_metadata or {}), "")
+    if raw.startswith(PROPERTIES_PREFIX) and PROPERTIES_SUFFIX in raw:
+        head, body = raw.split(PROPERTIES_SUFFIX, 1)
+        props_json = head[len(PROPERTIES_PREFIX) :]
+        props = json.loads(props_json)
+        return (dict(props), body)
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return (dict(fallback_metadata or {}), raw)
+        if isinstance(parsed, dict) and (
+            "schema_ref" in parsed or "commercial" in parsed
+        ):
+            props: dict[str, Any] = {}
+            props.update(dict(parsed.get("commercial") or {}))
+            props.update(dict(parsed.get("operational") or {}))
+            return (props, str(parsed.get("narrative") or ""))
+    return (dict(fallback_metadata or {}), raw)
 
 
 def commit_document(
@@ -23,12 +65,16 @@ def commit_document(
     source_version_ids: list[UUID] | None = None,
     content_type: str = "text/markdown",
     metadata_patch: dict[str, Any] | None = None,
+    reverted_to_version_id: UUID | None = None,
+    properties: dict[str, Any] | None = None,
+    replace_metadata: bool = False,
 ) -> UUID:
     """Create a new context_version for an existing document context and mark the wave."""
+    blob_text = serialize_properties_markdown(properties, markdown)
     stored = blobs.put_blob(
         conn,
         tenant_id=tenant_id,
-        payload=markdown.encode("utf-8"),
+        payload=blob_text.encode("utf-8"),
         content_type=content_type,
     )
 
@@ -51,6 +97,22 @@ def commit_document(
             raise ValueError("guidance contexts are edited by humans")
 
         parent_version_id = ctx["current_version_id"]
+        if parent_version_id and ctx["parent_context_id"]:
+            cur.execute(
+                """
+                select collection_mode
+                from contexts
+                where tenant_id = %s and id = %s
+                """,
+                (tenant_id, ctx["parent_context_id"]),
+            )
+            parent_collection = cur.fetchone()
+            if (
+                parent_collection
+                and parent_collection["collection_mode"] == "append_only"
+            ):
+                raise ValueError(APPEND_ONLY_IMMUTABLE_MSG)
+
         version_num = 1
         if parent_version_id:
             cur.execute(
@@ -65,8 +127,9 @@ def commit_document(
             """
             insert into context_versions (
               id, tenant_id, context_id, version_num, parent_version_id, blob_sha256,
-              actor_type, actor_id, agent_version_id, run_id, change_summary
-            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+              actor_type, actor_id, agent_version_id, run_id, change_summary,
+              reverted_to_version_id
+            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 version_id,
@@ -80,24 +143,35 @@ def commit_document(
                 agent_version_id,
                 run_id,
                 change_summary,
+                reverted_to_version_id,
             ),
         )
 
         wave_metadata = dict(ctx["metadata"] or {})
+        metadata_changed = False
+        if properties is not None:
+            if replace_metadata:
+                wave_metadata = dict(properties)
+            else:
+                wave_metadata.update(properties)
+            metadata_changed = True
         if metadata_patch:
             wave_metadata.update(metadata_patch)
+            metadata_changed = True
+
+        if metadata_changed:
             cur.execute(
                 """
                 update contexts
                 set current_version_id = %s,
-                    metadata = metadata || %s::jsonb,
+                    metadata = %s::jsonb,
                     updated_at = now()
                 where tenant_id = %s and id = %s
                   and current_version_id is not distinct from %s
                 """,
                 (
                     version_id,
-                    db.jsonb(metadata_patch),
+                    db.jsonb(wave_metadata),
                     tenant_id,
                     context_id,
                     parent_version_id,
@@ -151,11 +225,14 @@ def create_collection_child_document(
     agent_version_id: UUID | None = None,
     source_version_ids: list[UUID] | None = None,
     metadata: dict[str, Any] | None = None,
+    description: str = "",
+    properties: dict[str, Any] | None = None,
     index_for_retrieval: bool = True,
     schema_ref: str | None = None,
     content_type: str = "text/markdown",
 ) -> tuple[UUID, UUID]:
     """Insert a new document under a collection and commit its first version."""
+    item_properties = properties if properties is not None else (metadata or {})
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -173,9 +250,9 @@ def create_collection_child_document(
         cur.execute(
             """
             insert into contexts (
-              id, tenant_id, parent_context_id, node_kind, path, title,
+              id, tenant_id, parent_context_id, node_kind, path, title, description,
               index_for_retrieval, metadata, schema_ref, department
-            ) values (%s, %s, %s, 'document', %s, %s, %s, %s, %s, %s)
+            ) values (%s, %s, %s, 'document', %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 context_id,
@@ -183,8 +260,9 @@ def create_collection_child_document(
                 parent_collection_id,
                 path,
                 title,
+                description,
                 index_for_retrieval,
-                db.jsonb(metadata or {}),
+                db.jsonb(item_properties),
                 schema_ref,
                 parent["department"] or "unassigned",
             ),
@@ -201,6 +279,8 @@ def create_collection_child_document(
         agent_version_id=agent_version_id,
         source_version_ids=source_version_ids,
         content_type=content_type,
+        properties=properties,
+        replace_metadata=(properties is not None),
     )
     return context_id, version_id
 

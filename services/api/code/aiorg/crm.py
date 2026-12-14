@@ -269,18 +269,33 @@ def _ensure_account_exists(conn, *, tenant_id: UUID, account_context_id: UUID) -
 def ensure_crm_collections(conn, tenant_id: UUID) -> dict[str, UUID]:
     """Ensure CRM collection contexts exist; return their ids by key."""
     specs = (
-        ("accounts", ACCOUNTS_PATH, "Accounts", ACCOUNT_SCHEMA_REF, {}),
-        ("opportunities", OPPORTUNITIES_PATH, "Opportunities", OPPORTUNITY_SCHEMA_REF, {}),
+        (
+            "accounts",
+            ACCOUNTS_PATH,
+            "Accounts",
+            ACCOUNT_SCHEMA_REF,
+            {},
+            "Prospect and customer accounts with commercial and relationship state",
+        ),
+        (
+            "opportunities",
+            OPPORTUNITIES_PATH,
+            "Opportunities",
+            OPPORTUNITY_SCHEMA_REF,
+            {},
+            "Active deals, stages, and qualification state",
+        ),
         (
             "contacts",
             CONTACTS_PATH,
             "Contacts",
             CONTACT_SCHEMA_REF,
             {"canvas_hidden": True},
+            "",
         ),
     )
     out: dict[str, UUID] = {}
-    for key, path, title, schema_ref, extra_metadata in specs:
+    for key, path, title, schema_ref, extra_metadata, description in specs:
         with conn.cursor() as cur:
             cur.execute(
                 "select id from contexts where tenant_id = %s and path = %s",
@@ -289,15 +304,17 @@ def ensure_crm_collections(conn, tenant_id: UUID) -> dict[str, UUID]:
             row = cur.fetchone()
             if row:
                 out[key] = row["id"]
-                if extra_metadata:
-                    cur.execute(
-                        """
-                        update contexts
-                        set metadata = metadata || %s::jsonb
-                        where tenant_id = %s and id = %s
-                        """,
-                        (db.jsonb(extra_metadata), tenant_id, row["id"]),
-                    )
+                cur.execute(
+                    """
+                    update contexts
+                    set description = %s,
+                        collection_mode = 'keyed',
+                        metadata = metadata || %s::jsonb,
+                        updated_at = now()
+                    where tenant_id = %s and id = %s
+                    """,
+                    (description, db.jsonb(extra_metadata), tenant_id, row["id"]),
+                )
                 continue
 
             context_id = uuid7()
@@ -305,15 +322,16 @@ def ensure_crm_collections(conn, tenant_id: UUID) -> dict[str, UUID]:
             cur.execute(
                 """
                 insert into contexts (
-                  id, tenant_id, node_kind, path, title, index_for_retrieval,
-                  metadata, schema_ref, department
-                ) values (%s, %s, 'collection', %s, %s, false, %s, %s, %s)
+                  id, tenant_id, node_kind, path, title, description, collection_mode,
+                  index_for_retrieval, metadata, schema_ref, department
+                ) values (%s, %s, 'collection', %s, %s, %s, 'keyed', false, %s, %s, %s)
                 """,
                 (
                     context_id,
                     tenant_id,
                     path,
                     title,
+                    description,
                     db.jsonb(metadata),
                     schema_ref,
                     "sales",
@@ -342,14 +360,15 @@ def _ensure_salesforce_connection(conn, tenant_id: UUID) -> UUID:
         cur.execute(
             """
             insert into connector_connections (
-              id, tenant_id, connector_type, name, secret_ref, metadata
-            ) values (%s, %s, 'salesforce', %s, %s, %s)
+              id, tenant_id, connector_type, name, secret_ref, masked_hint, metadata
+            ) values (%s, %s, 'salesforce', %s, %s, %s, %s)
             """,
             (
                 connection_id,
                 tenant_id,
                 "salesforce-platform",
                 "env:SALESFORCE_TOKEN",
+                "••••sfdc",
                 db.jsonb({"managed": "platform"}),
             ),
         )

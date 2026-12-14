@@ -49,6 +49,8 @@ services:
       - API_PORT=${API_PORT}
       - APP_ENV=${APP_ENV}
       - AUTH_MODE=${AUTH_MODE}
+      - SECRET_BACKEND=${SECRET_BACKEND:-local_vault}
+      - LLM_BACKEND=${LLM_BACKEND:-local_deterministic}
       - DEFAULT_TENANT_SLUG=${DEFAULT_TENANT_SLUG}
       - ALLOW_UNSIGNED_WEBHOOKS=${ALLOW_UNSIGNED_WEBHOOKS}
       - DATABASE_URL=${DATABASE_URL}
@@ -80,6 +82,10 @@ services:
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
       - WORKER_POLL_INTERVAL_SECONDS=${WORKER_POLL_INTERVAL_SECONDS}
+      - APP_ENV=${APP_ENV:-local}
+      - AUTH_MODE=${AUTH_MODE:-dev_bypass}
+      - SECRET_BACKEND=${SECRET_BACKEND:-local_vault}
+      - LLM_BACKEND=${LLM_BACKEND:-local_deterministic}
     depends_on:
       - db
       - minio

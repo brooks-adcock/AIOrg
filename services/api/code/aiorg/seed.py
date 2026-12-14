@@ -18,9 +18,34 @@ log = logging.getLogger(__name__)
 
 TENANT_SLUG = "dogfood"
 EMBED_PUBLIC_KEY = "pk_dogfood_inbound_sdr"
+IN_APP_EMBED_PUBLIC_KEY = "pk_dogfood_in_app_support"
 ENABLEMENT_PATH = "sales/sdr-enablement"
 PROSPECT_CALLS_PATH = "raw/prospect-calls"
 SDR_AGENT_SLUG = "inbound-sdr"
+SDR_AGENT_DESCRIPTION = "Qualifies inbound prospects and saves the call"
+ENABLEMENT_DESCRIPTION = "Talking points the inbound SDR uses on calls"
+PROSPECT_CALLS_DESCRIPTION = "Transcripts of prospect and customer calls"
+
+APPEND_ONLY_COLLECTION_PATHS = {
+    "raw/prospect-calls",
+    "raw/meeting-transcripts",
+    "engineering/release-notes",
+    "sales/closed-won-handoffs",
+}
+
+SWIMLANE_DEPARTMENTS = ("sales", "marketing", "product", "engineering", "cx", "operations")
+
+PYTHON_CONNECTOR_PLATFORM_NAME = {
+    "gong-sync": "gong-platform",
+    "zendesk": "zendesk-platform",
+    "zoom": "zoom-platform",
+    "jira": "jira-platform",
+    "cursor": "cursor-platform",
+    "github": "github-platform",
+    "notion": "notion-platform",
+    "salesforce-sync": "salesforce-platform",
+    "salesforce": "salesforce-platform",
+}
 
 # Home department for each starter-graph context path. Collection children inherit this.
 CONTEXT_DEPARTMENT_BY_PATH = {
@@ -97,6 +122,16 @@ Stay conversational, not interrogative. Use the enablement context for product f
 Never invent pricing beyond the enablement context. Keep the call under 5 minutes.
 """
 
+IN_APP_VARIANT_A_PROMPT = """You are in-app AI support for AIOrg. Answer customer questions
+using Product Documentation only. Keep replies concise, accurate, and grounded in shipped
+product behavior — never invent features or pricing.
+"""
+
+IN_APP_VARIANT_B_PROMPT = """You are in-app AI support for AIOrg. Walk customers through
+Product Documentation step by step. Confirm understanding before advancing, and cite the
+relevant doc sections when helpful.
+"""
+
 VARIANT_B_PROMPT = """You are an inbound SDR for AIOrg using BANT qualification
 (Budget, Authority, Need, Timeline).
 
@@ -142,9 +177,12 @@ def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
                 (str(tenant_id),),
             )
 
+        _ensure_node_templates(conn)
+        connector_connections = _ensure_connector_connections(conn, tenant_id)
+
         enablement_id = _ensure_enablement(conn, tenant_id)
         collection_id = _ensure_collection(conn, tenant_id)
-        connection_id = _ensure_tavus_connection(conn, tenant_id)
+        connection_id = connector_connections["tavus-platform"]
         agent_id, version_id = _ensure_sdr_agent(
             conn,
             tenant_id=tenant_id,
@@ -159,6 +197,7 @@ def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
             enablement_id=enablement_id,
             collection_id=collection_id,
             agent_id=agent_id,
+            connector_connections=connector_connections,
         )
 
     return {
@@ -181,20 +220,30 @@ def _ensure_enablement(conn, tenant_id: UUID) -> UUID:
         )
         row = cur.fetchone()
         if row:
+            cur.execute(
+                """
+                update contexts
+                set description = %s, updated_at = now()
+                where tenant_id = %s and id = %s
+                """,
+                (ENABLEMENT_DESCRIPTION, tenant_id, row["id"]),
+            )
             return row["id"]
 
         context_id = uuid7()
         cur.execute(
             """
             insert into contexts (
-              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata, department
-            ) values (%s, %s, 'document', %s, %s, false, %s, %s)
+              id, tenant_id, node_kind, path, title, description, index_for_retrieval,
+              metadata, department
+            ) values (%s, %s, 'document', %s, %s, %s, false, %s, %s)
             """,
             (
                 context_id,
                 tenant_id,
                 ENABLEMENT_PATH,
                 "SDR Enablement Context",
+                ENABLEMENT_DESCRIPTION,
                 db.jsonb({"kind": "enablement", "mocked": True}),
                 CONTEXT_DEPARTMENT_BY_PATH[ENABLEMENT_PATH],
             ),
@@ -219,56 +268,37 @@ def _ensure_collection(conn, tenant_id: UUID) -> UUID:
         )
         row = cur.fetchone()
         if row:
+            cur.execute(
+                """
+                update contexts
+                set collection_mode = 'append_only',
+                    description = %s,
+                    updated_at = now()
+                where tenant_id = %s and id = %s
+                """,
+                (PROSPECT_CALLS_DESCRIPTION, tenant_id, row["id"]),
+            )
             return row["id"]
 
         context_id = uuid7()
         cur.execute(
             """
             insert into contexts (
-              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata, department
-            ) values (%s, %s, 'collection', %s, %s, true, %s, %s)
+              id, tenant_id, node_kind, path, title, description, collection_mode,
+              index_for_retrieval, metadata, department
+            ) values (%s, %s, 'collection', %s, %s, %s, 'append_only', true, %s, %s)
             """,
             (
                 context_id,
                 tenant_id,
                 PROSPECT_CALLS_PATH,
                 "Prospect Calls",
+                PROSPECT_CALLS_DESCRIPTION,
                 db.jsonb({"call_type": "prospect", "source": "tavus"}),
                 CONTEXT_DEPARTMENT_BY_PATH[PROSPECT_CALLS_PATH],
             ),
         )
         return context_id
-
-
-def _ensure_tavus_connection(conn, tenant_id: UUID) -> UUID:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select id from connector_connections
-            where tenant_id = %s and name = %s
-            """,
-            (tenant_id, "tavus-platform"),
-        )
-        row = cur.fetchone()
-        if row:
-            return row["id"]
-
-        connection_id = uuid7()
-        cur.execute(
-            """
-            insert into connector_connections (
-              id, tenant_id, connector_type, name, secret_ref, metadata
-            ) values (%s, %s, 'tavus', %s, %s, %s)
-            """,
-            (
-                connection_id,
-                tenant_id,
-                "tavus-platform",
-                "env:TAVUS_API_KEY",
-                db.jsonb({"managed": "platform"}),
-            ),
-        )
-        return connection_id
 
 
 def _ensure_sdr_agent(
@@ -309,8 +339,8 @@ def _ensure_sdr_agent(
         row = cur.fetchone()
         if row and row["active_version_id"]:
             cur.execute(
-                "update agents set department = %s where id = %s",
-                ("sales", row["id"]),
+                "update agents set department = %s, description = %s where id = %s",
+                ("sales", SDR_AGENT_DESCRIPTION, row["id"]),
             )
             _ensure_version_output(
                 conn,
@@ -326,10 +356,10 @@ def _ensure_sdr_agent(
             cur.execute(
                 """
                 insert into agents (
-                  id, tenant_id, slug, name, department, is_enabled
-                ) values (%s, %s, %s, %s, 'sales', true)
+                  id, tenant_id, slug, name, description, department, is_enabled
+                ) values (%s, %s, %s, %s, %s, 'sales', true)
                 """,
-                (agent_id, tenant_id, SDR_AGENT_SLUG, "Inbound SDR"),
+                (agent_id, tenant_id, SDR_AGENT_SLUG, "Inbound SDR", SDR_AGENT_DESCRIPTION),
             )
 
         version_id = uuid7()
@@ -406,6 +436,7 @@ def _ensure_canvas_stubs(
     enablement_id: UUID,
     collection_id: UUID,
     agent_id: UUID,
+    connector_connections: dict[str, UUID],
 ) -> None:
     """Seed the provisional canvas graph. Existing arranged positions are kept."""
     with conn.cursor() as cur:
@@ -413,13 +444,15 @@ def _ensure_canvas_stubs(
             """
             update contexts
             set title = %s,
+                description = %s,
                 metadata = metadata || %s::jsonb,
                 updated_at = now()
             where id = %s
             """,
             (
                 "SDR Enablement",
-                db.jsonb({"canvas_subtitle": "Talking points the inbound SDR uses on calls"}),
+                ENABLEMENT_DESCRIPTION,
+                db.jsonb({"canvas_subtitle": ENABLEMENT_DESCRIPTION}),
                 enablement_id,
             ),
         )
@@ -427,13 +460,16 @@ def _ensure_canvas_stubs(
             """
             update contexts
             set title = %s,
+                description = %s,
+                collection_mode = 'append_only',
                 metadata = metadata || %s::jsonb,
                 updated_at = now()
             where id = %s
             """,
             (
                 "Account & Prospect Conversations",
-                db.jsonb({"canvas_subtitle": "Transcripts of prospect and customer calls"}),
+                PROSPECT_CALLS_DESCRIPTION,
+                db.jsonb({"canvas_subtitle": PROSPECT_CALLS_DESCRIPTION}),
                 collection_id,
             ),
         )
@@ -590,7 +626,11 @@ def _ensure_canvas_stubs(
             "slug": "support-agent",
             "name": "Support Agent",
             "department": "cx",
-            "executor_kind": "specialist",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "template_ref": "support-agent-zendesk",
+            "allow_internet_access": False,
+            "prompt": "Draft suggested replies and internal notes for support tickets using Product Documentation.",
             "subtitle": "Drafts suggested replies and internal notes for support tickets",
             "status": "pending",
             "output_key": None,
@@ -626,6 +666,9 @@ def _ensure_canvas_stubs(
             "name": "In-App AI Support",
             "department": "cx",
             "executor_kind": "specialist",
+            "handler_ref": "specialist.tavus_sdr",
+            "connection_name": "tavus-platform",
+            "tavus_conversation": True,
             "subtitle": "Answers customers in-app using product docs",
             "status": "succeeded",
             "output_key": "conversations",
@@ -636,7 +679,11 @@ def _ensure_canvas_stubs(
             "slug": "competitive-researcher",
             "name": "Competitive Researcher",
             "department": "marketing",
-            "executor_kind": "specialist",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "template_ref": "competitive-researcher-default",
+            "allow_internet_access": True,
+            "prompt": "Compare competitors using Product Documentation, Product Strategy, and live web search.",
             "subtitle": "Compares competitors using docs and strategy",
             "status": "succeeded",
             "output_key": "intel",
@@ -669,7 +716,11 @@ def _ensure_canvas_stubs(
             "slug": "engineering-planning",
             "name": "Engineering Planning",
             "department": "engineering",
-            "executor_kind": "specialist",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "template_ref": "engineering-planning-default",
+            "allow_internet_access": False,
+            "prompt": "Turn prioritized PRDs and bugs into stories that follow Architecture Standards.",
             "subtitle": "Turns prioritized PRDs and bugs into stories that follow the standards",
             "status": "pending",
             "output_key": "stories",
@@ -703,7 +754,11 @@ def _ensure_canvas_stubs(
             "slug": "engineering-manager",
             "name": "Engineering Manager",
             "department": "engineering",
-            "executor_kind": "specialist",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "template_ref": "engineering-manager-cursor",
+            "allow_internet_access": False,
+            "prompt": "Hand engineering stories to Cursor to implement with test verification.",
             "subtitle": "Hands stories to Cursor to implement",
             "status": "pending",
             "output_key": None,
@@ -919,6 +974,7 @@ def _ensure_canvas_stubs(
             "name": "Agent Supervisor",
             "department": "operations",
             "executor_kind": "specialist",
+            "handler_ref": "specialist.agent_supervisor",
             "subtitle": "Flags meetings that drift from company direction",
             "status": "pending",
             "output_key": None,
@@ -931,7 +987,12 @@ def _ensure_canvas_stubs(
             tenant_id=tenant_id,
             spec=spec,
             contexts=contexts,
+            connector_connections=connector_connections,
         )
+
+    _ensure_in_app_support_surface(conn, tenant_id=tenant_id, agent_id=agents["support"])
+    _ensure_rbac_seed(conn, tenant_id)
+    _ensure_flags_seed(conn, tenant_id=tenant_id, agents=agents, contexts=contexts)
 
     _ensure_agent_source(
         conn,
@@ -1217,18 +1278,29 @@ def _ensure_stub_context(
     subtitle: str,
     department: str,
 ) -> UUID:
+    collection_mode = (
+        "append_only"
+        if node_kind == "collection" and path in APPEND_ONLY_COLLECTION_PATHS
+        else ("keyed" if node_kind == "collection" else None)
+    )
+    current_version_id = None
+    target_id: UUID
     with conn.cursor() as cur:
         cur.execute(
-            "select id from contexts where tenant_id = %s and path = %s",
+            "select id, current_version_id from contexts where tenant_id = %s and path = %s",
             (tenant_id, path),
         )
         row = cur.fetchone()
         if row:
+            target_id = row["id"]
+            current_version_id = row["current_version_id"]
             cur.execute(
                 """
                 update contexts
                 set node_kind = %s,
                     department = %s,
+                    description = %s,
+                    collection_mode = %s,
                     metadata = metadata || %s::jsonb,
                     updated_at = now()
                 where id = %s
@@ -1236,30 +1308,45 @@ def _ensure_stub_context(
                 (
                     node_kind,
                     department,
+                    subtitle,
+                    collection_mode,
                     db.jsonb({"stub": True, "canvas_subtitle": subtitle}),
-                    row["id"],
+                    target_id,
                 ),
             )
-            return row["id"]
+        else:
+            target_id = uuid7()
+            cur.execute(
+                """
+                insert into contexts (
+                  id, tenant_id, node_kind, path, title, description, collection_mode,
+                  index_for_retrieval, metadata, department
+                ) values (%s, %s, %s, %s, %s, %s, %s, false, %s, %s)
+                """,
+                (
+                    target_id,
+                    tenant_id,
+                    node_kind,
+                    path,
+                    title,
+                    subtitle,
+                    collection_mode,
+                    db.jsonb({"stub": True, "canvas_subtitle": subtitle}),
+                    department,
+                ),
+            )
 
-        context_id = uuid7()
-        cur.execute(
-            """
-            insert into contexts (
-              id, tenant_id, node_kind, path, title, index_for_retrieval, metadata, department
-            ) values (%s, %s, %s, %s, %s, false, %s, %s)
-            """,
-            (
-                context_id,
-                tenant_id,
-                node_kind,
-                path,
-                title,
-                db.jsonb({"stub": True, "canvas_subtitle": subtitle}),
-                department,
-            ),
+    if node_kind in ("document", "guidance") and current_version_id is None:
+        commit.commit_document(
+            conn,
+            tenant_id=tenant_id,
+            context_id=target_id,
+            markdown=f"# {title}\n\n{subtitle}.\n",
+            actor_type="human",
+            actor_id="seed",
+            change_summary=f"Initial {title} context",
         )
-        return context_id
+    return target_id
 
 
 def _assign_context_departments(conn, tenant_id: UUID) -> None:
@@ -1297,22 +1384,82 @@ def _assign_context_departments(conn, tenant_id: UUID) -> None:
         )
 
 
+def _canvas_config(spec: dict[str, Any]) -> dict[str, Any]:
+    config: dict[str, Any] = {
+        "stub": True,
+        "canvas_subtitle": spec["subtitle"],
+        "canvas_status": spec["status"],
+    }
+    if spec.get("tavus_conversation"):
+        config.update(_in_app_tavus_variant_config())
+    return config
+
+
+def _in_app_tavus_variant_config() -> dict[str, Any]:
+    return {
+        "max_duration_sec": 300,
+        "variants": {
+            "A": {
+                "label": "Doc-grounded concise",
+                "weight": 50,
+                "prompt": IN_APP_VARIANT_A_PROMPT,
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.15,
+                "greeting": "Hi! I'm your AIOrg product guide. What can I help you with today?",
+            },
+            "B": {
+                "label": "Step-by-step guided",
+                "weight": 50,
+                "prompt": IN_APP_VARIANT_B_PROMPT,
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.10,
+                "greeting": "Welcome! I can walk you through any AIOrg feature step by step — where should we start?",
+            },
+        },
+    }
+
+
+def _handler_ref_for_spec(spec: dict[str, Any]) -> str | None:
+    executor_kind = spec["executor_kind"]
+    if executor_kind == "llm":
+        return None
+    if spec.get("handler_ref"):
+        return spec["handler_ref"]
+    if executor_kind == "python_connector":
+        return f"connectors.{spec['slug'].replace('-', '_')}"
+    return "specialist.stub"
+
+
+def _connection_id_for_spec(
+    spec: dict[str, Any], connector_connections: dict[str, UUID]
+) -> UUID | None:
+    if spec["executor_kind"] == "llm":
+        return None
+    connection_name = spec.get("connection_name")
+    if connection_name:
+        return connector_connections[connection_name]
+    platform_name = PYTHON_CONNECTOR_PLATFORM_NAME.get(spec["slug"])
+    if platform_name:
+        return connector_connections[platform_name]
+    return None
+
+
 def _ensure_stub_agent(
     conn,
     *,
     tenant_id: UUID,
     spec: dict[str, Any],
     contexts: dict[str, UUID],
+    connector_connections: dict[str, UUID],
 ) -> UUID:
     output_context_keys = list(
         spec.get("output_context_keys")
         or ([spec["output_key"]] if spec.get("output_key") else [])
     )
-    config: dict[str, Any] = {
-        "stub": True,
-        "canvas_subtitle": spec["subtitle"],
-        "canvas_status": spec["status"],
-    }
+    config = _canvas_config(spec)
+    handler_ref = _handler_ref_for_spec(spec)
+    connection_id = _connection_id_for_spec(spec, connector_connections)
+
     with conn.cursor() as cur:
         cur.execute(
             "select id, active_version_id from agents where tenant_id = %s and slug = %s",
@@ -1323,24 +1470,68 @@ def _ensure_stub_agent(
             cur.execute(
                 """
                 update agents
-                set name = %s, department = %s
+                set name = %s, department = %s, description = %s
                 where id = %s
                 """,
-                (spec["name"], spec["department"], row["id"]),
+                (spec["name"], spec["department"], spec["subtitle"], row["id"]),
             )
-            config_patch: dict[str, Any] = {"canvas_subtitle": spec["subtitle"]}
-            cur.execute(
-                """
-                update agent_versions
-                set config = (config - 'canvas_output_context_id' - 'canvas_output_context_ids' - 'canvas_source_agent_ids') || %s::jsonb
-                where id = %s
-                """,
-                (db.jsonb(config_patch), row["active_version_id"]),
-            )
+            version_id = row["active_version_id"]
+            if spec["executor_kind"] == "llm":
+                cur.execute(
+                    """
+                    update agent_versions
+                    set executor_kind = 'llm',
+                        prompt = %s,
+                        model = %s,
+                        allow_internet_access = %s,
+                        template_ref = %s,
+                        handler_ref = null,
+                        connection_id = null,
+                        config = (config - 'canvas_output_context_id'
+                          - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
+                          || %s::jsonb
+                    where id = %s
+                    """,
+                    (
+                        spec.get(
+                            "prompt",
+                            f"You are {spec['name']}. {spec['subtitle']}.",
+                        ),
+                        spec.get("model", "claude-sonnet-4-6"),
+                        bool(spec.get("allow_internet_access", False)),
+                        spec.get("template_ref"),
+                        db.jsonb(config),
+                        version_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    update agent_versions
+                    set executor_kind = %s,
+                        handler_ref = %s,
+                        connection_id = %s,
+                        prompt = null,
+                        model = null,
+                        allow_internet_access = false,
+                        template_ref = null,
+                        config = (config - 'canvas_output_context_id'
+                          - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
+                          || %s::jsonb
+                    where id = %s
+                    """,
+                    (
+                        spec["executor_kind"],
+                        handler_ref,
+                        connection_id,
+                        db.jsonb(config),
+                        version_id,
+                    ),
+                )
             _sync_version_context_outputs(
                 conn,
                 tenant_id=tenant_id,
-                version_id=row["active_version_id"],
+                version_id=version_id,
                 target_contexts=[(contexts[key], key) for key in output_context_keys],
             )
             return row["id"]
@@ -1350,14 +1541,15 @@ def _ensure_stub_agent(
             cur.execute(
                 """
                 insert into agents (
-                  id, tenant_id, slug, name, department, is_enabled
-                ) values (%s, %s, %s, %s, %s, false)
+                  id, tenant_id, slug, name, description, department, is_enabled
+                ) values (%s, %s, %s, %s, %s, %s, false)
                 """,
                 (
                     agent_id,
                     tenant_id,
                     spec["slug"],
                     spec["name"],
+                    spec["subtitle"],
                     spec["department"],
                 ),
             )
@@ -1368,23 +1560,28 @@ def _ensure_stub_agent(
                 """
                 insert into agent_versions (
                   id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
-                  config, trigger_mode, debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, 'llm', 'stub', 'stub', %s, 'manual', 0, 'seed')
+                  allow_internet_access, template_ref, config, trigger_mode,
+                  debounce_seconds, created_by
+                ) values (%s, %s, %s, 1, 'llm', %s, %s, %s, %s, %s, 'manual', 0, 'seed')
                 """,
-                (version_id, tenant_id, agent_id, db.jsonb(config)),
+                (
+                    version_id,
+                    tenant_id,
+                    agent_id,
+                    spec.get("prompt", f"You are {spec['name']}. {spec['subtitle']}."),
+                    spec.get("model", "claude-sonnet-4-6"),
+                    bool(spec.get("allow_internet_access", False)),
+                    spec.get("template_ref"),
+                    db.jsonb(config),
+                ),
             )
         else:
-            handler_ref = (
-                "specialist.stub"
-                if spec["executor_kind"] == "specialist"
-                else "connectors.stub"
-            )
             cur.execute(
                 """
                 insert into agent_versions (
                   id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
-                  config, trigger_mode, debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, %s, %s, %s, 'manual', 0, 'seed')
+                  connection_id, config, trigger_mode, debounce_seconds, created_by
+                ) values (%s, %s, %s, 1, %s, %s, %s, %s, 'manual', 0, 'seed')
                 """,
                 (
                     version_id,
@@ -1392,6 +1589,7 @@ def _ensure_stub_agent(
                     agent_id,
                     spec["executor_kind"],
                     handler_ref,
+                    connection_id,
                     db.jsonb(config),
                 ),
             )
@@ -1458,11 +1656,21 @@ def _ensure_crm_collection_canvas_metadata(
                 set title = %s,
                     schema_ref = %s,
                     department = %s,
+                    description = %s,
+                    collection_mode = 'keyed',
                     metadata = metadata || %s::jsonb,
                     updated_at = now()
                 where tenant_id = %s and id = %s
                 """,
-                (title, schema_ref, "sales", db.jsonb(metadata_patch), tenant_id, context_id),
+                (
+                    title,
+                    schema_ref,
+                    "sales",
+                    subtitle,
+                    db.jsonb(metadata_patch),
+                    tenant_id,
+                    context_id,
+                ),
             )
 
 
@@ -2320,6 +2528,383 @@ def _sync_agent_output_targets(
             version_id=version_id,
             target_agent_id=target_id,
             slot_name=slot_name,
+        )
+
+
+def _ensure_node_templates(conn) -> None:
+    templates = (
+        (
+            "competitive-researcher-default",
+            "Competitive Researcher (Web Grounded)",
+            "llm",
+            None,
+            "claude-sonnet-4-6",
+            True,
+            "Compare competitors using Product Documentation, Product Strategy, and live web search. Highlight positioning gaps and pricing shifts.",
+        ),
+        (
+            "support-agent-zendesk",
+            "Support Agent → Zendesk",
+            "llm",
+            "zendesk",
+            "claude-sonnet-4-6",
+            False,
+            "Draft accurate suggested replies and internal triage notes for incoming Zendesk tickets using Product Documentation.",
+        ),
+        (
+            "engineering-planning-default",
+            "Engineering Planning (PRDs & Bugs → Stories)",
+            "llm",
+            None,
+            "claude-sonnet-4-6",
+            False,
+            "Turn prioritized PRDs and triaged bugs into implementation-ready engineering stories that adhere to Architecture Standards.",
+        ),
+        (
+            "engineering-manager-cursor",
+            "Engineering Manager → Cursor",
+            "llm",
+            "cursor",
+            "claude-sonnet-4-6",
+            False,
+            "Dispatch ready engineering stories to Cursor background agents with clear acceptance criteria and test gates.",
+        ),
+        (
+            "engineering-manager-claude",
+            "Engineering Manager → Claude",
+            "llm",
+            "claude",
+            "claude-opus-4-6",
+            False,
+            "Dispatch ready engineering stories to Claude coding agents with architecture context and verification steps.",
+        ),
+    )
+    with conn.cursor() as cur:
+        for (
+            slug,
+            name,
+            executor_kind,
+            target_connector_type,
+            default_model,
+            default_allow_internet_access,
+            default_prompt,
+        ) in templates:
+            cur.execute(
+                """
+                insert into node_templates (
+                  slug, name, executor_kind, target_connector_type, default_model,
+                  default_allow_internet_access, default_prompt
+                ) values (%s, %s, %s, %s, %s, %s, %s)
+                on conflict (slug) do update set
+                  name = excluded.name,
+                  executor_kind = excluded.executor_kind,
+                  target_connector_type = excluded.target_connector_type,
+                  default_model = excluded.default_model,
+                  default_allow_internet_access = excluded.default_allow_internet_access,
+                  default_prompt = excluded.default_prompt
+                """,
+                (
+                    slug,
+                    name,
+                    executor_kind,
+                    target_connector_type,
+                    default_model,
+                    default_allow_internet_access,
+                    default_prompt,
+                ),
+            )
+
+
+def _ensure_connector_connections(conn, tenant_id: UUID) -> dict[str, UUID]:
+    specs = (
+        (
+            "tavus-platform",
+            "tavus",
+            "env:TAVUS_API_KEY",
+            "••••tavus",
+            {"managed": "platform"},
+        ),
+        (
+            "salesforce-platform",
+            "salesforce",
+            "env:SALESFORCE_TOKEN",
+            "••••sfdc",
+            {"instance_url": "https://dogfood.my.salesforce.com"},
+        ),
+        (
+            "zendesk-platform",
+            "zendesk",
+            "env:ZENDESK_TOKEN",
+            "••••zd01",
+            {"subdomain": "dogfood"},
+        ),
+        (
+            "gong-platform",
+            "gong",
+            "env:GONG_TOKEN",
+            "••••gong",
+            {"workspace": "dogfood"},
+        ),
+        (
+            "zoom-platform",
+            "zoom",
+            "env:ZOOM_TOKEN",
+            "••••zoom",
+            {"account": "dogfood"},
+        ),
+        (
+            "jira-platform",
+            "jira",
+            "env:JIRA_TOKEN",
+            "••••jira",
+            {"site": "dogfood.atlassian.net"},
+        ),
+        (
+            "notion-platform",
+            "notion",
+            "env:NOTION_TOKEN",
+            "••••notn",
+            {"workspace": "AIOrg"},
+        ),
+        (
+            "github-platform",
+            "github",
+            "env:GITHUB_TOKEN",
+            "••••ghub",
+            {"org": "aiorg"},
+        ),
+        (
+            "cursor-platform",
+            "cursor",
+            "env:CURSOR_API_KEY",
+            "••••curs",
+            {"team": "aiorg"},
+        ),
+    )
+    out: dict[str, UUID] = {}
+    with conn.cursor() as cur:
+        for name, connector_type, secret_ref, masked_hint, metadata in specs:
+            connection_id = uuid7()
+            cur.execute(
+                """
+                insert into connector_connections (
+                  id, tenant_id, connector_type, name, secret_ref, masked_hint, metadata
+                ) values (%s, %s, %s, %s, %s, %s, %s)
+                on conflict (tenant_id, name) do update set
+                  connector_type = excluded.connector_type,
+                  secret_ref = excluded.secret_ref,
+                  masked_hint = excluded.masked_hint,
+                  metadata = excluded.metadata,
+                  updated_at = now()
+                returning id
+                """,
+                (
+                    connection_id,
+                    tenant_id,
+                    connector_type,
+                    name,
+                    secret_ref,
+                    masked_hint,
+                    db.jsonb(metadata),
+                ),
+            )
+            out[name] = cur.fetchone()["id"]
+    return out
+
+
+def _ensure_in_app_support_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id from agent_surfaces where public_key = %s",
+            (IN_APP_EMBED_PUBLIC_KEY,),
+        )
+        if cur.fetchone():
+            return
+        cur.execute(
+            """
+            insert into agent_surfaces (
+              id, tenant_id, agent_id, public_key, allowed_origins, is_enabled
+            ) values (%s, %s, %s, %s, %s, true)
+            """,
+            (
+                uuid7(),
+                tenant_id,
+                agent_id,
+                IN_APP_EMBED_PUBLIC_KEY,
+                [
+                    "http://localhost:3001",
+                    "http://127.0.0.1:3001",
+                ],
+            ),
+        )
+
+
+def _ensure_swimlane_permissions(
+    conn,
+    *,
+    tenant_id: UUID,
+    group_id: UUID,
+    permissions: dict[str, str],
+) -> None:
+    with conn.cursor() as cur:
+        for department, permission_level in permissions.items():
+            cur.execute(
+                """
+                insert into rbac_swimlane_permissions (
+                  tenant_id, group_id, department, permission_level
+                ) values (%s, %s, %s, %s)
+                on conflict (tenant_id, group_id, department)
+                do update set
+                  permission_level = excluded.permission_level,
+                  updated_at = now()
+                """,
+                (tenant_id, group_id, department, permission_level),
+            )
+
+
+def _ensure_rbac_group(
+    conn,
+    *,
+    tenant_id: UUID,
+    slug: str,
+    name: str,
+    description: str,
+    is_tenant_admin: bool,
+    can_manage_secrets: bool,
+) -> UUID:
+    group_id = uuid7()
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into rbac_groups (
+              id, tenant_id, slug, name, description, is_tenant_admin, can_manage_secrets
+            ) values (%s, %s, %s, %s, %s, %s, %s)
+            on conflict (tenant_id, slug) do update set
+              name = excluded.name,
+              description = excluded.description,
+              is_tenant_admin = excluded.is_tenant_admin,
+              can_manage_secrets = excluded.can_manage_secrets
+            returning id
+            """,
+            (
+                group_id,
+                tenant_id,
+                slug,
+                name,
+                description,
+                is_tenant_admin,
+                can_manage_secrets,
+            ),
+        )
+        return cur.fetchone()["id"]
+
+
+def _ensure_rbac_seed(conn, tenant_id: UUID) -> None:
+    admin_view = dict.fromkeys(SWIMLANE_DEPARTMENTS, "admin")
+    security_view = dict.fromkeys(SWIMLANE_DEPARTMENTS, "view")
+
+    admins_id = _ensure_rbac_group(
+        conn,
+        tenant_id=tenant_id,
+        slug="admins",
+        name="Admins",
+        description="Full organization and access administration",
+        is_tenant_admin=True,
+        can_manage_secrets=True,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into rbac_group_members (tenant_id, group_id, user_id)
+            values (%s, %s, %s)
+            on conflict (tenant_id, group_id, user_id) do nothing
+            """,
+            (tenant_id, admins_id, "dev-admin"),
+        )
+    _ensure_swimlane_permissions(
+        conn, tenant_id=tenant_id, group_id=admins_id, permissions=admin_view
+    )
+
+    security_id = _ensure_rbac_group(
+        conn,
+        tenant_id=tenant_id,
+        slug="security-it",
+        name="IT & Security",
+        description="Manages external connection secrets and SSO",
+        is_tenant_admin=False,
+        can_manage_secrets=True,
+    )
+    _ensure_swimlane_permissions(
+        conn, tenant_id=tenant_id, group_id=security_id, permissions=security_view
+    )
+
+    dept_labels = {
+        "sales": "Sales",
+        "marketing": "Marketing",
+        "product": "Product",
+        "engineering": "Engineering",
+        "cx": "Customer Experience",
+        "operations": "Operations",
+    }
+    for department in SWIMLANE_DEPARTMENTS:
+        permissions = {dept: ("edit" if dept == department else "view") for dept in SWIMLANE_DEPARTMENTS}
+        group_id = _ensure_rbac_group(
+            conn,
+            tenant_id=tenant_id,
+            slug=department,
+            name=dept_labels[department],
+            description=f"{dept_labels[department]} swimlane contributors",
+            is_tenant_admin=False,
+            can_manage_secrets=False,
+        )
+        _ensure_swimlane_permissions(
+            conn, tenant_id=tenant_id, group_id=group_id, permissions=permissions
+        )
+
+
+def _ensure_flags_seed(
+    conn,
+    *,
+    tenant_id: UUID,
+    agents: dict[str, UUID],
+    contexts: dict[str, UUID],
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select count(*)::int as n from node_flags where tenant_id = %s",
+            (tenant_id,),
+        )
+        if cur.fetchone()["n"] > 0:
+            return
+        cur.execute(
+            """
+            insert into node_flags (
+              id, tenant_id, agent_id, concern, suggested_template_ref,
+              author_type, author_id
+            ) values (%s, %s, %s, %s, %s, 'agent', 'agent-supervisor')
+            """,
+            (
+                uuid7(),
+                tenant_id,
+                agents["competitive"],
+                "Competitor pricing section has not been refreshed since the latest Pricing & Packaging update.",
+                "competitive-researcher-default",
+            ),
+        )
+        cur.execute(
+            """
+            insert into node_flags (
+              id, tenant_id, agent_id, concern, suggested_template_ref,
+              author_type, author_id
+            ) values (%s, %s, %s, %s, %s, 'agent', 'agent-supervisor')
+            """,
+            (
+                uuid7(),
+                tenant_id,
+                agents["engmgr"],
+                "Stories dispatched without explicit unit-test verification gate.",
+                "engineering-manager-cursor",
+            ),
         )
 
 

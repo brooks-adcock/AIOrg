@@ -40,17 +40,17 @@
 
 ## Edge Cases
 
-- [ ] Red flag addressed lifecycle where `author_id` (AI supervisor) ≠ `addressed_by` (human user)
-- [ ] Deleting a `Connection Secret` that is bound by `Salesforce` or `Salesforce Sync` (`409 Conflict`) vs rotating its value in place
-- [ ] Multiple agents (`Inbound SDR`, `In-App AI Support`, `Gong Sync`) appending to `Account & Prospect Conversations` (`append_only` collection) and appearing as upstream `inputs` on the collection
-- [ ] Group with `minimum` permission on a swimlane overridden to `edit` on one specific node (and vice versa)
-- [ ] Opening `ContextExpandDialog` from inside an agent's `Connections` tab and pressing `Esc` returns to the agent's drawer
+- [x] Red flag addressed lifecycle where `author_id` (AI supervisor) ≠ `addressed_by` (human user)
+- [x] Deleting a `Connection Secret` that is bound by `Salesforce` or `Salesforce Sync` (`409 Conflict`) vs rotating its value in place
+- [x] Multiple agents (`Inbound SDR`, `In-App AI Support`, `Gong Sync`) appending to `Account & Prospect Conversations` (`append_only` collection) and appearing as upstream `inputs` on the collection
+- [x] Group with `minimum` permission on a swimlane overridden to `edit` on one specific node (and vice versa)
+- [x] Opening `ContextExpandDialog` from inside an agent's `Connections` tab and pressing `Esc` returns to the agent's drawer
 
 ## Manual Testing Checklist
 
-- [ ] Click every node kind on `Operational Map` (`llm`, `specialist` Tavus, `specialist` Supervisor, `connector`, `document`, `guidance`, `collection`) and verify the 5-tab right-hand drawer
-- [ ] Click **Expand** on a `document` and a `collection` (both from `Configure` and from `Connections`) and verify the near-full-viewport modal + collection left navigator
-- [ ] Open `Connection Secrets` in the left nav, add a provider-scoped secret, rotate it, and select it in a Connector node's `Configure` dropdown
+- [x] Click every node kind on `Operational Map` (`llm`, `specialist` Tavus, `specialist` Supervisor, `connector`, `document`, `guidance`, `collection`) and verify the 5-tab right-hand drawer
+- [x] Click **Expand** on a `document` and a `collection` (both from `Configure` and from `Connections`) and verify the near-full-viewport modal + collection left navigator
+- [x] Open `Connection Secrets` in the left nav, add a provider-scoped secret, rotate it, and select it in a Connector node's `Configure` dropdown
 
 ## Test Commands
 

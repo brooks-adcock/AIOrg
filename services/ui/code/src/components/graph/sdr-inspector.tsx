@@ -27,7 +27,7 @@ const STOCK_FACES: { id: string; label: string }[] = [
 
 const CUSTOM_FACE = '__custom__'
 
-type VariantConfig = {
+export type VariantConfig = {
   label?: string
   weight?: number
   prompt?: string
@@ -67,8 +67,6 @@ export function SdrInspector({
   const [config, setConfig] = useState<AgentConfigResponse | null>(null)
   const [variantA, setVariantA] = useState<VariantConfig>({})
   const [variantB, setVariantB] = useState<VariantConfig>({})
-  const [activeTab, setActiveTab] = useState('A')
-
   useEffect(() => {
     if (!open || !agentId) return
     let cancelled = false
@@ -83,7 +81,6 @@ export function SdrInspector({
         setConfig(data)
         setVariantA(data.config?.variants?.A || {})
         setVariantB(data.config?.variants?.B || {})
-        setActiveTab('A')
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -132,7 +129,7 @@ export function SdrInspector({
     }
   }
 
-  const snippet = `<script src="${apiBase}/embed/aiorg-sdr.js"></script>\n<aiorg-sdr embed-key="${embedKey}" api-base="${apiBase}"></aiorg-sdr>`
+  const snippet = tavusEmbedSnippet(embedKey)
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -154,24 +151,12 @@ export function SdrInspector({
                 {config.name} · v{config.version_num} · {config.handler_ref}
               </p>
 
-              <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-                <TabsList className="w-full">
-                  <TabsTrigger value="A" className="flex-1">
-                    Variant A
-                    {variantA.label ? ` · ${variantA.label}` : ''}
-                  </TabsTrigger>
-                  <TabsTrigger value="B" className="flex-1">
-                    Variant B
-                    {variantB.label ? ` · ${variantB.label}` : ''}
-                  </TabsTrigger>
-                </TabsList>
-                <TabsContent value="A" className="mt-3">
-                  <VariantEditor value={variantA} onChange={setVariantA} />
-                </TabsContent>
-                <TabsContent value="B" className="mt-3">
-                  <VariantEditor value={variantB} onChange={setVariantB} />
-                </TabsContent>
-              </Tabs>
+              <TavusConversationEditor
+                variantA={variantA}
+                variantB={variantB}
+                onVariantAChange={setVariantA}
+                onVariantBChange={setVariantB}
+              />
 
               <div className="space-y-2">
                 <Label>Embed snippet</Label>
@@ -189,12 +174,62 @@ export function SdrInspector({
   )
 }
 
+export type TavusConversationEditorProps = {
+  variantA: VariantConfig
+  variantB: VariantConfig
+  onVariantAChange: (next: VariantConfig) => void
+  onVariantBChange: (next: VariantConfig) => void
+  disabled?: boolean
+}
+
+export function TavusConversationEditor({
+  variantA,
+  variantB,
+  onVariantAChange,
+  onVariantBChange,
+  disabled,
+}: TavusConversationEditorProps) {
+  const [activeTab, setActiveTab] = useState('A')
+
+  return (
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+      <TabsList className="w-full">
+        <TabsTrigger value="A" className="flex-1" disabled={disabled}>
+          Variant A
+          {variantA.label ? ` · ${variantA.label}` : ''}
+        </TabsTrigger>
+        <TabsTrigger value="B" className="flex-1" disabled={disabled}>
+          Variant B
+          {variantB.label ? ` · ${variantB.label}` : ''}
+        </TabsTrigger>
+      </TabsList>
+      <TabsContent value="A" className="mt-3">
+        <VariantEditor value={variantA} onChange={onVariantAChange} disabled={disabled} />
+      </TabsContent>
+      <TabsContent value="B" className="mt-3">
+        <VariantEditor value={variantB} onChange={onVariantBChange} disabled={disabled} />
+      </TabsContent>
+    </Tabs>
+  )
+}
+
+export function tavusEmbedSnippet(embedKey: string): string {
+  return `<script src="${apiBase}/embed/aiorg-sdr.js"></script>\n<aiorg-sdr embed-key="${embedKey}" api-base="${apiBase}"></aiorg-sdr>`
+}
+
+export function embedKeyForAgentSlug(slug: string | undefined): string {
+  if (slug === 'in-app-ai-support') return 'pk_dogfood_in_app_support'
+  return 'pk_dogfood_inbound_sdr'
+}
+
 function VariantEditor({
   value,
   onChange,
+  disabled,
 }: {
   value: VariantConfig
   onChange: (next: VariantConfig) => void
+  disabled?: boolean
 }) {
   const faceId = value.replica_id || ''
   const known = STOCK_FACES.some((f) => f.id === faceId)
@@ -206,6 +241,7 @@ function VariantEditor({
         <Label>Label</Label>
         <Input
           value={value.label || ''}
+          disabled={disabled}
           onChange={(e) => onChange({ ...value, label: e.target.value })}
         />
       </div>
@@ -213,6 +249,7 @@ function VariantEditor({
         <Label>Weight</Label>
         <Input
           type="number"
+          disabled={disabled}
           value={value.weight ?? 0}
           onChange={(e) => onChange({ ...value, weight: Number(e.target.value) })}
         />
@@ -220,7 +257,8 @@ function VariantEditor({
       <div className="grid gap-2">
         <Label>Face / backdrop</Label>
         <select
-          className="h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+          disabled={disabled}
+          className="h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
           value={selectValue}
           onChange={(e) => {
             const next = e.target.value
@@ -247,6 +285,7 @@ function VariantEditor({
           <Label>Custom face id</Label>
           <Input
             value={value.replica_id || ''}
+            disabled={disabled}
             placeholder="r…"
             onChange={(e) => onChange({ ...value, replica_id: e.target.value })}
           />
@@ -256,6 +295,7 @@ function VariantEditor({
         <Label>Speech pace ({(value.tts_speed ?? 1.15).toFixed(2)})</Label>
         <Input
           type="range"
+          disabled={disabled}
           min={0.7}
           max={1.2}
           step={0.05}
@@ -268,6 +308,7 @@ function VariantEditor({
         <Label>Greeting</Label>
         <Input
           value={value.greeting || ''}
+          disabled={disabled}
           onChange={(e) => onChange({ ...value, greeting: e.target.value })}
         />
       </div>
@@ -275,6 +316,7 @@ function VariantEditor({
         <Label>Prompt (methodology + variation)</Label>
         <Textarea
           className="min-h-32"
+          disabled={disabled}
           value={value.prompt || ''}
           onChange={(e) => onChange({ ...value, prompt: e.target.value })}
         />

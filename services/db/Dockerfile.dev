@@ -7,3 +7,4 @@ COPY migrations/004_guidance_node_kind.sql /docker-entrypoint-initdb.d/004_guida
 COPY migrations/005_crm_specialist_contexts.sql /docker-entrypoint-initdb.d/005_crm_specialist_contexts.sql
 COPY migrations/006_context_department.sql /docker-entrypoint-initdb.d/006_context_department.sql
 COPY migrations/007_agent_version_outputs.sql /docker-entrypoint-initdb.d/007_agent_version_outputs.sql
+COPY migrations/008_node_arch_and_secrets.sql /docker-entrypoint-initdb.d/008_node_arch_and_secrets.sql

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aiorg import db
 from aiorg.auth import AuthContext, app_env, get_auth_context
+from aiorg.nodes import has_min_permission, resolve_node_permission
 from aiorg.jsonutil import jsonable
 from aiorg.ratelimit import embed_session_limiter
 from aiorg.seed import seed_dogfood
@@ -297,8 +298,16 @@ def get_agent_config(
                 (auth.tenant_id, agent_id),
             )
             row = cur.fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="agent not found")
+            if not row:
+                raise HTTPException(status_code=404, detail="agent not found")
+            effective = resolve_node_permission(
+                conn,
+                auth=auth,
+                department=row["department"],
+                agent_id=agent_id,
+            )
+            if not has_min_permission(effective, "view"):
+                raise HTTPException(status_code=403, detail="insufficient permission")
     return jsonable(row)
 
 
@@ -314,7 +323,7 @@ def put_agent_config(
                 """
                 select a.*, av.version_num, av.executor_kind, av.handler_ref,
                        av.connection_id, av.trigger_mode, av.debounce_seconds,
-                       av.prompt, av.model
+                       av.prompt, av.model, av.allow_internet_access, av.template_ref
                 from agents a
                 join agent_versions av on av.id = a.active_version_id
                 where a.tenant_id = %s and a.id = %s
@@ -325,6 +334,14 @@ def put_agent_config(
             agent = cur.fetchone()
             if not agent:
                 raise HTTPException(status_code=404, detail="agent not found")
+            effective = resolve_node_permission(
+                conn,
+                auth=auth,
+                department=agent["department"],
+                agent_id=agent_id,
+            )
+            if not has_min_permission(effective, "edit"):
+                raise HTTPException(status_code=403, detail="insufficient permission")
 
             config = body.config
             if agent["handler_ref"] == "specialist.tavus_sdr":
@@ -340,8 +357,8 @@ def put_agent_config(
                 insert into agent_versions (
                   id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
                   connection_id, config, trigger_mode, debounce_seconds, created_by,
-                  prompt, model
-                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                  prompt, model, allow_internet_access, template_ref
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     new_version_id,
@@ -357,6 +374,8 @@ def put_agent_config(
                     body.created_by or auth.actor_id,
                     agent.get("prompt"),
                     agent.get("model"),
+                    bool(agent.get("allow_internet_access", False)),
+                    agent.get("template_ref"),
                 ),
             )
             cur.execute(
@@ -433,6 +452,25 @@ def list_agent_sessions(
         with conn.cursor() as cur:
             cur.execute(
                 """
+                select id, department
+                from agents
+                where tenant_id = %s and id = %s
+                """,
+                (auth.tenant_id, agent_id),
+            )
+            agent = cur.fetchone()
+            if not agent:
+                raise HTTPException(status_code=404, detail="agent not found")
+            effective = resolve_node_permission(
+                conn,
+                auth=auth,
+                department=agent["department"],
+                agent_id=agent_id,
+            )
+            if not has_min_permission(effective, "view"):
+                raise HTTPException(status_code=403, detail="insufficient permission")
+            cur.execute(
+                """
                 select id, variant_key, external_session_id, status, duration_sec,
                        metadata, created_at, ended_at
                 from agent_sessions
@@ -444,27 +482,6 @@ def list_agent_sessions(
             )
             rows = cur.fetchall()
     return {"sessions": [jsonable(r) for r in rows]}
-
-
-@router.get("/v1/contexts/{context_id}/children")
-def list_context_children(
-    context_id: UUID,
-    auth: AuthContext = Depends(get_auth_context),
-) -> dict[str, Any]:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                select id, path, title, metadata, current_version_id, created_at
-                from contexts
-                where tenant_id = %s and parent_context_id = %s and not is_archived
-                order by created_at desc
-                limit 100
-                """,
-                (auth.tenant_id, context_id),
-            )
-            rows = cur.fetchall()
-    return {"children": [jsonable(r) for r in rows]}
 
 
 @router.get("/v1/usage/summary")

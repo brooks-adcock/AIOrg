@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from aiorg import db
 from aiorg.auth import AuthContext, get_auth_context
+from aiorg.nodes import has_min_permission, resolve_all_node_permissions, resolve_node_permission
 
 router = APIRouter(tags=["graph"])
 
@@ -48,6 +49,43 @@ def _kind_for_agent(executor_kind: str) -> str:
     return "agent-llm"
 
 
+def _require_graph_node_view(
+    conn: Any,
+    *,
+    auth: AuthContext,
+    node_id: UUID,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select department from contexts where tenant_id = %s and id = %s",
+            (auth.tenant_id, node_id),
+        )
+        row = cur.fetchone()
+        if row:
+            effective = resolve_node_permission(
+                conn,
+                auth=auth,
+                department=row["department"],
+                context_id=node_id,
+            )
+        else:
+            cur.execute(
+                "select department from agents where tenant_id = %s and id = %s",
+                (auth.tenant_id, node_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="graph node not found")
+            effective = resolve_node_permission(
+                conn,
+                auth=auth,
+                department=row["department"],
+                agent_id=node_id,
+            )
+    if not has_min_permission(effective, "view"):
+        raise HTTPException(status_code=403, detail="insufficient permission")
+
+
 @router.get("/v1/graph")
 def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     with db.connect(tenant_id=auth.tenant_id) as conn:
@@ -55,7 +93,8 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             cur.execute(
                 """
                 select c.id, c.node_kind, c.title, c.path, c.metadata, c.schema_ref,
-                       c.department, p.x, p.y
+                       c.department, c.description, c.is_enabled, c.collection_mode,
+                       p.x, p.y
                 from contexts c
                 left join graph_node_positions p
                   on p.tenant_id = c.tenant_id
@@ -74,7 +113,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
 
             cur.execute(
                 """
-                select a.id, a.slug, a.name, a.department, a.is_enabled,
+                select a.id, a.slug, a.name, a.department, a.is_enabled, a.description,
                        av.executor_kind, av.handler_ref, av.config,
                        p.x, p.y
                 from agents a
@@ -126,43 +165,126 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
                 for row in cur.fetchall()
             }
 
-    nodes: list[dict[str, Any]] = []
-    for row in contexts:
-        context_id = str(row["id"])
-        metadata = row["metadata"] or {}
-        node_dict: dict[str, Any] = {
-            "id": context_id,
-            "node_type": "context",
-            "kind": row["node_kind"],
-            "title": row["title"],
-            "subtitle": metadata.get("canvas_subtitle") or row["path"],
-            "department": row["department"],
-            "x": float(row["x"] if row["x"] is not None else 0),
-            "y": float(row["y"] if row["y"] is not None else 0),
-        }
-        if row["schema_ref"]:
-            node_dict["schema_ref"] = row["schema_ref"]
-        nodes.append(node_dict)
+            cur.execute(
+                """
+                select context_id, count(*)::int as n
+                from node_flags
+                where tenant_id = %s and context_id is not null and not addressed
+                group by context_id
+                """,
+                (auth.tenant_id,),
+            )
+            context_flag_counts = {
+                row["context_id"]: row["n"] for row in cur.fetchall()
+            }
 
-    for row in agents:
-        agent_id = str(row["id"])
-        kind = _kind_for_agent(row["executor_kind"])
-        config = row["config"] or {}
-        node: dict[str, Any] = {
-            "id": agent_id,
-            "node_type": "agent",
-            "kind": kind,
-            "slug": row["slug"],
-            "title": row["name"],
-            "subtitle": config.get("canvas_subtitle") or row["handler_ref"] or row["slug"],
-            "department": row["department"],
-            "x": float(row["x"] if row["x"] is not None else 0),
-            "y": float(row["y"] if row["y"] is not None else 0),
-        }
-        status = config.get("canvas_status")
-        if status:
-            node["status"] = status
-        nodes.append(node)
+            cur.execute(
+                """
+                select agent_id, count(*)::int as n
+                from node_flags
+                where tenant_id = %s and agent_id is not null and not addressed
+                group by agent_id
+                """,
+                (auth.tenant_id,),
+            )
+            agent_flag_counts = {row["agent_id"]: row["n"] for row in cur.fetchall()}
+
+        context_perms, agent_perms = resolve_all_node_permissions(
+            conn,
+            auth=auth,
+            contexts=contexts,
+            agents=agents,
+        )
+
+        nodes: list[dict[str, Any]] = []
+        for row in contexts:
+            context_id = str(row["id"])
+            effective = context_perms[row["id"]]
+            metadata = row["metadata"] or {}
+            description = row["description"] or metadata.get("canvas_subtitle") or row["path"]
+            if effective == "minimum":
+                nodes.append(
+                    {
+                        "id": context_id,
+                        "node_type": "context",
+                        "kind": row["node_kind"],
+                        "title": row["title"],
+                        "department": row["department"],
+                        "is_enabled": bool(row["is_enabled"]),
+                        "effective_permission": "minimum",
+                        "x": float(row["x"] if row["x"] is not None else 0),
+                        "y": float(row["y"] if row["y"] is not None else 0),
+                    }
+                )
+                continue
+            node_dict: dict[str, Any] = {
+                "id": context_id,
+                "node_type": "context",
+                "kind": row["node_kind"],
+                "title": row["title"],
+                "subtitle": description,
+                "description": description,
+                "department": row["department"],
+                "is_enabled": bool(row["is_enabled"]),
+                "open_flag_count": int(context_flag_counts.get(row["id"], 0)),
+                "effective_permission": effective,
+                "x": float(row["x"] if row["x"] is not None else 0),
+                "y": float(row["y"] if row["y"] is not None else 0),
+            }
+            if row["node_kind"] == "collection":
+                node_dict["collection_mode"] = row["collection_mode"]
+            if row["schema_ref"]:
+                node_dict["schema_ref"] = row["schema_ref"]
+            nodes.append(node_dict)
+
+        for row in agents:
+            agent_id = str(row["id"])
+            effective = agent_perms[row["id"]]
+            kind = _kind_for_agent(row["executor_kind"])
+            config = row["config"] or {}
+            description = (
+                row["description"]
+                or config.get("canvas_subtitle")
+                or row["handler_ref"]
+                or row["slug"]
+            )
+            if effective == "minimum":
+                nodes.append(
+                    {
+                        "id": agent_id,
+                        "node_type": "agent",
+                        "kind": kind,
+                        "slug": row["slug"],
+                        "title": row["name"],
+                        "department": row["department"],
+                        "is_enabled": bool(row["is_enabled"]),
+                        "effective_permission": "minimum",
+                        "x": float(row["x"] if row["x"] is not None else 0),
+                        "y": float(row["y"] if row["y"] is not None else 0),
+                    }
+                )
+                continue
+            node: dict[str, Any] = {
+                "id": agent_id,
+                "node_type": "agent",
+                "kind": kind,
+                "slug": row["slug"],
+                "title": row["name"],
+                "subtitle": description,
+                "description": description,
+                "department": row["department"],
+                "is_enabled": bool(row["is_enabled"]),
+                "open_flag_count": int(agent_flag_counts.get(row["id"], 0)),
+                "effective_permission": effective,
+                "x": float(row["x"] if row["x"] is not None else 0),
+                "y": float(row["y"] if row["y"] is not None else 0),
+            }
+            if row["handler_ref"]:
+                node["handler_ref"] = row["handler_ref"]
+            status = config.get("canvas_status")
+            if status:
+                node["status"] = status
+            nodes.append(node)
 
     edges: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -215,6 +337,7 @@ def put_graph_positions(
                     )
                 if not cur.fetchone():
                     raise HTTPException(status_code=404, detail="graph node not found")
+                _require_graph_node_view(conn, auth=auth, node_id=position.node_id)
                 cur.execute(
                     """
                     insert into graph_node_positions (
@@ -262,6 +385,8 @@ def put_graph_routes(
                     cur, auth.tenant_id, route.target
                 ):
                     raise HTTPException(status_code=404, detail="graph node not found")
+                _require_graph_node_view(conn, auth=auth, node_id=route.source)
+                _require_graph_node_view(conn, auth=auth, node_id=route.target)
                 points = [{"x": point.x, "y": point.y} for point in route.points]
                 if not points:
                     cur.execute(

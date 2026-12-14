@@ -137,7 +137,29 @@ def test_graph_seed_and_positions_persist() -> None:
     assert escalations["kind"] == "collection"
     assert "Support Agent" in titles
     support_agent = next(node for node in graph["nodes"] if node["title"] == "Support Agent")
-    assert support_agent["kind"] == "agent-specialist"
+    assert support_agent["kind"] == "agent-llm"
+    competitive_researcher = next(node for node in graph["nodes"] if node["title"] == "Competitive Researcher")
+    assert competitive_researcher["kind"] == "agent-llm"
+    assert competitive_researcher["open_flag_count"] >= 1
+    engineering_planning = next(node for node in graph["nodes"] if node["title"] == "Engineering Planning")
+    assert engineering_planning["kind"] == "agent-llm"
+    engineering_manager = next(node for node in graph["nodes"] if node["title"] == "Engineering Manager")
+    assert engineering_manager["kind"] == "agent-llm"
+    specialist_slugs = {
+        node["slug"] for node in graph["nodes"] if node["kind"] == "agent-specialist"
+    }
+    assert specialist_slugs == {"inbound-sdr", "in-app-ai-support", "agent-supervisor"}
+    conversations_node = next(
+        node for node in graph["nodes"] if node["title"] == "Account & Prospect Conversations"
+    )
+    assert conversations_node["collection_mode"] == "append_only"
+    assert accounts_node["collection_mode"] == "keyed"
+    assert opportunities_node["collection_mode"] == "keyed"
+    for node in graph["nodes"]:
+        assert "description" in node
+        assert "is_enabled" in node
+        assert "open_flag_count" in node
+        assert "effective_permission" in node
     assert "Zendesk Updater" in titles
     zendesk_updater = next(node for node in graph["nodes"] if node["title"] == "Zendesk Updater")
     assert zendesk_updater["kind"] == "agent-llm"
