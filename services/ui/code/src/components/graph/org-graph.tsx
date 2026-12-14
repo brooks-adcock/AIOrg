@@ -1063,10 +1063,8 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
         onBoundaryDrag={onBoundaryDrag}
         onBoundaryDragEnd={onBoundaryDragEnd}
       />
-      <Panel position="top-right" className="mt-3 mr-3">
-        <p className="rounded-md border border-border bg-card px-3 py-1.5 text-sm text-muted-foreground shadow-sm">
-          right click for options
-        </p>
+      <Panel position="top-right" className="pointer-events-none mt-3 mr-3 select-none">
+        <p className="text-xs text-muted-foreground">Right-click for options</p>
       </Panel>
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--canvas-grid)" />
       <Controls className="!rounded-md !border !border-border !bg-card !shadow-sm" showInteractive={false} />
