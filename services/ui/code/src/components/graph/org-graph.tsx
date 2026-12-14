@@ -149,9 +149,10 @@ type NewNodeDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreated: () => Promise<void>
+  initialPosition?: { x: number; y: number } | null
 }
 
-function NewNodeDialog({ open, onOpenChange, onCreated }: NewNodeDialogProps) {
+function NewNodeDialog({ open, onOpenChange, onCreated, initialPosition }: NewNodeDialogProps) {
   const [tab, setTab] = useState<'agent' | 'context'>('agent')
   const [submitting, setSubmitting] = useState(false)
   const [agentName, setAgentName] = useState('')
@@ -228,6 +229,9 @@ function NewNodeDialog({ open, onOpenChange, onCreated }: NewNodeDialogProps) {
             executor_kind: executorKind,
             model: 'claude-sonnet-4-6',
             prompt: agentPrompt.trim() || `You are ${name}.`,
+            ...(initialPosition
+              ? { x: initialPosition.x, y: initialPosition.y }
+              : {}),
           }),
         })
         if (!res.ok) {
@@ -256,6 +260,10 @@ function NewNodeDialog({ open, onOpenChange, onCreated }: NewNodeDialogProps) {
         }
         if (ctxNodeKind === 'collection') {
           body.collection_mode = ctxCollectionMode
+        }
+        if (initialPosition) {
+          body.x = initialPosition.x
+          body.y = initialPosition.y
         }
         const res = await fetch(`${apiBase}/v1/contexts`, {
           method: 'POST',
@@ -289,6 +297,7 @@ function NewNodeDialog({ open, onOpenChange, onCreated }: NewNodeDialogProps) {
     ctxPath,
     ctxTitle,
     executorKind,
+    initialPosition,
     onCreated,
     onOpenChange,
     tab,
@@ -666,8 +675,31 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
   const [layingOut, setLayingOut] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [newNodeOpen, setNewNodeOpen] = useState(false)
+  const [newNodePosition, setNewNodePosition] = useState<{ x: number; y: number } | null>(null)
+  const [paneMenu, setPaneMenu] = useState<{
+    clientX: number
+    clientY: number
+    flowX: number
+    flowY: number
+  } | null>(null)
   const boundaryDragRef = useRef<BoundaryDragSnapshot | null>(null)
-  const { fitView, getNodes } = useReactFlow<GraphFlowNode>()
+  const { fitView, getNodes, screenToFlowPosition } = useReactFlow<GraphFlowNode>()
+
+  const closePaneMenu = useCallback(() => setPaneMenu(null), [])
+
+  const onMapContextMenu = useCallback(
+    (event: { preventDefault(): void; clientX: number; clientY: number }) => {
+      event.preventDefault()
+      const flow = screenToFlowPosition({ x: event.clientX, y: event.clientY })
+      setPaneMenu({
+        clientX: event.clientX,
+        clientY: event.clientY,
+        flowX: Math.round(flow.x / GRID) * GRID,
+        flowY: Math.round(flow.y / GRID) * GRID,
+      })
+    },
+    [screenToFlowPosition],
+  )
 
   const onRouteCommit = useCallback(
     (_edgeId: string, source: string, target: string, points: RoutePoint[]) => {
@@ -1010,6 +1042,9 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
       onEdgesChange={onEdgesChange}
       onConnect={onConnect}
       onNodeClick={onNodeClick}
+      onPaneClick={closePaneMenu}
+      onPaneContextMenu={onMapContextMenu}
+      onNodeContextMenu={onMapContextMenu}
       onNodeMouseEnter={(_, node) => setHoveredNodeId(node.id)}
       onNodeMouseLeave={() => setHoveredNodeId(null)}
       onNodeDragStop={onNodeDragStop}
@@ -1028,21 +1063,10 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
         onBoundaryDrag={onBoundaryDrag}
         onBoundaryDragEnd={onBoundaryDragEnd}
       />
-      <Panel position="top-right" className="mt-3 mr-3 flex gap-2">
-        <Button type="button" variant="secondary" size="sm" onClick={() => setNewNodeOpen(true)}>
-          <PlusIcon />
-          New Node
-        </Button>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          disabled={layingOut}
-          onClick={() => setConfirmOpen(true)}
-        >
-          <BroomSparklesIcon />
-          {layingOut ? 'Arranging…' : 'Feng shui'}
-        </Button>
+      <Panel position="top-right" className="mt-3 mr-3">
+        <p className="rounded-md border border-border bg-card px-3 py-1.5 text-sm text-muted-foreground shadow-sm">
+          right click for options
+        </p>
       </Panel>
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--canvas-grid)" />
       <Controls className="!rounded-md !border !border-border !bg-card !shadow-sm" showInteractive={false} />
@@ -1054,7 +1078,60 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
         nodeColor="var(--muted-foreground)"
       />
     </ReactFlow>
-    <NewNodeDialog open={newNodeOpen} onOpenChange={setNewNodeOpen} onCreated={onGraphInvalidate} />
+    {paneMenu ? (
+      <>
+        <div
+          className="fixed inset-0 z-50"
+          aria-hidden
+          onClick={closePaneMenu}
+          onContextMenu={(event) => {
+            event.preventDefault()
+            closePaneMenu()
+          }}
+        />
+        <div
+          role="menu"
+          className="fixed z-50 min-w-40 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
+          style={{ left: paneMenu.clientX, top: paneMenu.clientY }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="relative flex w-full cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none hover:bg-accent hover:text-accent-foreground"
+            onClick={() => {
+              setNewNodePosition({ x: paneMenu.flowX, y: paneMenu.flowY })
+              setNewNodeOpen(true)
+              closePaneMenu()
+            }}
+          >
+            <PlusIcon className="size-4" />
+            New node
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={layingOut || nodes.length === 0}
+            className="relative flex w-full cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+            onClick={() => {
+              setConfirmOpen(true)
+              closePaneMenu()
+            }}
+          >
+            <BroomSparklesIcon className="size-4" />
+            {layingOut ? 'Arranging…' : 'Tidy Up Layout'}
+          </button>
+        </div>
+      </>
+    ) : null}
+    <NewNodeDialog
+      open={newNodeOpen}
+      onOpenChange={(open) => {
+        setNewNodeOpen(open)
+        if (!open) setNewNodePosition(null)
+      }}
+      onCreated={onGraphInvalidate}
+      initialPosition={newNodePosition}
+    />
     <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
       <DialogContent>
         <DialogHeader>
