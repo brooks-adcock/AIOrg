@@ -1,0 +1,76 @@
+{
+  "branch": "26_12_14_node_wizard",
+  "created": "2026-12-14",
+  "goal": "Replace the flat NewNodeDialog with a guided, multi-step Node Creation Wizard spanning three top-level categories (Agent, Context, Connector), template-driven defaults (including context templates and opinionated recommended Context wiring), Tavus-only Specialist creation (excluding Agent Supervisor), directional Push/Pull Connector creation (single-node Specialist Connectors for deterministic pulls vs. 2-node Connector + Agent pairs for MCP connectors), forced-off unbound connectors in UI and API, auto-opened right-hand NodeDrawer on creation, aligned 8-provider Connection Secrets list, and Push/Pull naming standardization across the starter graph.",
+  "non_goals": [
+    "Inline creation of missing recommended Context nodes inside the Agent or Connector wizard (keep v1 lean; auto-select if present, otherwise wire in the drawer)",
+    "Prompt co-editing chat inside the wizard (remains in the right-hand NodeDrawer Configure tab)",
+    "Exposing Agent Supervisor as a user-creatable Specialist option",
+    "Listing unimplemented or coming-soon connector providers in the Connector search",
+    "Moving python_connector out of the agents/agent_versions tables or introducing /v1/nodes routes"
+  ],
+  "constraints": [
+    "Preserve unified agents/agent_versions and contexts/context_versions models and /v1/agents + /v1/contexts API routes",
+    "Step 1 presents three categories: Agent (Basic Agent, Specialist Agent), Context (Guidance, Document, Collection), and Connector (Connector)",
+    "Department is pre-selected from the right-clicked swimlane as an editable dropdown; slug (agents/connectors) and path (contexts) are hidden and auto-derived",
+    "Every template picker includes a Blank / None of these option",
+    "Specialist Agent keeps a Specialist picker step for framework extensibility, with only Tavus Conversation selectable for now (Agent Supervisor excluded)",
+    "Connector search covers only the 8 implemented providers (Salesforce, Zendesk, Gong, Jira, Notion, GitHub, Cursor, Zoom), defaulted to providers already present in the project",
+    "Connectors are always directional (Pull or Push); provider + direction determines whether the wizard creates a single deterministic Specialist Connector (Gong Pull, Zoom Pull, Salesforce Pull) or a wired 2-node Connector + Agent pair",
+    "Connectors without a bound Connection Secret can be created, must be forced is_enabled = false with a clear warning, and the API must reject enabling an unbound connector until a secret is bound",
+    "After creation, auto-open the right-hand NodeDrawer (Connector drawer if secret-unbound, otherwise the created Agent/paired Agent or Context drawer)",
+    "Standardize external starter node names on Push/Pull (leaving internal Account Updater and Opportunity Updater unchanged)",
+    "UI uses design tokens only — no raw colors or arbitrary Tailwind values; npm run lint and npm run build must pass"
+  ],
+  "acceptance_checks": [
+    "Migration 009 extends node_templates for context templates, connector direction (pull/push), handler_ref, and opinionated recommended_input_paths / recommended_output_paths, and renames existing starter Sync/Updater slugs to Pull/Push without duplicating nodes",
+    "POST /v1/agents forces is_enabled = false when executor_kind = 'python_connector' and connection_id is null, and PATCH /v1/agents/{id} rejects is_enabled = true with 400 when a connector has no bound connection_id",
+    "GET /v1/templates returns agent, specialist, context, and directional connector-agent templates filterable by target_type, executor_kind, context_node_kind, target_connector_type, and direction",
+    "Right-clicking any department swimlane and choosing New node opens the multi-step wizard with that department pre-selected in the dropdown and slug/path hidden",
+    "Wizard supports all four creation flows end-to-end (Basic Agent, Specialist Agent Tavus, Context Guidance/Document/Collection, and Connector single-node Pull + 2-node MCP Pull/Push) with template recommended-context auto-selection and auto-opened NodeDrawer",
+    "Connection Secrets UI provider list matches the backend's 8 implemented providers",
+    "Starter graph, docs, and tests reflect the 9 renamed Push/Pull external nodes while keeping Account Updater and Opportunity Updater unchanged",
+    "All backend pytest suites plus UI npm run lint and npm run build pass"
+  ],
+  "touch_list": {
+    "modify": [
+      "docs/prd/nodes.md",
+      "docs/prd/prd.md",
+      "docs/architecture/data_architecture.md",
+      "docs/architecture/data_model.mmd",
+      "docs/architecture/data_dictionary.md",
+      "docs/architecture/api_contract.md",
+      "services/db/Dockerfile.dev",
+      "services/api/code/aiorg/nodes.py",
+      "services/api/code/handlers/nodes.py",
+      "services/api/code/aiorg/seed.py",
+      "services/api/code/tests/test_nodes.py",
+      "services/api/code/tests/test_graph.py",
+      "services/api/code/tests/test_secrets.py",
+      "services/ui/code/src/App.tsx",
+      "services/ui/code/src/components/graph/org-graph.tsx",
+      "services/ui/code/src/components/graph/node-drawer.tsx",
+      "services/ui/code/src/components/secrets/connection-secrets-view.tsx"
+    ],
+    "create": [
+      "docs/changes/26_12_14_node_wizard/change_contract.json",
+      "docs/changes/26_12_14_node_wizard/decision_log.md",
+      "docs/changes/26_12_14_node_wizard/distillation.md",
+      "docs/changes/26_12_14_node_wizard/approach.md",
+      "docs/changes/26_12_14_node_wizard/plan.md",
+      "docs/changes/26_12_14_node_wizard/testing_plan.md",
+      "docs/changes/26_12_14_node_wizard/notes.md",
+      "services/db/migrations/009_node_wizard_templates.sql",
+      "services/ui/code/src/components/graph/node-wizard-dialog.tsx",
+      "services/ui/code/src/lib/connector-catalog.ts"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Unbound python_connector nodes (connection_id IS NULL) can never have is_enabled = true (enforced in both UI and API)",
+    "Agent Supervisor is never offered as a user-creatable Specialist option in the wizard",
+    "Guidance contexts enforce inputs = [] and Document contexts enforce single-writer ownership even when wired via wizard templates",
+    "Existing /v1/agents and /v1/contexts contracts remain backward-compatible for direct API callers",
+    "UI uses design tokens only (npm run lint token check passes)"
+  ]
+}
