@@ -260,6 +260,8 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
         if reset and tenant_existed:
             _wipe_dogfood_reset_state(conn, tenant_id=tenant_id)
 
+        populate_sample_data = (not tenant_existed) or reset or force
+
         _ensure_node_templates(conn)
         connector_connections = _ensure_connector_connections(conn, tenant_id)
 
@@ -281,9 +283,10 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
             collection_id=collection_id,
             agent_id=agent_id,
             connector_connections=connector_connections,
+            populate_sample_data=populate_sample_data,
         )
 
-        if reset:
+        if populate_sample_data:
             with conn.cursor() as cur:
                 cur.execute(
                     "delete from agent_runs where tenant_id = %s and status = 'pending'",
@@ -527,6 +530,7 @@ def _ensure_canvas_stubs(
     collection_id: UUID,
     agent_id: UUID,
     connector_connections: dict[str, UUID],
+    populate_sample_data: bool = True,
 ) -> None:
     """Seed the provisional canvas graph. Existing arranged positions are kept."""
     with conn.cursor() as cur:
@@ -637,6 +641,7 @@ def _ensure_canvas_stubs(
             title=title,
             subtitle=subtitle,
             department=CONTEXT_DEPARTMENT_BY_PATH[path],
+            populate_sample_data=populate_sample_data,
         )
 
     crm_collections = crm.ensure_crm_collections(conn, tenant_id)
@@ -1120,6 +1125,7 @@ def _ensure_canvas_stubs(
             spec=spec,
             contexts=contexts,
             connector_connections=connector_connections,
+            populate_sample_data=populate_sample_data,
         )
 
     _ensure_in_app_support_surface(conn, tenant_id=tenant_id, agent_id=agents["support"])
@@ -1331,7 +1337,8 @@ def _ensure_canvas_stubs(
     _drop_stale_statuses_sources(conn, tenant_id=tenant_id, agent_ids=list(agents.values()))
     _remove_feature_analysis(conn, tenant_id)
     _remove_legacy_crm_nodes(conn, tenant_id)
-    _ensure_dogfood_crm_data(conn, tenant_id=tenant_id, contexts=contexts)
+    if populate_sample_data:
+        _ensure_dogfood_crm_data(conn, tenant_id=tenant_id, contexts=contexts)
     _assign_context_departments(conn, tenant_id)
     for spec in agent_specs:
         output_agent_keys = spec.get("output_agent_keys") or []
@@ -1590,6 +1597,7 @@ def _ensure_stub_context(
     title: str,
     subtitle: str,
     department: str,
+    populate_sample_data: bool = True,
 ) -> UUID:
     collection_mode = (
         "append_only"
@@ -1649,7 +1657,9 @@ def _ensure_stub_context(
                 ),
             )
 
-    if node_kind in ("document", "guidance") and current_version_id is None:
+    if current_version_id is None and (
+        node_kind == "guidance" or (node_kind == "document" and populate_sample_data)
+    ):
         commit.commit_document(
             conn,
             tenant_id=tenant_id,
@@ -1770,6 +1780,7 @@ def _ensure_stub_agent(
     spec: dict[str, Any],
     contexts: dict[str, UUID],
     connector_connections: dict[str, UUID],
+    populate_sample_data: bool = True,
 ) -> UUID:
     output_context_keys = list(
         spec.get("output_context_keys")
@@ -1796,10 +1807,11 @@ def _ensure_stub_agent(
             )
             version_id = row["active_version_id"]
             if spec["executor_kind"] == "llm":
-                cur.execute(
-                    "update agents set is_enabled = true where id = %s",
-                    (row["id"],),
-                )
+                if populate_sample_data:
+                    cur.execute(
+                        "update agents set is_enabled = true where id = %s",
+                        (row["id"],),
+                    )
                 cur.execute(
                     """
                     update agent_versions
@@ -1888,7 +1900,7 @@ def _ensure_stub_agent(
                     is_enabled,
                 ),
             )
-        elif is_enabled:
+        elif is_enabled and populate_sample_data:
             cur.execute(
                 "update agents set is_enabled = true where id = %s",
                 (agent_id,),

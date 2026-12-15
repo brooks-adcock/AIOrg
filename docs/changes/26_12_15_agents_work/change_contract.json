@@ -52,6 +52,9 @@
     ],
     "create": [
       "scripts/clear_dogfood.py",
+      "scripts/turn_on_some.py",
+      "scripts/send_test_call.py",
+      "scripts/fixtures/calls/meridian_eval_debrief.md",
       "docs/changes/26_12_15_agents_work/approach.md",
       "docs/changes/26_12_15_agents_work/change_contract.json",
       "docs/changes/26_12_15_agents_work/decision_log.md",

@@ -375,7 +375,7 @@ def test_graph_seed_and_positions_persist() -> None:
         ),
         _auth(seed["tenant_id"]),
     )
-    seed_dogfood()
+    seed_dogfood(force=True)
     moved = next(node for node in get_graph(_auth(seed["tenant_id"]))["nodes"] if node["title"] == "Zoom Pull")
     assert moved["x"] == 42.0
     assert moved["y"] == 84.0

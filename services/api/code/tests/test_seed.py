@@ -41,7 +41,7 @@ def test_enablement_edge_triggers_run_false() -> None:
 
 
 def test_dogfood_crm_seed_idempotent_counts() -> None:
-    seed_info = seed_dogfood()
+    seed_info = seed_dogfood(force=True)
     tenant_id = UUID(seed_info["tenant_id"])
 
     def _counts() -> tuple[int, int, int, int]:
@@ -85,7 +85,7 @@ def test_dogfood_crm_seed_idempotent_counts() -> None:
 
 
 def test_dogfood_revenue_impact_totals() -> None:
-    seed = seed_dogfood()
+    seed = seed_dogfood(force=True)
     client = TestClient(create_app())
     headers = {"X-Tenant-Slug": TENANT_SLUG}
     with db.connect(admin=True) as conn:
@@ -214,7 +214,7 @@ def _dependency_graph_has_cycle(edges: list[tuple[UUID, UUID]]) -> bool:
 
 
 def test_starter_llm_agents_seeded_reactive_with_acyclic_dependencies() -> None:
-    seed = seed_dogfood()
+    seed = seed_dogfood(force=True)
     tenant_id = UUID(seed["tenant_id"])
 
     with db.connect(admin=True) as conn:
@@ -353,3 +353,107 @@ def test_seed_dogfood_reset_endpoint_clears_transient_runs_and_children() -> Non
                 (tenant_id,),
             )
             assert int(cur.fetchone()["n"]) == 3
+
+
+def test_seed_dogfood_refresh_preserves_disabled_agents_and_cleared_crm() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                update agents
+                set is_enabled = false
+                where tenant_id = %s and slug = 'product-researcher'
+                """,
+                (tenant_id,),
+            )
+            cur.execute(
+                "delete from crm_opportunities where tenant_id = %s",
+                (tenant_id,),
+            )
+            cur.execute(
+                "delete from crm_contacts where tenant_id = %s",
+                (tenant_id,),
+            )
+            cur.execute(
+                "delete from crm_accounts where tenant_id = %s",
+                (tenant_id,),
+            )
+            cur.execute(
+                "delete from external_object_links where tenant_id = %s",
+                (tenant_id,),
+            )
+            cur.execute(
+                """
+                select id from contexts
+                where tenant_id = %s and path = 'research/product-gaps'
+                """,
+                (tenant_id,),
+            )
+            gaps_ctx_id = cur.fetchone()["id"]
+            cur.execute(
+                """
+                update contexts
+                set current_version_id = null
+                where tenant_id = %s and id = %s
+                """,
+                (tenant_id, gaps_ctx_id),
+            )
+            cur.execute(
+                """
+                delete from version_sources
+                where tenant_id = %s
+                  and (
+                    context_version_id in (select id from context_versions where tenant_id = %s and context_id = %s)
+                    or source_version_id in (select id from context_versions where tenant_id = %s and context_id = %s)
+                  )
+                """,
+                (tenant_id, tenant_id, gaps_ctx_id, tenant_id, gaps_ctx_id),
+            )
+            cur.execute(
+                """
+                update context_versions
+                set parent_version_id = null, reverted_to_version_id = null
+                where tenant_id = %s and context_id = %s
+                """,
+                (tenant_id, gaps_ctx_id),
+            )
+            cur.execute(
+                """
+                delete from context_versions
+                where tenant_id = %s and context_id = %s
+                """,
+                (tenant_id, gaps_ctx_id),
+            )
+            cur.execute("delete from agent_runs where tenant_id = %s", (tenant_id,))
+
+    # Idempotent refresh (e.g. UI reload calling POST /v1/seed/dogfood)
+    seed_dogfood()
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select is_enabled from agents where tenant_id = %s and slug = 'product-researcher'",
+                (tenant_id,),
+            )
+            assert cur.fetchone()["is_enabled"] is False
+            cur.execute(
+                "select count(*)::int as n from crm_accounts where tenant_id = %s",
+                (tenant_id,),
+            )
+            assert int(cur.fetchone()["n"]) == 0
+            cur.execute(
+                "select current_version_id from contexts where tenant_id = %s and path = 'research/product-gaps'",
+                (tenant_id,),
+            )
+            assert cur.fetchone()["current_version_id"] is None
+            cur.execute(
+                "select count(*)::int as n from agent_runs where tenant_id = %s",
+                (tenant_id,),
+            )
+            assert int(cur.fetchone()["n"]) == 0
+
+    # Restore default seeded state for subsequent tests
+    seed_dogfood(reset=True)
