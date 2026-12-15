@@ -12,7 +12,7 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 |---|---|---|
 | **Context model** | Unified `contexts` tree (`node_kind`: `document`, `collection`, or `guidance`, linked via `parent_context_id`); universal **Properties + Markdown Body** item shape; `collection_mode` (`append_only` \| `keyed`) and optional `schema_ref` | Every standalone document, human-owned guidance doc (`inputs = []`), and collection child item shares one versioned `Properties + Markdown Body` structure; `append_only` collections (`Conversations`, `Meetings`) take immutable event items from multiple writers while `keyed` collections (`PRDs`, `Bugs`, `Stories`, `Issues`, `Accounts`, `Opportunities`) upsert/version items in place by key/ID. |
 | **Graph-editor wiring** | Relational `agent_version_sources` for `Context → Agent` inputs and `agent_version_outputs` for `Agent → Context` / `Agent → Agent` outputs (with DB triggers enforcing single-writer on `document` and zero-writer on `guidance`) | Single `document` nodes keep single-writer ownership while multiple agents/connectors can write to the same `collection` (or target MCP connectors) without a redundant `agents.output_context_id` column or JSON config hacks. |
-| **Executors & templates** | Unified `agents` / `agent_versions` (`executor_kind`: `llm`, `python_connector`, or `specialist`), `allow_internet_access` on `llm`, plus `node_templates` and global chat co-editing | Standard `llm` agents cover distillation, web-enabled research (`allow_internet_access`), and tool handoffs via materialized best-practice templates; `specialist` is reserved for live Tavus Conversation embeds (`Inbound SDR`, `In-App AI Support`) and `Agent Supervisor`; accepting a co-edited draft creates a new `agent_version`. |
+| **Executors & templates** | Unified `agents` / `agent_versions` (`executor_kind`: `llm`, `python_connector`, or `specialist`), `allow_internet_access` on `llm`, plus extended global `node_templates` (agent + context catalogs, Pull/Push connector templates, recommended Context paths) and global chat co-editing | Standard `llm` agents cover distillation, web-enabled research (`allow_internet_access`), and tool handoffs via materialized best-practice templates; `specialist` is reserved for live Tavus Conversation embeds (`Inbound SDR`, `In-App AI Support`) and `Agent Supervisor`; the Node Creation Wizard filters `node_templates` by `target_type`, kind, provider, and `direction`; accepting a co-edited draft creates a new `agent_version`. |
 | **Node flags & RBAC** | `node_flags` (AI/human red flags with address lifecycle) + 4-level group RBAC (`minimum` \| `view` \| `edit` \| `admin`) on department swimlanes or individual nodes (more specific wins) | `Agent Supervisor` and humans attach actionable concerns directly to nodes; swimlane defaults avoid per-node ACL drudgery while node overrides handle sensitive contexts or connectors. |
 | **Specialist agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive specialist agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
 | **Usage metering** | Append-only `usage_events` ledger shared by LLM runs and specialist sessions | Tenant billing needs one place for `llm_*_tokens`, `video_seconds`, etc.; enforcement (`UsageMeter.check_allowance`) can stub while recording stays real. |
@@ -47,7 +47,7 @@ tenants
  │    ├── agent_runs (pending | running | succeeded | skipped_noop | failed | blocked_upstream)
  │    ├── agent_surfaces (public_key, allowed_origins)  [embed / public entrypoints for specialist agents]
  │    └── agent_sessions (variant_key, external_session_id, pinned_source_version_ids)
- ├── node_templates (slug, executor_kind, target_connector_type, default_model, default_prompt, default_config)
+ ├── node_templates (target_type agent|context, executor_kind|null, context_node_kind|null, direction pull|push, handler_ref, defaults + recommended_input_paths/output_paths)
  ├── node_flags (agent_id OR context_id, concern, author_type, author_id, addressed, addressed_by, addressed_at)
  ├── rbac_groups ──► rbac_swimlane_permissions (department, permission_level) & rbac_node_permissions (agent_id OR context_id, permission_level)
  ├── usage_events (provider, meter_kind, quantity, cost_usd, metadata)  [LLM + specialist]
@@ -233,7 +233,7 @@ create index connector_connections_tenant_type_idx
 create table agents (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
-  slug text not null, -- e.g. 'gong-sync', 'product-researcher', 'jira-story-writer'
+  slug text not null, -- e.g. 'gong-pull', 'product-researcher', 'jira-push'
   name text not null,
   description text not null default '', -- canvas subtitle / agent responsibility summary
   department text not null, -- e.g. 'sales', 'marketing', 'product', 'engineering', 'cx', 'operations'
@@ -306,7 +306,7 @@ create index agent_version_sources_source_idx
   on agent_version_sources (tenant_id, source_context_id);
 
 -- Stable ID-based output edges (0..n): supports multi-writer collections, multi-context syncs
--- (e.g. Salesforce Sync -> Accounts + Opportunities), and agent -> MCP-connector edges.
+-- (e.g. Salesforce Pull -> Accounts + Opportunities), and agent -> MCP-connector edges.
 create table agent_version_outputs (
   id uuid primary key, -- UUIDv7
   tenant_id uuid not null references tenants(id) on delete cascade,
@@ -337,18 +337,39 @@ create index agent_version_outputs_target_agent_idx
   on agent_version_outputs (tenant_id, target_agent_id)
   where target_agent_id is not null;
 
--- Materialized best-practice presets for node + target pairings (e.g. Engineering Manager -> Cursor vs Claude).
+-- Global wizard + seed catalog: agent templates (llm, specialist, python_connector), context templates,
+-- and directional connector / paired-agent presets (Pull / Push) with recommended Context wiring paths.
 create table node_templates (
   slug text primary key,
   name text not null,
   description text not null default '',
-  executor_kind text not null default 'llm' check (executor_kind in ('llm', 'python_connector', 'specialist')),
-  target_connector_type text, -- optional target pairing (e.g. 'cursor', 'claude', 'zendesk', 'jira')
+  target_type text not null default 'agent' check (target_type in ('agent', 'context')),
+  executor_kind text check (executor_kind is null or executor_kind in ('llm', 'python_connector', 'specialist')),
+  context_node_kind text check (context_node_kind is null or context_node_kind in ('document', 'collection', 'guidance')),
+  target_connector_type text, -- optional provider pairing (e.g. 'cursor', 'zendesk', 'salesforce', 'gong')
+  direction text check (direction is null or direction in ('pull', 'push')),
+  handler_ref text,
   default_model text,
   default_prompt text,
   default_allow_internet_access boolean not null default false,
   default_config jsonb not null default '{}'::jsonb,
-  created_at timestamptz not null default now()
+  default_collection_mode text check (
+    default_collection_mode is null or default_collection_mode in ('append_only', 'keyed')
+  ),
+  default_schema_ref text,
+  default_markdown text,
+  default_properties jsonb not null default '{}'::jsonb,
+  recommended_input_paths text[] not null default '{}',
+  recommended_output_paths text[] not null default '{}',
+  created_at timestamptz not null default now(),
+  check (
+    (target_type = 'agent'
+      and executor_kind is not null
+      and context_node_kind is null)
+    or (target_type = 'context'
+      and context_node_kind is not null
+      and executor_kind is null)
+  )
 );
 
 -- First-class Red Flags on any canvas node (authored primarily by Agent Supervisor AI, or by humans).

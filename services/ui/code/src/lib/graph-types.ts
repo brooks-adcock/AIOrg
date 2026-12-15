@@ -144,6 +144,8 @@ export interface GraphNodeData {
   slug?: string
   description?: string
   isEnabled?: boolean
+  path?: string
+  connectorType?: string
   openFlagCount?: number
   collectionMode?: CollectionMode | null
   effectivePermission?: PermissionLevel

@@ -229,12 +229,22 @@ erDiagram
         text slug PK
         text name
         text description
-        text executor_kind "llm | python_connector | specialist"
+        text target_type "agent | context"
+        text executor_kind "nullable: llm | python_connector | specialist"
+        text context_node_kind "nullable: document | collection | guidance"
         text target_connector_type "nullable"
+        text direction "nullable: pull | push"
+        text handler_ref "nullable"
         text default_model "nullable"
         text default_prompt "nullable"
         boolean default_allow_internet_access
         jsonb default_config
+        text default_collection_mode "nullable: append_only | keyed"
+        text default_schema_ref "nullable"
+        text default_markdown "nullable"
+        jsonb default_properties
+        text_array recommended_input_paths
+        text_array recommended_output_paths
         timestamptz created_at
     }
 

@@ -37,6 +37,30 @@ Every canvas node (Agents, Connectors, Specialists, and Contexts) shares a commo
 
 Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wave 2)** = next additions from `docs/prd/2026-12-10_node_gaps.md`.
 
+### Node Creation Wizard
+
+Right-clicking a department swimlane (or the canvas) opens a guided **Node Creation Wizard** (`NodeWizardDialog`) that replaces the flat agent-vs-context dialog. UX taxonomy is separated from storage (`python_connector` connectors remain `agents` rows with `executor_kind = 'python_connector'`).
+
+- **Step 1 — Type (three sections):**
+  - **Agent:** `Basic Agent`, `Specialist Agent`
+  - **Context:** `Guidance`, `Document`, `Collection`
+  - **Connector:** `Connector` (top-level; not nested under Agent or Context)
+- **Step 2 — Choose:**
+  - **Basic Agent:** Materialized best-practice agent templates from `node_templates` (`target_type = 'agent'`, `executor_kind = 'llm'`) plus **Blank / None of these**.
+  - **Specialist Agent:** Specialist picker framework with **Tavus Conversation** as the only selectable specialist today (`Inbound SDR`, `In-App AI Support` presets and **Blank Tavus**). **`Agent Supervisor` is excluded** (singleton platform-managed; not user-creatable).
+  - **Context:** Kind-filtered context templates (`target_type = 'context'`) plus **Blank** for each of `guidance`, `document`, and `collection`.
+  - **Connector:** Search across the **8 implemented providers** (`Salesforce`, `Zendesk`, `Gong`, `Jira`, `Notion`, `GitHub`, `Cursor`, `Zoom`), defaulting to providers already present on the canvas until search filters the list → **Pull** / **Push** direction → for MCP-style integrations, directional paired-agent templates plus **Blank agent** (see node shape below).
+- **Step 3 — Configure & Create:**
+  - **Name** / **Title**, **Description**, and an editable **Department** dropdown pre-filled from the swimlane where the user opened the wizard.
+  - **`slug`** (agents/connectors) and **`path`** (contexts) are hidden; the client/API auto-derive unique values from name/title + department (with collision disambiguation) when omitted.
+  - Templates may recommend Context wiring via `recommended_input_paths` / `recommended_output_paths`; when a recommended path already exists on the graph, the wizard **auto-selects** it (otherwise the slot stays unwired—no inline creation of missing Contexts in v1).
+  - **Connectors:** Provider-filtered **Connection Secret** dropdown; bespoke provider setup fields from the shared connector catalog. If no secret is bound, show a warning banner—the connector is created with **`is_enabled = false` (Off)** until a secret is bound (enforced in UI and API).
+  - **MCP Connector + Agent pairs (2 nodes):** For providers that are not single-node Specialist Pull connectors, creation places **Pull** as `Connector → Agent` (connector left) and **Push** as `Agent → Connector` (agent left), spaced on the canvas grid, with recommended Context edges when selected. Failed second `POST /v1/agents` rolls back the first node client-side.
+  - **Specialist Pull connectors (1 node):** `Gong Pull`, `Zoom Pull`, and `Salesforce Pull` are deterministic single `python_connector` nodes with provider-specific handler/config (no paired agent).
+- **After Create:** Auto-open the right-hand **`NodeDrawer`** on the created node—**Connector drawer first** when the secret is unbound (warning visible); otherwise the primary created Agent, paired Agent, or Context. Deep prompt co-editing stays in the drawer **`Configure`** tab, not inside the wizard.
+
+External integration starter nodes use explicit **Pull** (inbound sync) and **Push** (outbound MCP/agent handoff) naming; internal AIOrg CRM agents **`Account Updater`** and **`Opportunity Updater`** retain their names because they update AIOrg-owned CRM contexts, not external systems.
+
 ---
 
 ## Sales
@@ -46,7 +70,7 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 - **Inputs → Output:** `SDR Enablement` → `Account & Prospect Conversations`.
 - **Boundary:** Never invents pricing or commitments outside `SDR Enablement`; hands qualified leads to a human AE.
 
-### Gong Sync (`python_connector` — Starter)
+### Gong Pull (`python_connector` — Starter)
 - **Responsibility:** Ingest external prospect and customer call transcripts from Gong into the shared conversation corpus.
 - **Inputs → Output:** Gong → `Account & Prospect Conversations`.
 
@@ -70,17 +94,17 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ### Salesforce (`python_connector` — Starter)
 - **Responsibility:** Provide authenticated boundary/MCP access to Salesforce for inbound sync and outbound updates.
-- **Inputs → Output:** Outbound boundary used by `Salesforce Account Updater` and `Salesforce Opportunity Updater`.
+- **Inputs → Output:** Outbound boundary used by `Salesforce Account Push` and `Salesforce Opportunity Push`.
 
-### Salesforce Sync (`python_connector` — Starter)
+### Salesforce Pull (`python_connector` — Starter)
 - **Responsibility:** Pull authoritative commercial account and opportunity fields from Salesforce into AIOrg CRM specialist contexts without overwriting AIOrg operational narrative.
 - **Inputs → Output:** Salesforce → `Accounts`, `Opportunities`.
 
-### Salesforce Account Updater (`llm` — Starter)
+### Salesforce Account Push (`llm` — Starter)
 - **Responsibility:** Mirror AIOrg-owned operational account context back into Salesforce while avoiding sync loops on commercial-only commits.
 - **Inputs → Output:** `Accounts` → `Salesforce`.
 
-### Salesforce Opportunity Updater (`llm` — Starter)
+### Salesforce Opportunity Push (`llm` — Starter)
 - **Responsibility:** Mirror AIOrg-owned operational opportunity context (qualification, blockers, next steps) back into Salesforce.
 - **Inputs → Output:** `Opportunities` → `Salesforce`.
 
@@ -116,9 +140,9 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ### Zendesk (`python_connector` — Starter)
 - **Responsibility:** Provide authenticated boundary/MCP access to Zendesk.
-- **Inputs → Output:** Boundary used by `Zendesk Sync` and `Zendesk Updater`.
+- **Inputs → Output:** Boundary used by `Zendesk Pull` and `Zendesk Push`.
 
-### Zendesk Sync (`llm` — Starter)
+### Zendesk Pull (`llm` — Starter)
 - **Responsibility:** Pull incoming support tickets from Zendesk into the shared `Customer Issues` collection.
 - **Inputs → Output:** `Zendesk` → `Customer Issues`.
 
@@ -132,10 +156,10 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ### Support Agent (`llm` — Starter)
 - **Responsibility:** Draft suggested support replies and internal troubleshooting notes for incoming tickets using product docs so human agents start from a grounded draft.
-- **Inputs → Output:** `Customer Issues`, `Product Documentation` → draft replies / internal notes (via `Zendesk Updater`).
+- **Inputs → Output:** `Customer Issues`, `Product Documentation` → draft replies / internal notes (via `Zendesk Push`).
 - **Boundary:** Human-enablement drafting for support tickets (distinct from `In-App AI Support`); does not send unreviewed customer replies.
 
-### Zendesk Updater (`llm` — Starter)
+### Zendesk Push (`llm` — Starter)
 - **Responsibility:** Write drafted replies, internal notes, and ticket status updates back into Zendesk.
 - **Inputs → Output:** `Support Agent` outputs → `Zendesk`.
 
@@ -162,9 +186,9 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ### Notion (`python_connector` — Starter)
 - **Responsibility:** Provide authenticated boundary/MCP access to Notion.
-- **Inputs → Output:** Boundary used by `Notion Updater`.
+- **Inputs → Output:** Boundary used by `Notion Push`.
 
-### Notion Updater (`llm` — Starter)
+### Notion Push (`llm` — Starter)
 - **Responsibility:** Mirror updated `Product Documentation` out to Notion for teams reading docs there.
 - **Inputs → Output:** `Product Documentation` → `Notion`.
 
@@ -183,9 +207,9 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ### Jira (`python_connector` — Starter)
 - **Responsibility:** Provide authenticated boundary/MCP access to Jira.
-- **Inputs → Output:** Boundary used by `Jira Updater`.
+- **Inputs → Output:** Boundary used by `Jira Push`.
 
-### Jira Updater (`llm` — Starter)
+### Jira Push (`llm` — Starter)
 - **Responsibility:** Sync planned engineering stories and triaged bugs out to Jira.
 - **Inputs → Output:** `Stories`, `Bugs` → `Jira`.
 
@@ -209,7 +233,7 @@ Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wav
 
 ## Operations
 
-### Zoom Sync (`python_connector` — Starter)
+### Zoom Pull (`python_connector` — Starter)
 - **Responsibility:** Ingest internal meeting transcripts from Zoom.
 - **Inputs → Output:** Zoom → `Meeting Transcripts`.
 

@@ -36,15 +36,28 @@ APPEND_ONLY_COLLECTION_PATHS = {
 SWIMLANE_DEPARTMENTS = ("sales", "marketing", "product", "engineering", "cx", "operations")
 
 PYTHON_CONNECTOR_PLATFORM_NAME = {
-    "gong-sync": "gong-platform",
+    "gong-pull": "gong-platform",
     "zendesk": "zendesk-platform",
-    "zoom": "zoom-platform",
+    "zoom-pull": "zoom-platform",
     "jira": "jira-platform",
     "cursor": "cursor-platform",
     "github": "github-platform",
     "notion": "notion-platform",
-    "salesforce-sync": "salesforce-platform",
+    "salesforce-pull": "salesforce-platform",
     "salesforce": "salesforce-platform",
+}
+
+# Canonical provider id for python_connector agents (handler_ref + config.connector_type).
+PYTHON_CONNECTOR_PROVIDER_BY_SLUG: dict[str, str] = {
+    "gong-pull": "gong",
+    "zoom-pull": "zoom",
+    "salesforce-pull": "salesforce",
+    "zendesk": "zendesk",
+    "jira": "jira",
+    "notion": "notion",
+    "github": "github",
+    "cursor": "cursor",
+    "salesforce": "salesforce",
 }
 
 # Home department for each starter-graph context path. Collection children inherit this.
@@ -556,8 +569,8 @@ def _ensure_canvas_stubs(
     agent_specs = [
         {
             "key": "gong",
-            "slug": "gong-sync",
-            "name": "Gong Sync",
+            "slug": "gong-pull",
+            "name": "Gong Pull",
             "department": "sales",
             "executor_kind": "python_connector",
             "subtitle": "Pulls Gong Transcripts",
@@ -608,12 +621,12 @@ def _ensure_canvas_stubs(
             "status": "succeeded",
             "output_key": None,
             "source_keys": [],
-            "output_agent_keys": ["zendesk-sync"],
+            "output_agent_keys": ["zendesk-pull"],
         },
         {
-            "key": "zendesk-sync",
-            "slug": "zendesk-sync",
-            "name": "Zendesk Sync",
+            "key": "zendesk-pull",
+            "slug": "zendesk-pull",
+            "name": "Zendesk Pull",
             "department": "cx",
             "executor_kind": "llm",
             "subtitle": "Pulls zendesk tickets",
@@ -635,12 +648,12 @@ def _ensure_canvas_stubs(
             "status": "pending",
             "output_key": None,
             "source_keys": ["issues", "docs"],
-            "output_agent_keys": ["zendesk-updater"],
+            "output_agent_keys": ["zendesk-push"],
         },
         {
-            "key": "zendesk-updater",
-            "slug": "zendesk-updater",
-            "name": "Zendesk Updater",
+            "key": "zendesk-push",
+            "slug": "zendesk-push",
+            "name": "Zendesk Push",
             "department": "cx",
             "executor_kind": "llm",
             "subtitle": "Writes drafted replies and internal notes back to Zendesk",
@@ -691,8 +704,8 @@ def _ensure_canvas_stubs(
         },
         {
             "key": "zoom",
-            "slug": "zoom",
-            "name": "Zoom Sync",
+            "slug": "zoom-pull",
+            "name": "Zoom Pull",
             "department": "operations",
             "executor_kind": "python_connector",
             "subtitle": "Pulls Zoom Transcripts",
@@ -738,9 +751,9 @@ def _ensure_canvas_stubs(
             "source_keys": [],
         },
         {
-            "key": "jira-updater",
-            "slug": "jira-updater",
-            "name": "Jira Updater",
+            "key": "jira-push",
+            "slug": "jira-push",
+            "name": "Jira Push",
             "department": "engineering",
             "executor_kind": "llm",
             "subtitle": "Updates Jira with engineering stories and bugs",
@@ -822,9 +835,9 @@ def _ensure_canvas_stubs(
             "source_keys": [],
         },
         {
-            "key": "notion-updater",
-            "slug": "notion-updater",
-            "name": "Notion Updater",
+            "key": "notion-push",
+            "slug": "notion-push",
+            "name": "Notion Push",
             "department": "product",
             "executor_kind": "llm",
             "subtitle": "Updates Notion with product documentation",
@@ -867,9 +880,9 @@ def _ensure_canvas_stubs(
             "source_keys": ["conversations", "accounts"],
         },
         {
-            "key": "salesforce-sync",
-            "slug": "salesforce-sync",
-            "name": "Salesforce Sync",
+            "key": "salesforce-pull",
+            "slug": "salesforce-pull",
+            "name": "Salesforce Pull",
             "department": "sales",
             "executor_kind": "python_connector",
             "subtitle": "Pulls commercial account and opportunity fields from Salesforce",
@@ -880,8 +893,8 @@ def _ensure_canvas_stubs(
         },
         {
             "key": "sf-account",
-            "slug": "salesforce-account-updater",
-            "name": "Salesforce Account Updater",
+            "slug": "salesforce-account-push",
+            "name": "Salesforce Account Push",
             "department": "sales",
             "executor_kind": "llm",
             "subtitle": "Updates account records in Salesforce",
@@ -892,8 +905,8 @@ def _ensure_canvas_stubs(
         },
         {
             "key": "sf-opportunity",
-            "slug": "salesforce-opportunity-updater",
-            "name": "Salesforce Opportunity Updater",
+            "slug": "salesforce-opportunity-push",
+            "name": "Salesforce Opportunity Push",
             "department": "sales",
             "executor_kind": "llm",
             "subtitle": "Updates opportunity records in Salesforce",
@@ -1142,7 +1155,7 @@ def _ensure_canvas_stubs(
     _ensure_agent_source(
         conn,
         tenant_id=tenant_id,
-        agent_id=agents["jira-updater"],
+        agent_id=agents["jira-push"],
         context_id=contexts["bugs"],
         slot_name="bugs",
     )
@@ -1189,7 +1202,7 @@ def _ensure_canvas_stubs(
         ("agent", agents["pm"], 1260.0, 50.0, None),
         ("context", contexts["prds"], 1580.0, 50.0, None),
         ("agent", agents["zendesk"], 0.0, 320.0, None),
-        ("agent", agents["zendesk-sync"], 160.0, 320.0, None),
+        ("agent", agents["zendesk-pull"], 160.0, 320.0, None),
         ("agent", agents["support"], 0.0, 460.0, None),
         ("context", contexts["issues"], 340.0, 390.0, None),
         ("agent", agents["competitive"], 620.0, 390.0, None),
@@ -1199,7 +1212,7 @@ def _ensure_canvas_stubs(
         ("context", contexts["standards"], 1900.0, -80.0, None),
         ("agent", agents["planning"], 2220.0, 20.0, None),
         ("context", contexts["stories"], 2540.0, 20.0, None),
-        ("agent", agents["jira-updater"], 2700.0, -80.0, None),
+        ("agent", agents["jira-push"], 2700.0, -80.0, None),
         ("agent", agents["jira"], 2860.0, -80.0, None),
         ("agent", agents["engmgr"], 2860.0, 120.0, None),
         ("agent", agents["cursor"], 3180.0, 120.0, None),
@@ -1208,7 +1221,7 @@ def _ensure_canvas_stubs(
         ("context", contexts["releases"], 3410.0, 220.0, None),
         ("agent", agents["documentarian"], 1900.0, 480.0, None),
         ("context", contexts["docs"], 2220.0, 480.0, None),
-        ("agent", agents["notion-updater"], 2380.0, 400.0, None),
+        ("agent", agents["notion-push"], 2380.0, 400.0, None),
         ("agent", agents["notion"], 2540.0, 400.0, None),
         ("agent", agents["enablement-agent"], 2540.0, 560.0, None),
         ("agent", agents["account-updater"], 460.0, -360.0, None),
@@ -1218,7 +1231,7 @@ def _ensure_canvas_stubs(
         ("agent", agents["sf-account"], 620.0, -420.0, None),
         ("agent", agents["sf-opportunity"], 620.0, -300.0, None),
         ("agent", agents["salesforce"], 940.0, -360.0, None),
-        ("agent", agents["salesforce-sync"], 1100.0, -480.0, None),
+        ("agent", agents["salesforce-pull"], 1100.0, -480.0, None),
         ("agent", agents["supervisor"], 600.0, 596.0, None),
         ("context", contexts["positioning"], 32.0, 700.0, None),
         ("agent", agents["account-manager"], 1100.0, -540.0, None),
@@ -1235,7 +1248,7 @@ def _ensure_canvas_stubs(
         ("context", contexts["pricing-packaging"], 480.0, -120.0, None),
         ("context", contexts["escalations"], 660.0, 390.0, None),
         ("agent", agents["support-agent"], 180.0, 480.0, None),
-        ("agent", agents["zendesk-updater"], 90.0, 400.0, None),
+        ("agent", agents["zendesk-push"], 90.0, 400.0, None),
         ("agent", agents["escalation-router"], 500.0, 320.0, None),
         ("agent", agents["bug-triage"], 940.0, 320.0, None),
         ("context", contexts["bugs"], 1260.0, 320.0, None),
@@ -1392,6 +1405,10 @@ def _canvas_config(spec: dict[str, Any]) -> dict[str, Any]:
     }
     if spec.get("tavus_conversation"):
         config.update(_in_app_tavus_variant_config())
+    if spec["executor_kind"] == "python_connector":
+        provider = PYTHON_CONNECTOR_PROVIDER_BY_SLUG.get(spec["slug"])
+        if provider:
+            config["connector_type"] = provider
     return config
 
 
@@ -1426,7 +1443,9 @@ def _handler_ref_for_spec(spec: dict[str, Any]) -> str | None:
     if spec.get("handler_ref"):
         return spec["handler_ref"]
     if executor_kind == "python_connector":
-        return f"connectors.{spec['slug'].replace('-', '_')}"
+        provider = PYTHON_CONNECTOR_PROVIDER_BY_SLUG.get(spec["slug"])
+        if provider:
+            return f"connector.{provider}"
     return "specialist.stub"
 
 
@@ -2531,88 +2550,563 @@ def _sync_agent_output_targets(
         )
 
 
+def _node_template_row(
+    slug: str,
+    name: str,
+    *,
+    description: str = "",
+    target_type: str = "agent",
+    executor_kind: str | None = "llm",
+    context_node_kind: str | None = None,
+    target_connector_type: str | None = None,
+    direction: str | None = None,
+    handler_ref: str | None = None,
+    default_model: str | None = None,
+    default_allow_internet_access: bool = False,
+    default_prompt: str | None = None,
+    default_config: dict[str, Any] | None = None,
+    default_collection_mode: str | None = None,
+    default_schema_ref: str | None = None,
+    default_markdown: str | None = None,
+    default_properties: dict[str, Any] | None = None,
+    recommended_input_paths: list[str] | None = None,
+    recommended_output_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "slug": slug,
+        "name": name,
+        "description": description,
+        "target_type": target_type,
+        "executor_kind": executor_kind,
+        "context_node_kind": context_node_kind,
+        "target_connector_type": target_connector_type,
+        "direction": direction,
+        "handler_ref": handler_ref,
+        "default_model": default_model,
+        "default_allow_internet_access": default_allow_internet_access,
+        "default_prompt": default_prompt,
+        "default_config": default_config or {},
+        "default_collection_mode": default_collection_mode,
+        "default_schema_ref": default_schema_ref,
+        "default_markdown": default_markdown,
+        "default_properties": default_properties or {},
+        "recommended_input_paths": recommended_input_paths or [],
+        "recommended_output_paths": recommended_output_paths or [],
+    }
+
+
 def _ensure_node_templates(conn) -> None:
-    templates = (
-        (
+    tavus_inbound_config: dict[str, Any] = {
+        "max_duration_sec": 900,
+        "variants": {
+            "A": {
+                "label": "SPICED consultative",
+                "weight": 50,
+                "prompt": VARIANT_A_PROMPT,
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.15,
+                "greeting": (
+                    "Hi! Thanks for checking out AIOrg — I'm the inbound SDR. "
+                    "What brought you here today?"
+                ),
+            },
+            "B": {
+                "label": "BANT direct",
+                "weight": 50,
+                "prompt": VARIANT_B_PROMPT,
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.15,
+                "greeting": (
+                    "Hey there — quick chat to see if AIOrg is a fit. "
+                    "What's the main problem you're trying to solve?"
+                ),
+            },
+        },
+    }
+    tavus_in_app_config: dict[str, Any] = {
+        "max_duration_sec": 600,
+        "variants": {
+            "A": {
+                "label": "Doc-grounded concise",
+                "weight": 50,
+                "prompt": IN_APP_VARIANT_A_PROMPT,
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.15,
+                "greeting": "Hi! I'm your AIOrg product guide. What can I help you with today?",
+            },
+            "B": {
+                "label": "Step-by-step guided",
+                "weight": 50,
+                "prompt": IN_APP_VARIANT_B_PROMPT,
+                "replica_id": DEFAULT_STUDIO_FACE_ID,
+                "tts_speed": 1.10,
+                "greeting": (
+                    "Welcome! I can walk you through any AIOrg feature step by step — "
+                    "where should we start?"
+                ),
+            },
+        },
+    }
+
+    templates = [
+        # Basic Agents (LLM)
+        _node_template_row(
             "competitive-researcher-default",
             "Competitive Researcher (Web Grounded)",
-            "llm",
-            None,
-            "claude-sonnet-4-6",
-            True,
-            "Compare competitors using Product Documentation, Product Strategy, and live web search. Highlight positioning gaps and pricing shifts.",
+            description="Grounded competitive research with optional web search.",
+            default_model="claude-sonnet-4-6",
+            default_allow_internet_access=True,
+            default_prompt=(
+                "Compare competitors using Product Documentation, Product Strategy, "
+                "and live web search. Highlight positioning gaps and pricing shifts."
+            ),
+            recommended_input_paths=["product/documentation", "product/strategy"],
+            recommended_output_paths=["research/competitive-intelligence"],
         ),
-        (
-            "support-agent-zendesk",
-            "Support Agent → Zendesk",
-            "llm",
-            "zendesk",
-            "claude-sonnet-4-6",
-            False,
-            "Draft accurate suggested replies and internal triage notes for incoming Zendesk tickets using Product Documentation.",
-        ),
-        (
+        _node_template_row(
             "engineering-planning-default",
             "Engineering Planning (PRDs & Bugs → Stories)",
-            "llm",
-            None,
-            "claude-sonnet-4-6",
-            False,
-            "Turn prioritized PRDs and triaged bugs into implementation-ready engineering stories that adhere to Architecture Standards.",
+            description="Turn prioritized product input into implementation-ready stories.",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Turn prioritized PRDs and triaged bugs into implementation-ready "
+                "engineering stories that adhere to Architecture Standards."
+            ),
+            recommended_input_paths=[
+                "product/prds",
+                "engineering/bugs",
+                "engineering/architecture-standards",
+            ],
+            recommended_output_paths=["engineering/stories"],
         ),
-        (
+        _node_template_row(
+            "product-researcher-default",
+            "Product Researcher (Calls & CRM)",
+            description="Find product gaps and win/loss signals from calls and CRM context.",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Analyze prospect calls and CRM account/opportunity context to surface "
+                "product gaps, competitive losses, and expansion themes."
+            ),
+            recommended_input_paths=[
+                "raw/prospect-calls",
+                "crm/accounts",
+                "crm/opportunities",
+            ],
+            recommended_output_paths=["research/product-gaps"],
+        ),
+        _node_template_row(
+            "enablement-writer-default",
+            "Enablement Writer",
+            description="Keep sales enablement aligned with docs, positioning, and packaging.",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Draft or refresh AE/SDR enablement using product documentation, "
+                "positioning tone, and pricing & packaging guidance."
+            ),
+            recommended_input_paths=[
+                "product/documentation",
+                "product/positioning-tone",
+                "sales/pricing-packaging",
+            ],
+            recommended_output_paths=["sales/ae-enablement"],
+        ),
+        _node_template_row(
+            "battlecard-writer-default",
+            "Battlecard Writer",
+            description="Produce competitive battlecards from research and positioning.",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Write a concise competitive battlecard using competitive intelligence, "
+                "product gaps, positioning, and objection handling patterns."
+            ),
+            recommended_input_paths=[
+                "research/competitive-intelligence",
+                "research/product-gaps",
+                "product/positioning-tone",
+                "marketing/objection-handling",
+            ],
+            recommended_output_paths=["marketing/battlecards"],
+        ),
+        # Tavus Specialist presets
+        _node_template_row(
+            "tavus-inbound-sdr",
+            "Inbound SDR (Tavus)",
+            description="Tavus inbound qualification using SDR enablement context.",
+            executor_kind="specialist",
+            handler_ref="specialist.tavus_sdr",
+            default_config=tavus_inbound_config,
+            recommended_input_paths=["sales/sdr-enablement"],
+            recommended_output_paths=["raw/prospect-calls"],
+        ),
+        _node_template_row(
+            "tavus-in-app-support",
+            "In-App AI Support (Tavus)",
+            description="Tavus in-product support grounded on product documentation.",
+            executor_kind="specialist",
+            handler_ref="specialist.tavus_sdr",
+            default_config=tavus_in_app_config,
+            recommended_input_paths=["product/documentation"],
+            recommended_output_paths=["raw/prospect-calls"],
+        ),
+        # Deterministic Specialist Pull Connectors
+        _node_template_row(
+            "connector-gong-pull",
+            "Gong Pull",
+            description="Pull Gong call transcripts into the context graph.",
+            executor_kind="python_connector",
+            target_connector_type="gong",
+            direction="pull",
+            handler_ref="connector.gong",
+            recommended_output_paths=["raw/prospect-calls"],
+        ),
+        _node_template_row(
+            "connector-zoom-pull",
+            "Zoom Pull",
+            description="Pull Zoom meeting transcripts into the context graph.",
+            executor_kind="python_connector",
+            target_connector_type="zoom",
+            direction="pull",
+            handler_ref="connector.zoom",
+            recommended_output_paths=["raw/meeting-transcripts"],
+        ),
+        _node_template_row(
+            "connector-salesforce-pull",
+            "Salesforce Pull",
+            description="Pull Salesforce accounts and opportunities into keyed CRM collections.",
+            executor_kind="python_connector",
+            target_connector_type="salesforce",
+            direction="pull",
+            handler_ref="connector.salesforce",
+            recommended_output_paths=["crm/accounts", "crm/opportunities"],
+        ),
+        # Directional MCP Pull agent templates
+        _node_template_row(
+            "zendesk-pull-tickets",
+            "Zendesk Pull (Tickets)",
+            description="Pull Zendesk tickets into customer issues context.",
+            target_connector_type="zendesk",
+            direction="pull",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Pull and normalize Zendesk tickets into Customer Issues context.",
+            recommended_output_paths=["raw/customer-issues"],
+        ),
+        _node_template_row(
+            "github-pull-docs",
+            "GitHub Pull (Docs)",
+            description="Pull documentation changes from GitHub repos.",
+            target_connector_type="github",
+            direction="pull",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Ingest documentation changes from GitHub using positioning tone for voice."
+            ),
+            recommended_input_paths=["product/positioning-tone"],
+            recommended_output_paths=["product/documentation"],
+        ),
+        _node_template_row(
+            "github-pull-release-notes",
+            "GitHub Pull (Release Notes)",
+            description="Draft release notes from GitHub activity.",
+            target_connector_type="github",
+            direction="pull",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Summarize shipped changes into customer-facing release notes.",
+            recommended_input_paths=["product/positioning-tone"],
+            recommended_output_paths=["engineering/release-notes"],
+        ),
+        _node_template_row(
+            "jira-pull-issues",
+            "Jira Pull (Issues)",
+            description="Pull Jira issues into engineering stories context.",
+            target_connector_type="jira",
+            direction="pull",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Sync Jira issues into engineering stories for planning.",
+            recommended_output_paths=["engineering/stories"],
+        ),
+        _node_template_row(
+            "notion-pull-docs",
+            "Notion Pull (Docs)",
+            description="Pull Notion pages into product documentation context.",
+            target_connector_type="notion",
+            direction="pull",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Import Notion product docs into the versioned documentation context.",
+            recommended_output_paths=["product/documentation"],
+        ),
+        # Directional MCP Push agent templates
+        _node_template_row(
+            "support-agent-zendesk",
+            "Support Agent → Zendesk",
+            description="Draft replies from issues and documentation; push to Zendesk.",
+            target_connector_type="zendesk",
+            direction="push",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Draft accurate suggested replies and internal triage notes for incoming "
+                "Zendesk tickets using Product Documentation."
+            ),
+            recommended_input_paths=["raw/customer-issues", "product/documentation"],
+        ),
+        _node_template_row(
+            "salesforce-push-accounts",
+            "Salesforce Push (Accounts)",
+            description="Push CRM account updates to Salesforce.",
+            target_connector_type="salesforce",
+            direction="push",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Map keyed CRM account records to Salesforce account fields.",
+            recommended_input_paths=["crm/accounts"],
+        ),
+        _node_template_row(
+            "salesforce-push-opportunities",
+            "Salesforce Push (Opportunities)",
+            description="Push CRM opportunity updates to Salesforce.",
+            target_connector_type="salesforce",
+            direction="push",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Map keyed CRM opportunity records to Salesforce opportunity fields.",
+            recommended_input_paths=["crm/opportunities"],
+        ),
+        _node_template_row(
+            "jira-push-stories-bugs",
+            "Jira Push (Stories & Bugs)",
+            description="Push engineering stories and bugs to Jira.",
+            target_connector_type="jira",
+            direction="push",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Create or update Jira issues from engineering stories and bugs.",
+            recommended_input_paths=["engineering/stories", "engineering/bugs"],
+        ),
+        _node_template_row(
+            "notion-push-docs",
+            "Notion Push (Docs)",
+            description="Push product documentation updates to Notion.",
+            target_connector_type="notion",
+            direction="push",
+            default_model="claude-sonnet-4-6",
+            default_prompt="Publish product documentation revisions to Notion.",
+            recommended_input_paths=["product/documentation"],
+        ),
+        _node_template_row(
             "engineering-manager-cursor",
             "Engineering Manager → Cursor",
-            "llm",
-            "cursor",
-            "claude-sonnet-4-6",
-            False,
-            "Dispatch ready engineering stories to Cursor background agents with clear acceptance criteria and test gates.",
+            description="Dispatch stories to Cursor with acceptance criteria.",
+            target_connector_type="cursor",
+            direction="push",
+            default_model="claude-sonnet-4-6",
+            default_prompt=(
+                "Dispatch ready engineering stories to Cursor background agents with "
+                "clear acceptance criteria and test gates."
+            ),
+            recommended_input_paths=["engineering/stories"],
         ),
-        (
+        _node_template_row(
             "engineering-manager-claude",
             "Engineering Manager → Claude",
-            "llm",
-            "claude",
-            "claude-opus-4-6",
-            False,
-            "Dispatch ready engineering stories to Claude coding agents with architecture context and verification steps.",
+            description="Dispatch stories to Claude coding agents.",
+            target_connector_type="claude",
+            direction="push",
+            default_model="claude-opus-4-6",
+            default_prompt=(
+                "Dispatch ready engineering stories to Claude coding agents with "
+                "architecture context and verification steps."
+            ),
+            recommended_input_paths=["engineering/stories"],
         ),
-    )
+        # Context — guidance
+        _node_template_row(
+            "ctx-guidance-strategy",
+            "Product Strategy",
+            description="Long-lived product strategy guidance for planning agents.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="guidance",
+            default_markdown=(
+                "# Product Strategy\n\n"
+                "## Vision\n"
+                "What we are building and for whom.\n\n"
+                "## Bets\n"
+                "Current strategic bets and what we are explicitly not doing.\n\n"
+                "## Success metrics\n"
+                "How we measure progress this quarter.\n"
+            ),
+            recommended_output_paths=["product/strategy"],
+        ),
+        _node_template_row(
+            "ctx-guidance-positioning",
+            "Positioning & Tone",
+            description="Voice, positioning, and messaging guardrails.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="guidance",
+            default_markdown=(
+                "# Positioning & Tone\n\n"
+                "## Positioning statement\n"
+                "For [ICP], AIOrg is [category] that [key benefit].\n\n"
+                "## Tone\n"
+                "Clear, confident, operator-focused — avoid hype and jargon.\n"
+            ),
+            recommended_output_paths=["product/positioning-tone"],
+        ),
+        _node_template_row(
+            "ctx-guidance-architecture",
+            "Architecture Standards",
+            description="Engineering standards for story and implementation agents.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="guidance",
+            default_markdown=(
+                "# Architecture Standards\n\n"
+                "## Principles\n"
+                "Prefer small, testable changes; preserve tenant isolation; version context.\n\n"
+                "## Testing\n"
+                "New behavior requires automated tests or explicit verification steps.\n"
+            ),
+            recommended_output_paths=["engineering/architecture-standards"],
+        ),
+        # Context — document
+        _node_template_row(
+            "ctx-document-enablement",
+            "Enablement Brief",
+            description="Starter document for sales enablement drafts.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="document",
+            default_markdown=(
+                "# Enablement Brief\n\n"
+                "## Audience\n"
+                "AE / SDR team\n\n"
+                "## Key messages\n"
+                "- \n\n"
+                "## Objections\n"
+                "- \n"
+            ),
+            recommended_output_paths=["sales/ae-enablement", "sales/sdr-enablement"],
+        ),
+        _node_template_row(
+            "ctx-document-battlecard",
+            "Competitive Battlecard",
+            description="Starter competitive battlecard document.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="document",
+            default_markdown=(
+                "# Battlecard: [Competitor]\n\n"
+                "## When we win\n"
+                "- \n\n"
+                "## When we lose\n"
+                "- \n\n"
+                "## Talk track\n"
+                "- \n"
+            ),
+            recommended_output_paths=["marketing/battlecards"],
+        ),
+        _node_template_row(
+            "ctx-document-product-docs",
+            "Product Documentation",
+            description="Starter shard for product documentation.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="document",
+            default_markdown=(
+                "# Product Documentation\n\n"
+                "## Overview\n"
+                "What the product does and primary use cases.\n\n"
+                "## How it works\n"
+                "Key flows and constraints.\n"
+            ),
+            recommended_output_paths=["product/documentation"],
+        ),
+        # Context — collection
+        _node_template_row(
+            "ctx-collection-transcripts",
+            "Transcript Stream",
+            description="Append-only transcript collection (calls and meetings).",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="collection",
+            default_collection_mode="append_only",
+            recommended_output_paths=[
+                "raw/prospect-calls",
+                "raw/meeting-transcripts",
+            ],
+        ),
+        _node_template_row(
+            "ctx-collection-work-items",
+            "Work Items / PRDs",
+            description="Keyed collection for stories, bugs, and PRDs.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="collection",
+            default_collection_mode="keyed",
+            recommended_output_paths=["product/prds", "engineering/stories"],
+        ),
+        _node_template_row(
+            "ctx-collection-issues",
+            "Customer Issues & Bugs",
+            description="Keyed collection for support issues and triaged bugs.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="collection",
+            default_collection_mode="keyed",
+            recommended_output_paths=["raw/customer-issues", "engineering/bugs"],
+        ),
+        _node_template_row(
+            "ctx-collection-crm-accounts",
+            "CRM Accounts",
+            description="Keyed CRM accounts aligned to the CRM account schema.",
+            target_type="context",
+            executor_kind=None,
+            context_node_kind="collection",
+            default_collection_mode="keyed",
+            default_schema_ref=ACCOUNT_SCHEMA_REF,
+            recommended_output_paths=["crm/accounts"],
+        ),
+    ]
+
+    upsert_sql = """
+        insert into node_templates (
+          slug, name, description, target_type, executor_kind, context_node_kind,
+          target_connector_type, direction, handler_ref, default_model,
+          default_allow_internet_access, default_prompt, default_config,
+          default_collection_mode, default_schema_ref, default_markdown,
+          default_properties, recommended_input_paths, recommended_output_paths
+        ) values (
+          %(slug)s, %(name)s, %(description)s, %(target_type)s, %(executor_kind)s,
+          %(context_node_kind)s, %(target_connector_type)s, %(direction)s,
+          %(handler_ref)s, %(default_model)s, %(default_allow_internet_access)s,
+          %(default_prompt)s, %(default_config)s::jsonb, %(default_collection_mode)s,
+          %(default_schema_ref)s, %(default_markdown)s, %(default_properties)s::jsonb,
+          %(recommended_input_paths)s, %(recommended_output_paths)s
+        )
+        on conflict (slug) do update set
+          name = excluded.name,
+          description = excluded.description,
+          target_type = excluded.target_type,
+          executor_kind = excluded.executor_kind,
+          context_node_kind = excluded.context_node_kind,
+          target_connector_type = excluded.target_connector_type,
+          direction = excluded.direction,
+          handler_ref = excluded.handler_ref,
+          default_model = excluded.default_model,
+          default_allow_internet_access = excluded.default_allow_internet_access,
+          default_prompt = excluded.default_prompt,
+          default_config = excluded.default_config,
+          default_collection_mode = excluded.default_collection_mode,
+          default_schema_ref = excluded.default_schema_ref,
+          default_markdown = excluded.default_markdown,
+          default_properties = excluded.default_properties,
+          recommended_input_paths = excluded.recommended_input_paths,
+          recommended_output_paths = excluded.recommended_output_paths
+    """
+
     with conn.cursor() as cur:
-        for (
-            slug,
-            name,
-            executor_kind,
-            target_connector_type,
-            default_model,
-            default_allow_internet_access,
-            default_prompt,
-        ) in templates:
-            cur.execute(
-                """
-                insert into node_templates (
-                  slug, name, executor_kind, target_connector_type, default_model,
-                  default_allow_internet_access, default_prompt
-                ) values (%s, %s, %s, %s, %s, %s, %s)
-                on conflict (slug) do update set
-                  name = excluded.name,
-                  executor_kind = excluded.executor_kind,
-                  target_connector_type = excluded.target_connector_type,
-                  default_model = excluded.default_model,
-                  default_allow_internet_access = excluded.default_allow_internet_access,
-                  default_prompt = excluded.default_prompt
-                """,
-                (
-                    slug,
-                    name,
-                    executor_kind,
-                    target_connector_type,
-                    default_model,
-                    default_allow_internet_access,
-                    default_prompt,
-                ),
-            )
+        for row in templates:
+            params = {**row, "default_config": db.jsonb(row["default_config"])}
+            params["default_properties"] = db.jsonb(row["default_properties"])
+            cur.execute(upsert_sql, params)
 
 
 def _ensure_connector_connections(conn, tenant_id: UUID) -> dict[str, UUID]:

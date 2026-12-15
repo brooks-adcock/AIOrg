@@ -177,7 +177,7 @@ def test_delete_secret_in_use_blocked() -> None:
         item for item in list_resp.json()["secrets"] if item["name"] == "salesforce-platform"
     )
     used_slugs = {u["slug"] for u in sf_secret["used_by"]}
-    assert "salesforce" in used_slugs or "salesforce-sync" in used_slugs
+    assert "salesforce" in used_slugs or "salesforce-pull" in used_slugs
 
     del_resp = client.delete(f"/v1/secrets/{sf_secret['id']}", headers=headers)
     assert del_resp.status_code == 409

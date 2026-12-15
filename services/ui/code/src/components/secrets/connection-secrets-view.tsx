@@ -17,23 +17,14 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  CONNECTOR_PROVIDERS,
+  connectorLabel,
+  type ConnectorProviderId,
+} from '@/lib/connector-catalog'
 import { cn } from '@/lib/utils'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
-
-const CONNECTOR_TYPES = [
-  'salesforce',
-  'gong',
-  'zendesk',
-  'analytics',
-  'github',
-  'cursor',
-  'claude_code',
-  'vercel',
-  'aws',
-] as const
-
-export type ConnectorType = (typeof CONNECTOR_TYPES)[number]
 
 type SecretUsedBy = {
   agent_id: string
@@ -46,7 +37,7 @@ type SecretUsedBy = {
 export type SecretItem = {
   id: string
   name: string
-  connector_type: ConnectorType | string
+  connector_type: ConnectorProviderId | string
   masked_hint: string
   metadata: Record<string, unknown>
   used_by: SecretUsedBy[]
@@ -54,24 +45,8 @@ export type SecretItem = {
   updated_at: string
 }
 
-const CONNECTOR_LABEL: Record<string, string> = {
-  salesforce: 'Salesforce',
-  gong: 'Gong',
-  zendesk: 'Zendesk',
-  analytics: 'Analytics',
-  github: 'GitHub',
-  cursor: 'Cursor',
-  claude_code: 'Claude Code',
-  vercel: 'Vercel',
-  aws: 'AWS',
-}
-
 const selectClassName =
   'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50'
-
-function connectorLabel(type: string): string {
-  return CONNECTOR_LABEL[type] ?? type
-}
 
 function agentDisplayName(entry: SecretUsedBy): string {
   return entry.agent_name ?? entry.name ?? entry.agent_slug ?? entry.slug ?? entry.agent_id
@@ -122,7 +97,7 @@ async function fetchSecrets(connectorType?: string): Promise<SecretItem[]> {
 
 export function ConnectionSecretsView() {
   const queryClient = useQueryClient()
-  const [providerFilter, setProviderFilter] = useState<'all' | ConnectorType>('all')
+  const [providerFilter, setProviderFilter] = useState<'all' | ConnectorProviderId>('all')
   const [addOpen, setAddOpen] = useState(false)
   const [rotateTarget, setRotateTarget] = useState<SecretItem | null>(null)
   const [deleteErrors, setDeleteErrors] = useState<Record<string, string>>({})
@@ -242,8 +217,8 @@ function SecretsPageHeader({
   onProviderFilterChange,
   onAdd,
 }: {
-  providerFilter: 'all' | ConnectorType
-  onProviderFilterChange: (value: 'all' | ConnectorType) => void
+  providerFilter: 'all' | ConnectorProviderId
+  onProviderFilterChange: (value: 'all' | ConnectorProviderId) => void
   onAdd: () => void
 }) {
   return (
@@ -261,13 +236,13 @@ function SecretsPageHeader({
           value={providerFilter}
           onChange={(e) =>
             onProviderFilterChange(
-              e.target.value === 'all' ? 'all' : (e.target.value as ConnectorType),
+              e.target.value === 'all' ? 'all' : (e.target.value as ConnectorProviderId),
             )
           }
           className={cn(selectClassName, 'w-auto min-w-40')}
         >
           <option value="all">All providers</option>
-          {CONNECTOR_TYPES.map((type) => (
+          {CONNECTOR_PROVIDERS.map((type) => (
             <option key={type} value={type}>
               {connectorLabel(type)}
             </option>
@@ -382,7 +357,7 @@ function AddSecretDialog({
   onCreated: () => Promise<void>
 }) {
   const [name, setName] = useState('')
-  const [connectorType, setConnectorType] = useState<ConnectorType>('salesforce')
+  const [connectorType, setConnectorType] = useState<ConnectorProviderId>('salesforce')
   const [secretValue, setSecretValue] = useState('')
   const [metadataRaw, setMetadataRaw] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -469,10 +444,10 @@ function AddSecretDialog({
             <select
               id="secret-provider"
               value={connectorType}
-              onChange={(e) => setConnectorType(e.target.value as ConnectorType)}
+              onChange={(e) => setConnectorType(e.target.value as ConnectorProviderId)}
               className={selectClassName}
             >
-              {CONNECTOR_TYPES.map((type) => (
+              {CONNECTOR_PROVIDERS.map((type) => (
                 <option key={type} value={type}>
                   {connectorLabel(type)}
                 </option>

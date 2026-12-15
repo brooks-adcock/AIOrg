@@ -12,7 +12,9 @@ from psycopg.errors import CheckViolation, UniqueViolation
 from aiorg import blobs, commit, db
 from aiorg.auth import AuthContext
 from aiorg.llm import get_llm_runtime
+from aiorg.secrets import SUPPORTED_CONNECTOR_TYPES
 from aiorg.uuid7 import uuid7
+from specialist_agents.tavus_sdr import DEFAULT_FACE_ID
 
 SWIMLANE_DEPARTMENTS = ("sales", "marketing", "product", "engineering", "cx", "operations")
 
@@ -771,26 +773,70 @@ def delete_rbac_group(conn, *, auth: AuthContext, group_id: UUID) -> dict[str, A
     return {"ok": True, "deleted_group_id": str(group_id)}
 
 
+_TEMPLATE_SELECT_COLUMNS = """
+            slug, name, description, target_type, executor_kind, context_node_kind,
+            target_connector_type, direction, handler_ref, default_model, default_prompt,
+            default_allow_internet_access, default_config, default_collection_mode,
+            default_schema_ref, default_markdown, default_properties,
+            recommended_input_paths, recommended_output_paths
+"""
+
+
+def _serialize_template_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "slug": row["slug"],
+        "name": row["name"],
+        "description": row["description"],
+        "target_type": row["target_type"],
+        "executor_kind": row["executor_kind"],
+        "context_node_kind": row.get("context_node_kind"),
+        "target_connector_type": row.get("target_connector_type"),
+        "direction": row.get("direction"),
+        "handler_ref": row.get("handler_ref"),
+        "default_model": row.get("default_model"),
+        "default_prompt": row.get("default_prompt"),
+        "default_allow_internet_access": bool(row.get("default_allow_internet_access", False)),
+        "default_config": row.get("default_config") or {},
+        "default_collection_mode": row.get("default_collection_mode"),
+        "default_schema_ref": row.get("default_schema_ref"),
+        "default_markdown": row.get("default_markdown"),
+        "default_properties": row.get("default_properties") or {},
+        "recommended_input_paths": list(row.get("recommended_input_paths") or []),
+        "recommended_output_paths": list(row.get("recommended_output_paths") or []),
+    }
+
+
 def list_templates(
     conn,
     *,
+    target_type: str | None = None,
     executor_kind: str | None = None,
+    context_node_kind: str | None = None,
     target_connector_type: str | None = None,
+    direction: str | None = None,
 ) -> list[dict[str, Any]]:
     clauses = ["1=1"]
     params: list[Any] = []
+    if target_type is not None:
+        clauses.append("target_type = %s")
+        params.append(target_type)
     if executor_kind is not None:
         clauses.append("executor_kind = %s")
         params.append(executor_kind)
+    if context_node_kind is not None:
+        clauses.append("context_node_kind = %s")
+        params.append(context_node_kind)
     if target_connector_type is not None:
         clauses.append("target_connector_type = %s")
         params.append(target_connector_type)
+    if direction is not None:
+        clauses.append("direction = %s")
+        params.append(direction)
 
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            select slug, name, description, executor_kind, target_connector_type,
-                   default_model, default_prompt, default_allow_internet_access, default_config
+            select {_TEMPLATE_SELECT_COLUMNS}
             from node_templates
             where {' and '.join(clauses)}
             order by slug
@@ -798,20 +844,7 @@ def list_templates(
             params,
         )
         rows = cur.fetchall()
-    return [
-        {
-            "slug": row["slug"],
-            "name": row["name"],
-            "description": row["description"],
-            "executor_kind": row["executor_kind"],
-            "target_connector_type": row["target_connector_type"],
-            "default_model": row["default_model"],
-            "default_prompt": row["default_prompt"],
-            "default_allow_internet_access": bool(row["default_allow_internet_access"]),
-            "default_config": row["default_config"] or {},
-        }
-        for row in rows
-    ]
+    return [_serialize_template_row(row) for row in rows]
 
 
 def list_models() -> list[dict[str, str]]:
@@ -1327,9 +1360,8 @@ def _next_version_num(conn, *, tenant_id: UUID, agent_id: UUID) -> int:
 def _load_template(conn, template_ref: str) -> dict[str, Any] | None:
     with conn.cursor() as cur:
         cur.execute(
-            """
-            select slug, name, executor_kind, default_model, default_prompt,
-                   default_allow_internet_access, default_config
+            f"""
+            select {_TEMPLATE_SELECT_COLUMNS}
             from node_templates
             where slug = %s
             """,
@@ -1351,7 +1383,12 @@ def _agent_flags(conn, *, tenant_id: UUID, agent_id: UUID) -> list[dict[str, Any
         return [_serialize_flag(row) for row in cur.fetchall()]
 
 
-def _connector_type_for_version(conn, *, tenant_id: UUID, version: dict[str, Any]) -> str | None:
+def resolve_connector_type_for_version(
+    conn,
+    *,
+    tenant_id: UUID,
+    version: dict[str, Any],
+) -> str | None:
     connection_id = version.get("connection_id")
     if connection_id:
         with conn.cursor() as cur:
@@ -1365,11 +1402,25 @@ def _connector_type_for_version(conn, *, tenant_id: UUID, version: dict[str, Any
             row = cur.fetchone()
             if row:
                 return row["connector_type"]
-    if version.get("executor_kind") == "python_connector":
-        handler = version.get("handler_ref") or ""
-        if handler.startswith("connector."):
-            return handler.split(".", 1)[1]
+    config = version.get("config") or {}
+    if isinstance(config, dict):
+        config_type = config.get("connector_type")
+        if config_type:
+            return str(config_type)
+    handler = version.get("handler_ref") or ""
+    if handler.startswith("connector."):
+        suffix = handler.split(".", 1)[1]
+        if suffix in SUPPORTED_CONNECTOR_TYPES:
+            return suffix
+        if "_" in suffix:
+            prefix = suffix.split("_", 1)[0]
+            if prefix in SUPPORTED_CONNECTOR_TYPES:
+                return prefix
     return None
+
+
+def _connector_type_for_version(conn, *, tenant_id: UUID, version: dict[str, Any]) -> str | None:
+    return resolve_connector_type_for_version(conn, tenant_id=tenant_id, version=version)
 
 
 def _connection_endpoints(
@@ -1643,9 +1694,54 @@ def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, 
             "allow_internet_access": bool(template.get("default_allow_internet_access", False)),
             "config": template.get("default_config") or {},
             "template_ref": template["slug"],
+            "handler_ref": template.get("handler_ref"),
+            "target_connector_type": template.get("target_connector_type"),
         }
 
     executor_kind = body.get("executor_kind") or template_defaults.get("executor_kind") or "llm"
+    name = str(body["name"]).strip()
+    raw_slug = body.get("slug")
+    auto_slug = raw_slug is None or not str(raw_slug).strip()
+    if auto_slug:
+        slug = _derive_unique_agent_slug(conn, tenant_id=auth.tenant_id, name=name)
+    else:
+        slug = str(raw_slug).strip()
+
+    merged_config = _merge_template_config(
+        template_defaults.get("config"),
+        body.get("config") if isinstance(body.get("config"), dict) else None,
+    )
+    connector_type = (
+        body.get("connector_type")
+        or merged_config.get("connector_type")
+        or template_defaults.get("target_connector_type")
+    )
+    if connector_type is not None:
+        connector_type = str(connector_type).strip().lower() or None
+    if connector_type and connector_type not in SUPPORTED_CONNECTOR_TYPES:
+        raise NodeValidationError(f"unsupported connector_type: {connector_type}")
+
+    prompt = body.get("prompt", template_defaults.get("prompt"))
+    handler_ref = body.get("handler_ref") or template_defaults.get("handler_ref")
+    if executor_kind == "python_connector":
+        if not handler_ref:
+            handler_ref = (
+                f"connector.{connector_type}"
+                if connector_type
+                else f"connector.{slug}"
+            )
+        if connector_type:
+            merged_config["connector_type"] = connector_type
+    elif executor_kind == "specialist":
+        handler_ref = handler_ref or "specialist.tavus_sdr"
+        if handler_ref == "specialist.tavus_sdr":
+            merged_config = _ensure_tavus_sdr_config(merged_config, prompt=prompt)
+
+    connection_id = body.get("connection_id")
+    is_enabled = bool(body.get("is_enabled", True))
+    if executor_kind == "python_connector" and not connection_id:
+        is_enabled = False
+
     agent_id = uuid7()
     version_id = uuid7()
 
@@ -1660,15 +1756,15 @@ def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, 
                 (
                     agent_id,
                     auth.tenant_id,
-                    str(body["slug"]).strip(),
-                    str(body["name"]).strip(),
+                    slug,
+                    name,
                     str(body.get("description") or ""),
                     department,
-                    bool(body.get("is_enabled", True)),
+                    is_enabled,
                 ),
             )
         except UniqueViolation as exc:
-            raise NodeConflictError(f"agent slug already exists: {body['slug']}") from exc
+            raise NodeConflictError(f"agent slug already exists: {slug}") from exc
 
         cur.execute(
             """
@@ -1683,7 +1779,7 @@ def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, 
                 auth.tenant_id,
                 agent_id,
                 executor_kind,
-                body.get("prompt", template_defaults.get("prompt")),
+                prompt,
                 body.get("model", template_defaults.get("model")),
                 bool(
                     body.get(
@@ -1692,14 +1788,21 @@ def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, 
                     )
                 ),
                 body.get("template_ref", template_defaults.get("template_ref")),
-                body.get("handler_ref"),
-                body.get("connection_id"),
-                db.jsonb(body.get("config", template_defaults.get("config") or {})),
+                handler_ref,
+                connection_id,
+                db.jsonb(merged_config),
                 body.get("trigger_mode", "reactive"),
                 int(body.get("debounce_seconds", 60)),
                 auth.actor_id,
             ),
         )
+        if executor_kind == "specialist" and handler_ref == "specialist.tavus_sdr":
+            _insert_agent_embed_surface(
+                conn,
+                tenant_id=auth.tenant_id,
+                agent_id=agent_id,
+                slug=slug,
+            )
 
     _validate_and_write_agent_wiring(
         conn,
@@ -1755,6 +1858,27 @@ def patch_agent(
     )
     needs_admin = "is_enabled" in body and body["is_enabled"] is not None
     require_permission(effective, "admin" if needs_admin else "edit")
+
+    if body.get("is_enabled") is True:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select av.executor_kind, av.connection_id
+                from agents a
+                join agent_versions av on av.id = a.active_version_id
+                where a.tenant_id = %s and a.id = %s
+                """,
+                (auth.tenant_id, agent_id),
+            )
+            active = cur.fetchone()
+        if (
+            active
+            and active["executor_kind"] == "python_connector"
+            and active.get("connection_id") is None
+        ):
+            raise NodeValidationError(
+                "connector requires a bound connection secret before enabling",
+            )
 
     updates: list[str] = []
     params: list[Any] = []
@@ -2106,19 +2230,20 @@ def create_agent_version(
     require_permission(effective, "edit")
 
     version_num = _next_version_num(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    override_keys = (
+        "model",
+        "prompt",
+        "allow_internet_access",
+        "template_ref",
+        "connection_id",
+        "config",
+        "trigger_mode",
+        "debounce_seconds",
+    )
     overrides = {
         k: body[k]
-        for k in (
-            "model",
-            "prompt",
-            "allow_internet_access",
-            "template_ref",
-            "connection_id",
-            "config",
-            "trigger_mode",
-            "debounce_seconds",
-        )
-        if k in body and body[k] is not None
+        for k in override_keys
+        if k in body and (k == "connection_id" or body[k] is not None)
     }
     new_version_id = _insert_agent_version_from_row(
         conn,
@@ -2135,11 +2260,20 @@ def create_agent_version(
         source_version_id=row["active_version_id"],
         dest_version_id=new_version_id,
     )
+    new_connection_id = overrides.get("connection_id", row.get("connection_id"))
     with conn.cursor() as cur:
         cur.execute(
             "update agents set active_version_id = %s, updated_at = now() where id = %s",
             (new_version_id, agent_id),
         )
+        if row["executor_kind"] == "python_connector" and new_connection_id is None:
+            cur.execute(
+                """
+                update agents set is_enabled = false, updated_at = now()
+                where tenant_id = %s and id = %s
+                """,
+                (auth.tenant_id, agent_id),
+            )
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
     return {
         "agent_id": str(agent_id),
@@ -2389,6 +2523,119 @@ def _kind_for_executor(executor_kind: str) -> str:
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
     return slug or "item"
+
+
+def _agent_slug_taken(conn, *, tenant_id: UUID, slug: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select 1 from agents where tenant_id = %s and slug = %s",
+            (tenant_id, slug),
+        )
+        return cur.fetchone() is not None
+
+
+def _derive_unique_agent_slug(conn, *, tenant_id: UUID, name: str) -> str:
+    base = _slugify(name)
+    if not base:
+        base = "agent"
+    if not _agent_slug_taken(conn, tenant_id=tenant_id, slug=base):
+        return base
+    suffix = 2
+    while _agent_slug_taken(conn, tenant_id=tenant_id, slug=f"{base}-{suffix}"):
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def _context_path_taken(conn, *, tenant_id: UUID, path: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select 1 from contexts where tenant_id = %s and path = %s",
+            (tenant_id, path),
+        )
+        return cur.fetchone() is not None
+
+
+def _derive_unique_context_path(conn, *, tenant_id: UUID, department: str, title: str) -> str:
+    leaf = _slugify(title) or "context"
+    base = f"{department}/{leaf}"
+    if not _context_path_taken(conn, tenant_id=tenant_id, path=base):
+        return base
+    suffix = 2
+    while _context_path_taken(conn, tenant_id=tenant_id, path=f"{base}-{suffix}"):
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def _merge_template_config(
+    template_config: dict[str, Any] | None,
+    body_config: dict[str, Any] | None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(template_config or {})
+    merged.update(body_config or {})
+    return merged
+
+
+def _ensure_tavus_sdr_config(
+    config: dict[str, Any],
+    *,
+    prompt: str | None,
+) -> dict[str, Any]:
+    out = dict(config)
+    if not out.get("max_duration_sec"):
+        out["max_duration_sec"] = 900
+    variants = out.get("variants")
+    if not isinstance(variants, dict) or not variants:
+        base_prompt = (prompt or "You are a helpful inbound assistant.").strip()
+        out["variants"] = {
+            "A": {
+                "label": "Default",
+                "weight": 100,
+                "prompt": base_prompt,
+                "replica_id": DEFAULT_FACE_ID,
+                "tts_speed": 1.0,
+                "greeting": "Hi! How can I help you today?",
+            },
+        }
+    return out
+
+
+def _insert_agent_embed_surface(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    slug: str,
+) -> None:
+    base_key = f"pk_{re.sub(r'[^a-z0-9]+', '_', slug.lower()).strip('_') or 'agent'}"
+    public_key = base_key
+    suffix = 2
+    with conn.cursor() as cur:
+        while True:
+            cur.execute(
+                "select 1 from agent_surfaces where public_key = %s",
+                (public_key,),
+            )
+            if not cur.fetchone():
+                break
+            public_key = f"{base_key}_{suffix}"
+            suffix += 1
+        cur.execute(
+            """
+            insert into agent_surfaces (
+              id, tenant_id, agent_id, public_key, allowed_origins, is_enabled
+            ) values (%s, %s, %s, %s, %s, true)
+            """,
+            (
+                uuid7(),
+                tenant_id,
+                agent_id,
+                public_key,
+                [
+                    "http://localhost:3001",
+                    "http://127.0.0.1:3001",
+                ],
+            ),
+        )
 
 
 def _slot_name_from_path(path: str) -> str:
@@ -3034,16 +3281,46 @@ def get_context_detail(
 
 
 def create_context(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
-    title = str(body["title"])
-    path = str(body["path"])
+    title = str(body["title"]).strip()
     department = str(body["department"])
-    node_kind = str(body["node_kind"])
+    template_defaults: dict[str, Any] = {}
+    template_ref = body.get("template_ref")
+    if template_ref:
+        template = _load_template(conn, str(template_ref))
+        if not template:
+            raise NodeNotFoundError(f"template not found: {template_ref}")
+        if template.get("target_type") != "context":
+            raise NodeValidationError("template_ref must reference a context template")
+        template_defaults = {
+            "node_kind": template.get("context_node_kind"),
+            "collection_mode": template.get("default_collection_mode"),
+            "schema_ref": template.get("default_schema_ref"),
+            "properties": template.get("default_properties") or {},
+            "markdown": template.get("default_markdown"),
+        }
+
+    node_kind = body.get("node_kind") or template_defaults.get("node_kind")
+    if not node_kind:
+        raise NodeValidationError("node_kind is required")
+    node_kind = str(node_kind)
     if node_kind not in ("document", "collection", "guidance"):
         raise NodeValidationError("node_kind must be document, collection, or guidance")
     if department not in SWIMLANE_DEPARTMENTS:
         raise NodeValidationError(f"invalid department: {department}")
 
-    collection_mode = body.get("collection_mode")
+    raw_path = body.get("path")
+    auto_path = raw_path is None or not str(raw_path).strip()
+    if auto_path:
+        path = _derive_unique_context_path(
+            conn,
+            tenant_id=auth.tenant_id,
+            department=department,
+            title=title,
+        )
+    else:
+        path = str(raw_path).strip()
+
+    collection_mode = body.get("collection_mode", template_defaults.get("collection_mode"))
     if node_kind == "collection":
         if collection_mode not in ("append_only", "keyed"):
             raise NodeValidationError("collection_mode is required for collection contexts")
@@ -3053,32 +3330,38 @@ def create_context(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str
     effective = resolve_node_permission(conn, auth=auth, department=department)
     require_permission(effective, "admin")
 
-    properties = body.get("properties") or {}
+    template_properties = template_defaults.get("properties") or {}
+    body_properties = body.get("properties") or {}
+    properties = {**template_properties, **body_properties}
+    schema_ref = body.get("schema_ref", template_defaults.get("schema_ref"))
     context_id = uuid7()
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            insert into contexts (
-              id, tenant_id, parent_context_id, node_kind, path, title, description,
-              department, collection_mode, schema_ref, index_for_retrieval, is_enabled,
-              metadata
-            ) values (%s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                context_id,
-                auth.tenant_id,
-                node_kind,
-                path,
-                title,
-                body.get("description") or "",
-                department,
-                collection_mode,
-                body.get("schema_ref"),
-                bool(body.get("index_for_retrieval", False)),
-                bool(body.get("is_enabled", True)),
-                db.jsonb(properties),
-            ),
-        )
+        try:
+            cur.execute(
+                """
+                insert into contexts (
+                  id, tenant_id, parent_context_id, node_kind, path, title, description,
+                  department, collection_mode, schema_ref, index_for_retrieval, is_enabled,
+                  metadata
+                ) values (%s, %s, null, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    context_id,
+                    auth.tenant_id,
+                    node_kind,
+                    path,
+                    title,
+                    body.get("description") or "",
+                    department,
+                    collection_mode,
+                    schema_ref,
+                    bool(body.get("index_for_retrieval", False)),
+                    bool(body.get("is_enabled", True)),
+                    db.jsonb(properties),
+                ),
+            )
+        except UniqueViolation as exc:
+            raise NodeConflictError(f"context path already exists: {path}") from exc
         if body.get("x") is not None and body.get("y") is not None:
             cur.execute(
                 """
@@ -3097,7 +3380,11 @@ def create_context(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str
             )
 
     if node_kind in ("document", "guidance"):
-        markdown = body.get("markdown") or f"# {title}\n"
+        raw_markdown = body.get("markdown")
+        if raw_markdown is None or not str(raw_markdown).strip():
+            markdown = template_defaults.get("markdown") or f"# {title}\n"
+        else:
+            markdown = str(raw_markdown)
         _commit_context_document(
             conn,
             tenant_id=auth.tenant_id,

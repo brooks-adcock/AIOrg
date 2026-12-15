@@ -75,6 +75,11 @@ export default function App() {
     setDrawerOpen(true)
   }
 
+  function onNodeCreated(selected: SelectedGraphNode) {
+    setSelectedNode(selected)
+    setDrawerOpen(true)
+  }
+
   function onExpandContext(contextId: string) {
     setExpandContextId(contextId)
     setExpandOpen(true)
@@ -85,7 +90,7 @@ export default function App() {
       case 'map':
         return (
           <>
-            <OrgGraph onSelectNode={onSelectNode} />
+            <OrgGraph onSelectNode={onSelectNode} onNodeCreated={onNodeCreated} />
             <NodeDrawer
               open={drawerOpen}
               onOpenChange={setDrawerOpen}

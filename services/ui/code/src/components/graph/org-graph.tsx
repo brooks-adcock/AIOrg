@@ -21,11 +21,18 @@ import { toast } from 'sonner'
 import '@xyflow/react/dist/style.css'
 
 import {
+  computeDepartmentLanes,
   DepartmentLanes,
   laneDepartmentKey,
+  type DepartmentLane,
   type LaneBoundaryDragContext,
   type LaneExtra,
 } from '@/components/graph/department-lanes'
+import type { SelectedGraphNode } from '@/components/graph/node-drawer'
+import {
+  NodeWizardDialog,
+  type ExistingGraphNode,
+} from '@/components/graph/node-wizard-dialog'
 import { GraphNodeCard, type GraphFlowNode } from '@/components/graph/graph-node'
 import { GRID, LANE_GAP, layoutGraph } from '@/components/graph/layout-graph'
 import {
@@ -43,13 +50,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Textarea } from '@/components/ui/textarea'
 import {
-  DEPARTMENT_LABEL,
-  DEPARTMENT_ORDER,
   type CollectionMode,
   type NodeKind,
   type PermissionLevel,
@@ -60,26 +61,56 @@ const nodeTypes = { graphNode: GraphNodeCard }
 const edgeTypes = { routedStep: RoutedStepEdge }
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
-const selectClassName =
-  'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50'
+const NEAREST_LANE_MAX_DISTANCE = 120
 
-const DEPARTMENT_OPTIONS = [...DEPARTMENT_ORDER]
-
-function slugify(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+function normalizeLaneDepartment(laneId: string): string | undefined {
+  if (laneId === 'unassigned') return 'engineering'
+  return laneId
 }
 
-async function parseApiError(res: Response): Promise<string> {
-  const data = (await res.json()) as { detail?: string }
-  return data.detail || `HTTP ${res.status}`
+function departmentForFlowY(flowY: number, lanes: DepartmentLane[]): string | undefined {
+  if (lanes.length === 0) return undefined
+
+  const containing = lanes.find((lane) => flowY >= lane.y && flowY <= lane.y + lane.height)
+  if (containing) return normalizeLaneDepartment(containing.id)
+
+  let nearest: DepartmentLane | null = null
+  let nearestDistance = Infinity
+  for (const lane of lanes) {
+    const distance =
+      flowY < lane.y
+        ? lane.y - flowY
+        : flowY > lane.y + lane.height
+          ? flowY - (lane.y + lane.height)
+          : 0
+    if (distance < nearestDistance) {
+      nearestDistance = distance
+      nearest = lane
+    }
+  }
+  if (nearest && nearestDistance <= NEAREST_LANE_MAX_DISTANCE) {
+    return normalizeLaneDepartment(nearest.id)
+  }
+  return 'engineering'
+}
+
+function flowNodeType(node: GraphFlowNode): 'agent' | 'context' {
+  if (node.data.nodeType === 'agent' || node.data.nodeType === 'context') {
+    return node.data.nodeType
+  }
+  if (
+    node.data.kind === 'document' ||
+    node.data.kind === 'guidance' ||
+    node.data.kind === 'collection'
+  ) {
+    return 'context'
+  }
+  return 'agent'
 }
 
 export type OrgGraphProps = {
   onSelectNode?: (node: GraphFlowNode) => void
+  onNodeCreated?: (node: SelectedGraphNode) => void
 }
 
 type GraphApiNode = {
@@ -93,6 +124,8 @@ type GraphApiNode = {
   status?: RunStatus
   schema_ref?: string | null
   department?: string
+  path?: string
+  connector_type?: string | null
   is_enabled?: boolean
   open_flag_count?: number
   collection_mode?: CollectionMode | null
@@ -135,6 +168,8 @@ function toFlowNodes(nodes: GraphApiNode[]): GraphFlowNode[] {
       status: node.status,
       schemaRef: node.schema_ref ?? undefined,
       department: node.department,
+      path: node.path,
+      connectorType: node.connector_type ?? undefined,
       nodeType: node.node_type,
       slug: node.slug,
       isEnabled: node.is_enabled,
@@ -143,362 +178,6 @@ function toFlowNodes(nodes: GraphApiNode[]): GraphFlowNode[] {
       effectivePermission: node.effective_permission,
     },
   }))
-}
-
-type NewNodeDialogProps = {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onCreated: () => Promise<void>
-  initialPosition?: { x: number; y: number } | null
-}
-
-function NewNodeDialog({ open, onOpenChange, onCreated, initialPosition }: NewNodeDialogProps) {
-  const [tab, setTab] = useState<'agent' | 'context'>('agent')
-  const [submitting, setSubmitting] = useState(false)
-  const [agentName, setAgentName] = useState('')
-  const [agentSlug, setAgentSlug] = useState('')
-  const [agentSlugTouched, setAgentSlugTouched] = useState(false)
-  const [agentDescription, setAgentDescription] = useState('')
-  const [agentDepartment, setAgentDepartment] = useState<string>('engineering')
-  const [executorKind, setExecutorKind] = useState<'llm' | 'python_connector'>('llm')
-  const [agentPrompt, setAgentPrompt] = useState('')
-  const [ctxTitle, setCtxTitle] = useState('')
-  const [ctxPath, setCtxPath] = useState('')
-  const [ctxPathTouched, setCtxPathTouched] = useState(false)
-  const [ctxDescription, setCtxDescription] = useState('')
-  const [ctxDepartment, setCtxDepartment] = useState<string>('engineering')
-  const [ctxNodeKind, setCtxNodeKind] = useState<'document' | 'collection' | 'guidance'>('document')
-  const [ctxCollectionMode, setCtxCollectionMode] = useState<CollectionMode>('append_only')
-  const [ctxMarkdown, setCtxMarkdown] = useState('')
-
-  const resetForm = useCallback(() => {
-    setTab('agent')
-    setSubmitting(false)
-    setAgentName('')
-    setAgentSlug('')
-    setAgentSlugTouched(false)
-    setAgentDescription('')
-    setAgentDepartment('engineering')
-    setExecutorKind('llm')
-    setAgentPrompt('')
-    setCtxTitle('')
-    setCtxPath('')
-    setCtxPathTouched(false)
-    setCtxDescription('')
-    setCtxDepartment('engineering')
-    setCtxNodeKind('document')
-    setCtxCollectionMode('append_only')
-    setCtxMarkdown('')
-  }, [])
-
-  useEffect(() => {
-    if (open) resetForm()
-  }, [open, resetForm])
-
-  useEffect(() => {
-    if (!agentSlugTouched) {
-      setAgentSlug(slugify(agentName))
-    }
-  }, [agentName, agentSlugTouched])
-
-  useEffect(() => {
-    if (!ctxPathTouched) {
-      const segment = slugify(ctxTitle)
-      setCtxPath(segment ? `${ctxDepartment}/${segment}` : '')
-    }
-  }, [ctxTitle, ctxDepartment, ctxPathTouched])
-
-  const handleCreate = useCallback(async () => {
-    setSubmitting(true)
-    try {
-      if (tab === 'agent') {
-        const name = agentName.trim()
-        const slug = agentSlug.trim()
-        if (!name || !slug) {
-          toast.error('Name and slug are required.')
-          return
-        }
-        const res = await fetch(`${apiBase}/v1/agents`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name,
-            slug,
-            description: agentDescription.trim(),
-            department: agentDepartment,
-            executor_kind: executorKind,
-            model: 'claude-sonnet-4-6',
-            prompt: agentPrompt.trim() || `You are ${name}.`,
-            ...(initialPosition
-              ? { x: initialPosition.x, y: initialPosition.y }
-              : {}),
-          }),
-        })
-        if (!res.ok) {
-          toast.error(await parseApiError(res))
-          return
-        }
-        toast.success(`Created agent “${name}”.`)
-      } else {
-        const title = ctxTitle.trim()
-        const path = ctxPath.trim()
-        if (!title || !path) {
-          toast.error('Title and path are required.')
-          return
-        }
-        if (ctxNodeKind === 'collection' && !ctxCollectionMode) {
-          toast.error('Collection mode is required for collections.')
-          return
-        }
-        const body: Record<string, unknown> = {
-          title,
-          path,
-          description: ctxDescription.trim(),
-          department: ctxDepartment,
-          node_kind: ctxNodeKind,
-          markdown: ctxMarkdown.trim() || `# ${title}\n`,
-        }
-        if (ctxNodeKind === 'collection') {
-          body.collection_mode = ctxCollectionMode
-        }
-        if (initialPosition) {
-          body.x = initialPosition.x
-          body.y = initialPosition.y
-        }
-        const res = await fetch(`${apiBase}/v1/contexts`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        })
-        if (!res.ok) {
-          toast.error(await parseApiError(res))
-          return
-        }
-        toast.success(`Created context “${title}”.`)
-      }
-      onOpenChange(false)
-      await onCreated()
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not create node')
-    } finally {
-      setSubmitting(false)
-    }
-  }, [
-    agentDescription,
-    agentDepartment,
-    agentName,
-    agentPrompt,
-    agentSlug,
-    ctxCollectionMode,
-    ctxDepartment,
-    ctxDescription,
-    ctxMarkdown,
-    ctxNodeKind,
-    ctxPath,
-    ctxTitle,
-    executorKind,
-    initialPosition,
-    onCreated,
-    onOpenChange,
-    tab,
-  ])
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-screen overflow-y-auto sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>New node</DialogTitle>
-          <DialogDescription>
-            Add an agent or connector to the graph, or create a document, collection, or guidance context.
-          </DialogDescription>
-        </DialogHeader>
-        <Tabs value={tab} onValueChange={(value) => setTab(value as 'agent' | 'context')}>
-          <TabsList className="w-full">
-            <TabsTrigger value="agent" className="flex-1">
-              Agent / Connector
-            </TabsTrigger>
-            <TabsTrigger value="context" className="flex-1">
-              Context
-            </TabsTrigger>
-          </TabsList>
-          <TabsContent value="agent" className="space-y-4 pt-2">
-            <div className="space-y-2">
-              <Label htmlFor="new-agent-name">Name</Label>
-              <Input
-                id="new-agent-name"
-                value={agentName}
-                onChange={(e) => setAgentName(e.target.value)}
-                placeholder="Security Reviewer"
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="new-agent-slug">Slug</Label>
-              <Input
-                id="new-agent-slug"
-                value={agentSlug}
-                onChange={(e) => {
-                  setAgentSlugTouched(true)
-                  setAgentSlug(e.target.value)
-                }}
-                placeholder="security-reviewer"
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="new-agent-description">Description</Label>
-              <Textarea
-                id="new-agent-description"
-                value={agentDescription}
-                onChange={(e) => setAgentDescription(e.target.value)}
-                rows={2}
-                placeholder="What this agent does on the canvas"
-              />
-            </div>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="new-agent-department">Department</Label>
-                <select
-                  id="new-agent-department"
-                  className={selectClassName}
-                  value={agentDepartment}
-                  onChange={(e) => setAgentDepartment(e.target.value)}
-                >
-                  {DEPARTMENT_OPTIONS.map((key) => (
-                    <option key={key} value={key}>
-                      {DEPARTMENT_LABEL[key]}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="new-agent-executor">Type</Label>
-                <select
-                  id="new-agent-executor"
-                  className={selectClassName}
-                  value={executorKind}
-                  onChange={(e) => setExecutorKind(e.target.value as 'llm' | 'python_connector')}
-                >
-                  <option value="llm">LLM agent</option>
-                  <option value="python_connector">Python connector</option>
-                </select>
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="new-agent-prompt">Prompt</Label>
-              <Textarea
-                id="new-agent-prompt"
-                value={agentPrompt}
-                onChange={(e) => setAgentPrompt(e.target.value)}
-                rows={4}
-                placeholder="System instructions for the agent"
-              />
-            </div>
-          </TabsContent>
-          <TabsContent value="context" className="space-y-4 pt-2">
-            <div className="space-y-2">
-              <Label htmlFor="new-ctx-title">Title</Label>
-              <Input
-                id="new-ctx-title"
-                value={ctxTitle}
-                onChange={(e) => setCtxTitle(e.target.value)}
-                placeholder="Security Standards"
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="new-ctx-path">Path</Label>
-              <Input
-                id="new-ctx-path"
-                value={ctxPath}
-                onChange={(e) => {
-                  setCtxPathTouched(true)
-                  setCtxPath(e.target.value)
-                }}
-                placeholder="engineering/security-standards"
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="new-ctx-description">Description</Label>
-              <Textarea
-                id="new-ctx-description"
-                value={ctxDescription}
-                onChange={(e) => setCtxDescription(e.target.value)}
-                rows={2}
-              />
-            </div>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="new-ctx-department">Department</Label>
-                <select
-                  id="new-ctx-department"
-                  className={selectClassName}
-                  value={ctxDepartment}
-                  onChange={(e) => setCtxDepartment(e.target.value)}
-                >
-                  {DEPARTMENT_OPTIONS.map((key) => (
-                    <option key={key} value={key}>
-                      {DEPARTMENT_LABEL[key]}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="new-ctx-kind">Kind</Label>
-                <select
-                  id="new-ctx-kind"
-                  className={selectClassName}
-                  value={ctxNodeKind}
-                  onChange={(e) =>
-                    setCtxNodeKind(e.target.value as 'document' | 'collection' | 'guidance')
-                  }
-                >
-                  <option value="document">Document</option>
-                  <option value="collection">Collection</option>
-                  <option value="guidance">Guidance</option>
-                </select>
-              </div>
-            </div>
-            {ctxNodeKind === 'collection' ? (
-              <div className="space-y-2">
-                <Label htmlFor="new-ctx-collection-mode">Collection mode</Label>
-                <select
-                  id="new-ctx-collection-mode"
-                  className={selectClassName}
-                  value={ctxCollectionMode}
-                  onChange={(e) => setCtxCollectionMode(e.target.value as CollectionMode)}
-                >
-                  <option value="append_only">Append-only</option>
-                  <option value="keyed">Keyed</option>
-                </select>
-              </div>
-            ) : null}
-            {ctxNodeKind !== 'collection' ? (
-              <div className="space-y-2">
-                <Label htmlFor="new-ctx-markdown">Markdown</Label>
-                <Textarea
-                  id="new-ctx-markdown"
-                  value={ctxMarkdown}
-                  onChange={(e) => setCtxMarkdown(e.target.value)}
-                  rows={5}
-                  placeholder="# Title\n\nInitial content…"
-                />
-              </div>
-            ) : null}
-          </TabsContent>
-        </Tabs>
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
-            Cancel
-          </Button>
-          <Button type="button" onClick={() => void handleCreate()} disabled={submitting}>
-            {submitting ? 'Creating…' : 'Create'}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
 }
 
 function toFlowEdges(
@@ -665,7 +344,7 @@ function computeBoundaryDrag(
  * Starter org graph loaded from the tenant database.
  * Custom node type, token colors, left→right DAG flow, Background/Controls/MiniMap chrome.
  */
-function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
+function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
   const queryClient = useQueryClient()
   const graphQuery = useQuery({ queryKey: ['graph'], queryFn: loadGraph })
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
@@ -676,11 +355,13 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [newNodeOpen, setNewNodeOpen] = useState(false)
   const [newNodePosition, setNewNodePosition] = useState<{ x: number; y: number } | null>(null)
+  const [newNodeDepartment, setNewNodeDepartment] = useState<string | undefined>(undefined)
   const [paneMenu, setPaneMenu] = useState<{
     clientX: number
     clientY: number
     flowX: number
     flowY: number
+    department?: string
   } | null>(null)
   const boundaryDragRef = useRef<BoundaryDragSnapshot | null>(null)
   const { fitView, getNodes, screenToFlowPosition } = useReactFlow<GraphFlowNode>()
@@ -691,15 +372,38 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
     (event: { preventDefault(): void; clientX: number; clientY: number }) => {
       event.preventDefault()
       const flow = screenToFlowPosition({ x: event.clientX, y: event.clientY })
+      const flowX = Math.round(flow.x / GRID) * GRID
+      const flowY = Math.round(flow.y / GRID) * GRID
+      const lanes = computeDepartmentLanes(nodes, laneExtra)
+      const department = departmentForFlowY(flowY, lanes)
       setPaneMenu({
         clientX: event.clientX,
         clientY: event.clientY,
-        flowX: Math.round(flow.x / GRID) * GRID,
-        flowY: Math.round(flow.y / GRID) * GRID,
+        flowX,
+        flowY,
+        department,
       })
     },
-    [screenToFlowPosition],
+    [laneExtra, nodes, screenToFlowPosition],
   )
+
+  const existingNodes = useMemo((): ExistingGraphNode[] => {
+    const contextIdsWithWriter = new Set(edges.map((edge) => edge.target))
+    return nodes.map((node) => {
+      const nodeType = flowNodeType(node)
+      return {
+        id: node.id,
+        nodeType,
+        kind: node.data.kind,
+        title: node.data.title,
+        slug: node.data.slug,
+        path: node.data.path,
+        department: node.data.department,
+        connectorType: node.data.connectorType,
+        hasWriter: nodeType === 'context' && contextIdsWithWriter.has(node.id),
+      }
+    })
+  }, [edges, nodes])
 
   const onRouteCommit = useCallback(
     (_edgeId: string, source: string, target: string, points: RoutePoint[]) => {
@@ -1098,6 +802,7 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
             className="relative flex w-full cursor-default items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none hover:bg-accent hover:text-accent-foreground"
             onClick={() => {
               setNewNodePosition({ x: paneMenu.flowX, y: paneMenu.flowY })
+              setNewNodeDepartment(paneMenu.department)
               setNewNodeOpen(true)
               closePaneMenu()
             }}
@@ -1121,14 +826,22 @@ function OrgGraphCanvas({ onSelectNode }: OrgGraphProps) {
         </div>
       </>
     ) : null}
-    <NewNodeDialog
+    <NodeWizardDialog
       open={newNodeOpen}
       onOpenChange={(open) => {
         setNewNodeOpen(open)
-        if (!open) setNewNodePosition(null)
+        if (!open) {
+          setNewNodePosition(null)
+          setNewNodeDepartment(undefined)
+        }
       }}
-      onCreated={onGraphInvalidate}
       initialPosition={newNodePosition}
+      initialDepartment={newNodeDepartment}
+      existingNodes={existingNodes}
+      onCreated={async (selected) => {
+        await onGraphInvalidate()
+        onNodeCreated?.(selected)
+      }}
     />
     <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
       <DialogContent>

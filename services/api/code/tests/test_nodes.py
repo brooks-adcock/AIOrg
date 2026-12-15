@@ -469,11 +469,11 @@ def test_agent_and_context_connections_direction() -> None:
             )
             comp_id = str(cur.fetchone()["id"])
 
-    # Account & Prospect Conversations: inputs = writers (Inbound SDR, In-App AI Support, Gong Sync), outputs = readers (Account Updater)
+    # Account & Prospect Conversations: inputs = writers (Inbound SDR, In-App AI Support, Gong Pull), outputs = readers (Account Updater)
     calls_detail = client.get(f"/v1/contexts/{calls_id}", headers=headers).json()
     writer_titles = {item["title"] for item in calls_detail["connections"]["inputs"]}
     reader_titles = {item["title"] for item in calls_detail["connections"]["outputs"]}
-    assert {"Inbound SDR", "In-App AI Support", "Gong Sync"} <= writer_titles
+    assert {"Inbound SDR", "In-App AI Support", "Gong Pull"} <= writer_titles
     assert "Account Updater" in reader_titles
 
     # Guidance context: inputs == [], outputs has Engineering Planning
@@ -683,4 +683,381 @@ def test_context_versions_revert_and_collection_children_modes() -> None:
     assert prd_after_revert["configure"]["version_num"] == 3
     assert prd_after_revert["configure"]["properties"]["status"] == "draft"
     assert "Draft v1." in prd_after_revert["configure"]["markdown"]
+
+
+def test_templates_filter_agent_context_and_directional_connector() -> None:
+    seed_dogfood()
+    client = TestClient(create_app())
+    headers = _admin_headers()
+
+    for context_kind in ("guidance", "document", "collection"):
+        ctx_tpl_resp = client.get(
+            "/v1/templates",
+            params={"target_type": "context", "context_node_kind": context_kind},
+            headers=headers,
+        )
+        assert ctx_tpl_resp.status_code == 200, ctx_tpl_resp.text
+        ctx_templates = ctx_tpl_resp.json()["templates"]
+        assert ctx_templates, context_kind
+        for template in ctx_templates:
+            assert template.get("executor_kind") is None
+            assert template["context_node_kind"] == context_kind
+            assert template["target_type"] == "context"
+
+    specialist_resp = client.get(
+        "/v1/templates",
+        params={"target_type": "agent", "executor_kind": "specialist"},
+        headers=headers,
+    )
+    assert specialist_resp.status_code == 200, specialist_resp.text
+    specialist_templates = specialist_resp.json()["templates"]
+    specialist_slugs = {item["slug"] for item in specialist_templates}
+    specialist_titles = {item.get("title") or item.get("name") for item in specialist_templates}
+    assert {"tavus-inbound-sdr", "tavus-in-app-support"} <= specialist_slugs
+    assert "Agent Supervisor" not in specialist_titles
+    assert "agent-supervisor" not in specialist_slugs
+
+    gong_pull_resp = client.get(
+        "/v1/templates",
+        params={
+            "target_type": "agent",
+            "target_connector_type": "gong",
+            "direction": "pull",
+        },
+        headers=headers,
+    )
+    assert gong_pull_resp.status_code == 200, gong_pull_resp.text
+    gong_pull_templates = gong_pull_resp.json()["templates"]
+    assert gong_pull_templates
+    gong_pull = next(
+        item
+        for item in gong_pull_templates
+        if item.get("executor_kind") == "python_connector"
+    )
+    assert gong_pull["recommended_output_paths"]
+
+    jira_push_resp = client.get(
+        "/v1/templates",
+        params={
+            "target_type": "agent",
+            "target_connector_type": "jira",
+            "direction": "push",
+        },
+        headers=headers,
+    )
+    assert jira_push_resp.status_code == 200, jira_push_resp.text
+    jira_push_templates = jira_push_resp.json()["templates"]
+    assert jira_push_templates
+    jira_push = next(item for item in jira_push_templates if item.get("executor_kind") == "llm")
+    assert jira_push["recommended_input_paths"]
+
+
+def test_unbound_connector_forced_off_and_blocks_enable() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = _admin_headers()
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "delete from agents where tenant_id = %s and slug = %s",
+                (tenant_id, "test-unbound-jira-connector"),
+            )
+            cur.execute(
+                "delete from connector_connections where tenant_id = %s and name = %s",
+                (tenant_id, "Test Jira Bind Secret"),
+            )
+
+    create_resp = client.post(
+        "/v1/agents",
+        headers=headers,
+        json={
+            "name": "Test Unbound Jira Connector",
+            "slug": "test-unbound-jira-connector",
+            "description": "Wizard guardrail: unbound connector must stay off",
+            "department": "engineering",
+            "executor_kind": "python_connector",
+            "connector_type": "jira",
+            "is_enabled": True,
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    created = create_resp.json()
+    agent_id = created["id"]
+    assert created["is_enabled"] is False
+    assert created["configure"]["connector_type"] == "jira"
+
+    enable_blocked = client.patch(
+        f"/v1/agents/{agent_id}",
+        headers=headers,
+        json={"is_enabled": True},
+    )
+    assert enable_blocked.status_code == 400
+
+    secret_resp = client.post(
+        "/v1/secrets",
+        headers=headers,
+        json={
+            "name": "Test Jira Bind Secret",
+            "connector_type": "jira",
+            "secret_value": "jira_live_token_ab12",
+            "metadata": {"site": "acme.atlassian.net"},
+        },
+    )
+    assert secret_resp.status_code == 201, secret_resp.text
+    secret_id = secret_resp.json()["id"]
+
+    detail = client.get(f"/v1/agents/{agent_id}", headers=headers).json()
+    cfg = detail["configure"]
+    bind_resp = client.post(
+        f"/v1/agents/{agent_id}/versions",
+        headers=headers,
+        json={
+            "connection_id": secret_id,
+            "handler_ref": cfg["handler_ref"],
+            "config": cfg.get("config", {}),
+            "template_ref": cfg.get("template_ref"),
+        },
+    )
+    assert bind_resp.status_code == 201, bind_resp.text
+
+    enable_ok = client.patch(
+        f"/v1/agents/{agent_id}",
+        headers=headers,
+        json={"is_enabled": True},
+    )
+    assert enable_ok.status_code == 200, enable_ok.text
+    assert enable_ok.json()["is_enabled"] is True
+
+    client.delete(f"/v1/agents/{agent_id}", headers=headers)
+    client.delete(f"/v1/secrets/{secret_id}", headers=headers)
+
+
+def test_auto_slug_and_path_disambiguation() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = _admin_headers()
+
+    agent_slugs: list[str] = []
+    agent_ids: list[str] = []
+    ctx_paths: list[str] = []
+    ctx_ids: list[str] = []
+
+    for _ in range(2):
+        agent_resp = client.post(
+            "/v1/agents",
+            headers=headers,
+            json={
+                "name": "Auto Slug Collision Agent",
+                "description": "Hidden slug disambiguation",
+                "department": "engineering",
+                "executor_kind": "llm",
+                "model": "claude-sonnet-4-6",
+                "prompt": "Test slug auto-derivation.",
+            },
+        )
+        assert agent_resp.status_code == 201, agent_resp.text
+        payload = agent_resp.json()
+        agent_ids.append(payload["id"])
+        agent_slugs.append(payload["slug"])
+
+    assert len(set(agent_slugs)) == 2
+
+    for _ in range(2):
+        ctx_resp = client.post(
+            "/v1/contexts",
+            headers=headers,
+            json={
+                "title": "Auto Path Collision Context",
+                "description": "Hidden path disambiguation",
+                "department": "engineering",
+                "node_kind": "document",
+                "markdown": "# Collision path test",
+            },
+        )
+        assert ctx_resp.status_code == 201, ctx_resp.text
+        payload = ctx_resp.json()
+        ctx_ids.append(payload["id"])
+        ctx_paths.append(payload["path"])
+
+    assert len(set(ctx_paths)) == 2
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            for agent_id in agent_ids:
+                cur.execute(
+                    "delete from agents where tenant_id = %s and id = %s",
+                    (tenant_id, UUID(agent_id)),
+                )
+            for ctx_id in ctx_ids:
+                cur.execute(
+                    "delete from contexts where tenant_id = %s and id = %s",
+                    (tenant_id, UUID(ctx_id)),
+                )
+
+
+def test_create_tavus_specialist_and_context_from_template() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = _admin_headers()
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "delete from agents where tenant_id = %s and slug = %s",
+                (tenant_id, "test-tavus-specialist-wizard"),
+            )
+            cur.execute(
+                "delete from contexts where tenant_id = %s and path like %s",
+                (tenant_id, "sales/test-tavus-ctx-%"),
+            )
+
+    tavus_resp = client.post(
+        "/v1/agents",
+        headers=headers,
+        json={
+            "name": "Test Tavus Specialist Wizard",
+            "slug": "test-tavus-specialist-wizard",
+            "description": "Created from Tavus wizard preset",
+            "department": "sales",
+            "executor_kind": "specialist",
+            "template_ref": "tavus-inbound-sdr",
+        },
+    )
+    assert tavus_resp.status_code == 201, tavus_resp.text
+    tavus_created = tavus_resp.json()
+    tavus_id = tavus_created["id"]
+    tavus_detail = client.get(f"/v1/agents/{tavus_id}", headers=headers).json()
+    tavus_cfg = tavus_detail["configure"]
+    handler_ref = tavus_detail.get("handler_ref") or tavus_cfg.get("handler_ref")
+    assert handler_ref == "specialist.tavus_sdr"
+    assert (
+        "tavus" in tavus_cfg.get("config", {})
+        or tavus_cfg.get("surface")
+        or "tavus" in str(tavus_cfg).lower()
+    )
+
+    ctx_resp = client.post(
+        "/v1/contexts",
+        headers=headers,
+        json={
+            "title": "Test Transcript Collection From Template",
+            "description": "Context template defaulting",
+            "department": "sales",
+            "template_ref": "ctx-collection-transcripts",
+        },
+    )
+    assert ctx_resp.status_code == 201, ctx_resp.text
+    ctx_created = ctx_resp.json()
+    ctx_id = ctx_created["id"]
+    assert ctx_created["node_kind"] == "collection"
+    assert ctx_created["collection_mode"] == "append_only"
+
+    client.delete(f"/v1/contexts/{ctx_id}", headers=headers)
+    client.delete(f"/v1/agents/{tavus_id}", headers=headers)
+
+
+def test_create_two_node_connector_and_paired_agent() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = _admin_headers()
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "delete from agents where tenant_id = %s and slug in (%s, %s)",
+                (
+                    tenant_id,
+                    "test-paired-jira-connector",
+                    "test-paired-jira-push-agent",
+                ),
+            )
+            cur.execute(
+                "select id from contexts where tenant_id = %s and path = 'engineering/stories'",
+                (tenant_id,),
+            )
+            stories_id = str(cur.fetchone()["id"])
+
+    connector_resp = client.post(
+        "/v1/agents",
+        headers=headers,
+        json={
+            "name": "Test Paired Jira Connector",
+            "slug": "test-paired-jira-connector",
+            "description": "MCP connector half of a push pair",
+            "department": "engineering",
+            "executor_kind": "python_connector",
+            "connector_type": "jira",
+        },
+    )
+    assert connector_resp.status_code == 201, connector_resp.text
+    connector = connector_resp.json()
+    connector_id = connector["id"]
+    assert connector["is_enabled"] is False
+
+    paired_resp = client.post(
+        "/v1/agents",
+        headers=headers,
+        json={
+            "name": "Test Paired Jira Push Agent",
+            "slug": "test-paired-jira-push-agent",
+            "description": "Push agent wired to connector",
+            "department": "engineering",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "prompt": "Transform Stories into Jira updates.",
+            "inputs": [
+                {
+                    "source_context_id": stories_id,
+                    "slot_name": "stories",
+                    "read_mode": "full_doc",
+                    "triggers_run": True,
+                }
+            ],
+            "outputs": [{"target_agent_id": connector_id, "slot_name": "jira_connector"}],
+        },
+    )
+    assert paired_resp.status_code == 201, paired_resp.text
+    paired = paired_resp.json()
+    paired_id = paired["id"]
+
+    graph_resp = client.get("/v1/graph", headers=headers)
+    assert graph_resp.status_code == 200
+    graph_edges = {
+        (edge["source"], edge["target"]) for edge in graph_resp.json()["edges"]
+    }
+    assert (paired_id, connector_id) in graph_edges
+
+    paired_connections = client.get(
+        f"/v1/agents/{paired_id}/connections",
+        headers=headers,
+    ).json()
+    output_targets = {
+        item.get("node_id") or item.get("target_agent_id")
+        for item in paired_connections["outputs"]
+    }
+    assert connector_id in output_targets
+
+    paired_version_before = client.get(f"/v1/agents/{paired_id}", headers=headers).json()[
+        "configure"
+    ]["version_num"]
+
+    del_connector = client.delete(f"/v1/agents/{connector_id}", headers=headers)
+    assert del_connector.status_code == 200, del_connector.text
+
+    paired_after = client.get(f"/v1/agents/{paired_id}", headers=headers).json()
+    assert paired_after["configure"]["version_num"] == paired_version_before + 1
+    assert paired_after["connections"]["outputs"] == []
+
+    graph_after = client.get("/v1/graph", headers=headers).json()
+    assert not any(
+        edge["source"] == paired_id and edge["target"] == connector_id
+        for edge in graph_after["edges"]
+    )
+
+    client.delete(f"/v1/agents/{paired_id}", headers=headers)
 

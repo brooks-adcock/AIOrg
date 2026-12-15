@@ -32,11 +32,11 @@ def test_graph_seed_and_positions_persist() -> None:
     titles = {node["title"] for node in graph["nodes"]}
     assert "Account & Prospect Conversations" in titles
     assert "Customer Issues" in titles
-    assert "Zendesk Sync" in titles
-    zendesk_sync = next(node for node in graph["nodes"] if node["title"] == "Zendesk Sync")
-    assert zendesk_sync["kind"] == "agent-llm"
-    assert zendesk_sync["subtitle"] == "Pulls zendesk tickets"
-    gong = next(node for node in graph["nodes"] if node["title"] == "Gong Sync")
+    assert "Zendesk Pull" in titles
+    zendesk_pull = next(node for node in graph["nodes"] if node["title"] == "Zendesk Pull")
+    assert zendesk_pull["kind"] == "agent-llm"
+    assert zendesk_pull["subtitle"] == "Pulls zendesk tickets"
+    gong = next(node for node in graph["nodes"] if node["title"] == "Gong Pull")
     assert gong["subtitle"] == "Pulls Gong Transcripts"
     assert "Competitive Researcher" in titles
     assert "Meeting Transcripts" in titles
@@ -46,14 +46,14 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Engineering Planning" in titles
     assert "Stories" in titles
     assert "Jira" in titles
-    assert "Jira Updater" in titles
-    jira_updater = next(node for node in graph["nodes"] if node["title"] == "Jira Updater")
-    assert jira_updater["kind"] == "agent-llm"
-    assert "Notion Updater" in titles
-    notion_updater = next(node for node in graph["nodes"] if node["title"] == "Notion Updater")
-    assert notion_updater["kind"] == "agent-llm"
-    zoom_sync = next(node for node in graph["nodes"] if node["title"] == "Zoom Sync")
-    assert zoom_sync["subtitle"] == "Pulls Zoom Transcripts"
+    assert "Jira Push" in titles
+    jira_push = next(node for node in graph["nodes"] if node["title"] == "Jira Push")
+    assert jira_push["kind"] == "agent-llm"
+    assert "Notion Push" in titles
+    notion_push = next(node for node in graph["nodes"] if node["title"] == "Notion Push")
+    assert notion_push["kind"] == "agent-llm"
+    zoom_pull = next(node for node in graph["nodes"] if node["title"] == "Zoom Pull")
+    assert zoom_pull["subtitle"] == "Pulls Zoom Transcripts"
     assert "Zoom" not in titles
     assert "Engineering Manager" in titles
     assert "Cursor" in titles
@@ -82,7 +82,7 @@ def test_graph_seed_and_positions_persist() -> None:
     assert opportunities_node["kind"] == "collection"
     assert "Account Updater" in titles
     assert "Opportunity Updater" in titles
-    assert "Salesforce Sync" in titles
+    assert "Salesforce Pull" in titles
     assert "Account Manager Guidance" in titles
     guidance = next(node for node in graph["nodes"] if node["title"] == "Account Manager Guidance")
     assert guidance["kind"] == "guidance"
@@ -120,8 +120,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert "Account Manager Assistant" in titles
     assert "Account Manager" not in titles
     assert "Salesforce Prospect Updater" not in titles
-    assert "Salesforce Account Updater" in titles
-    assert "Salesforce Opportunity Updater" in titles
+    assert "Salesforce Account Push" in titles
+    assert "Salesforce Opportunity Push" in titles
     assert "Salesforce" in titles
     assert "Agent Supervisor" in titles
     supervisor = next(node for node in graph["nodes"] if node["title"] == "Agent Supervisor")
@@ -160,9 +160,9 @@ def test_graph_seed_and_positions_persist() -> None:
         assert "is_enabled" in node
         assert "open_flag_count" in node
         assert "effective_permission" in node
-    assert "Zendesk Updater" in titles
-    zendesk_updater = next(node for node in graph["nodes"] if node["title"] == "Zendesk Updater")
-    assert zendesk_updater["kind"] == "agent-llm"
+    assert "Zendesk Push" in titles
+    zendesk_push = next(node for node in graph["nodes"] if node["title"] == "Zendesk Push")
+    assert zendesk_push["kind"] == "agent-llm"
     assert "Escalation Router" in titles
     escalation_router = next(node for node in graph["nodes"] if node["title"] == "Escalation Router")
     assert escalation_router["kind"] == "agent-llm"
@@ -171,7 +171,7 @@ def test_graph_seed_and_positions_persist() -> None:
     assert all(node["department"] != "unassigned" for node in graph["nodes"])
     expected_departments = {
         ("Inbound SDR", None): "sales",
-        ("Gong Sync", None): "sales",
+        ("Gong Pull", None): "sales",
         ("Account & Prospect Conversations", None): "sales",
         ("SDR Enablement", "document"): "sales",
         ("SDR Enablement", "agent-llm"): "sales",
@@ -201,7 +201,7 @@ def test_graph_seed_and_positions_persist() -> None:
         ("Release Notes", "agent-llm"): "engineering",
         ("Meeting Transcripts", None): "operations",
         ("Agent Supervisor", None): "operations",
-        ("Zoom Sync", None): "operations",
+        ("Zoom Pull", None): "operations",
     }
     for (title, kind), department in expected_departments.items():
         matches = [
@@ -261,19 +261,19 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Objection Handling"), node_id("Battlecard Writer")) in edges
     assert (node_id("Battlecard Writer"), node_id("Battlecards")) in edges
     assert (node_id("Objection Handling"), node_id("SDR Enablement", "agent-llm")) in edges
-    assert (node_id("Accounts"), node_id("Salesforce Account Updater")) in edges
-    assert (node_id("Opportunities"), node_id("Salesforce Opportunity Updater")) in edges
-    assert (node_id("Salesforce Account Updater"), node_id("Salesforce")) in edges
-    assert (node_id("Salesforce Opportunity Updater"), node_id("Salesforce")) in edges
-    assert (node_id("Salesforce"), node_id("Salesforce Sync")) not in edges
-    assert (node_id("Salesforce Sync"), node_id("Salesforce")) not in edges
+    assert (node_id("Accounts"), node_id("Salesforce Account Push")) in edges
+    assert (node_id("Opportunities"), node_id("Salesforce Opportunity Push")) in edges
+    assert (node_id("Salesforce Account Push"), node_id("Salesforce")) in edges
+    assert (node_id("Salesforce Opportunity Push"), node_id("Salesforce")) in edges
+    assert (node_id("Salesforce"), node_id("Salesforce Pull")) not in edges
+    assert (node_id("Salesforce Pull"), node_id("Salesforce")) not in edges
     connector_ids = {node["id"] for node in graph["nodes"] if node["kind"] == "connector"}
     assert not any(
         edge["source"] in connector_ids and edge["target"] in connector_ids
         for edge in graph["edges"]
     )
-    assert (node_id("Salesforce Sync"), node_id("Accounts")) in edges
-    assert (node_id("Salesforce Sync"), node_id("Opportunities")) in edges
+    assert (node_id("Salesforce Pull"), node_id("Accounts")) in edges
+    assert (node_id("Salesforce Pull"), node_id("Opportunities")) in edges
     assert (node_id("Meeting Transcripts"), node_id("Agent Supervisor")) in edges
     assert (node_id("Competitive Intelligence"), node_id("Product Manager")) in edges
     assert (node_id("Product Strategy"), node_id("Product Manager")) in edges
@@ -287,8 +287,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Architecture Standards"), node_id("Engineering Planning")) in edges
     assert not any(edge["target"] == node_id("Architecture Standards") for edge in graph["edges"])
     assert (node_id("Engineering Planning"), node_id("Stories")) in edges
-    assert (node_id("Stories"), node_id("Jira Updater")) in edges
-    assert (node_id("Jira Updater"), node_id("Jira")) in edges
+    assert (node_id("Stories"), node_id("Jira Push")) in edges
+    assert (node_id("Jira Push"), node_id("Jira")) in edges
     assert (node_id("Stories"), node_id("Jira")) not in edges
     assert (node_id("Stories"), node_id("Engineering Manager")) in edges
     assert (node_id("Engineering Manager"), node_id("Cursor")) in edges
@@ -296,14 +296,14 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("GitHub"), node_id("Release Notes", "agent-llm")) in edges
     assert (node_id("Release Notes", "agent-llm"), node_id("Release Notes", "collection")) in edges
     assert (node_id("Documentarian"), node_id("Product Documentation")) in edges
-    assert (node_id("Product Documentation"), node_id("Notion Updater")) in edges
-    assert (node_id("Notion Updater"), node_id("Notion")) in edges
+    assert (node_id("Product Documentation"), node_id("Notion Push")) in edges
+    assert (node_id("Notion Push"), node_id("Notion")) in edges
     assert (node_id("Product Documentation"), node_id("Notion")) not in edges
     assert (node_id("Product Documentation"), node_id("In-App AI Support")) in edges
     assert (node_id("In-App AI Support"), node_id("Account & Prospect Conversations")) in edges
     assert (node_id("In-App AI Support"), node_id("Customer Issues")) not in edges
-    assert (node_id("Zendesk"), node_id("Zendesk Sync")) in edges
-    assert (node_id("Zendesk Sync"), node_id("Customer Issues")) in edges
+    assert (node_id("Zendesk"), node_id("Zendesk Pull")) in edges
+    assert (node_id("Zendesk Pull"), node_id("Customer Issues")) in edges
     assert (node_id("Zendesk"), node_id("Customer Issues")) not in edges
     assert (node_id("Customer Issues"), node_id("CX Evangelist")) in edges
     assert (node_id("Pricing & Packaging"), node_id("SDR Enablement", "agent-llm")) in edges
@@ -312,8 +312,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Customer Issues"), node_id("Account Updater")) in edges
     assert (node_id("Customer Issues"), node_id("Support Agent")) in edges
     assert (node_id("Product Documentation"), node_id("Support Agent")) in edges
-    assert (node_id("Support Agent"), node_id("Zendesk Updater")) in edges
-    assert (node_id("Zendesk Updater"), node_id("Zendesk")) in edges
+    assert (node_id("Support Agent"), node_id("Zendesk Push")) in edges
+    assert (node_id("Zendesk Push"), node_id("Zendesk")) in edges
     assert (node_id("Customer Issues"), node_id("Escalation Router")) in edges
     assert (node_id("Escalation Router"), node_id("Escalations")) in edges
     assert "Bugs" in titles
@@ -327,7 +327,7 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("Accounts"), node_id("Bug Triage")) in edges
     assert (node_id("Bug Triage"), node_id("Bugs")) in edges
     assert (node_id("Bugs"), node_id("Engineering Planning")) in edges
-    assert (node_id("Bugs"), node_id("Jira Updater")) in edges
+    assert (node_id("Bugs"), node_id("Jira Push")) in edges
     assert (node_id("Product Documentation"), node_id("SDR Enablement", "agent-llm")) in edges
     assert (node_id("SDR Enablement", "agent-llm"), node_id("SDR Enablement", "document")) in edges
     assert not any(
@@ -335,7 +335,7 @@ def test_graph_seed_and_positions_persist() -> None:
         for edge in graph["edges"]
     )
 
-    zoom = next(node for node in graph["nodes"] if node["title"] == "Zoom Sync")
+    zoom = next(node for node in graph["nodes"] if node["title"] == "Zoom Pull")
     put_graph_positions(
         PositionsUpdate(
             positions=[
@@ -350,7 +350,7 @@ def test_graph_seed_and_positions_persist() -> None:
         _auth(seed["tenant_id"]),
     )
     seed_dogfood()
-    moved = next(node for node in get_graph(_auth(seed["tenant_id"]))["nodes"] if node["title"] == "Zoom Sync")
+    moved = next(node for node in get_graph(_auth(seed["tenant_id"]))["nodes"] if node["title"] == "Zoom Pull")
     assert moved["x"] == 42.0
     assert moved["y"] == 84.0
 
@@ -362,6 +362,61 @@ def test_graph_seed_and_positions_persist() -> None:
             )
             row = cur.fetchone()
     assert row["is_enabled"] is False
+
+
+def test_starter_graph_uses_push_pull_naming() -> None:
+    seed = seed_dogfood()
+    auth = _auth(seed["tenant_id"])
+    graph = get_graph(auth)
+    nodes = graph["nodes"]
+    titles = {node["title"] for node in nodes}
+    slugs = {node["slug"] for node in nodes if node.get("slug")}
+
+    renamed_external = [
+        ("Gong Pull", "gong-pull"),
+        ("Zoom Pull", "zoom-pull"),
+        ("Salesforce Pull", "salesforce-pull"),
+        ("Zendesk Pull", "zendesk-pull"),
+        ("Salesforce Account Push", "salesforce-account-push"),
+        ("Salesforce Opportunity Push", "salesforce-opportunity-push"),
+        ("Zendesk Push", "zendesk-push"),
+        ("Notion Push", "notion-push"),
+        ("Jira Push", "jira-push"),
+    ]
+    for title, slug in renamed_external:
+        assert title in titles, title
+        assert slug in slugs, slug
+
+    retired_external_titles = {
+        "Gong Sync",
+        "Zoom Sync",
+        "Salesforce Sync",
+        "Zendesk Sync",
+        "Salesforce Account Updater",
+        "Salesforce Opportunity Updater",
+        "Zendesk Updater",
+        "Notion Updater",
+        "Jira Updater",
+    }
+    assert retired_external_titles.isdisjoint(titles)
+
+    assert "Account Updater" in titles
+    assert "Opportunity Updater" in titles
+
+    context_kinds = {"guidance", "document", "collection"}
+    for node in nodes:
+        if node.get("kind") in context_kinds and node.get("effective_permission") != "minimum":
+            assert node.get("path"), node["title"]
+
+    for node in nodes:
+        if node.get("kind") == "connector" and node.get("effective_permission") != "minimum":
+            assert node.get("connector_type"), node["title"]
+
+    seed_dogfood()
+    graph_after = get_graph(auth)
+    pull_push_slugs = {slug for _, slug in renamed_external}
+    matches = [node for node in graph_after["nodes"] if node.get("slug") in pull_push_slugs]
+    assert len(matches) == len(renamed_external)
 
 
 def test_graph_edge_routes_persist() -> None:
@@ -442,7 +497,7 @@ def test_graph_edges_relational_without_canvas_config_hacks() -> None:
             )
             assert cur.fetchone()["cnt"] == 0
 
-            # Multi-writer collection: conversations has Inbound SDR, Gong Sync, and In-App AI Support
+            # Multi-writer collection: conversations has Inbound SDR, Gong Pull, and In-App AI Support
             cur.execute(
                 """
                 select a.slug
@@ -455,7 +510,7 @@ def test_graph_edges_relational_without_canvas_config_hacks() -> None:
                 (tenant_id,),
             )
             writers = [row["slug"] for row in cur.fetchall()]
-            assert writers == ["gong-sync", "in-app-ai-support", "inbound-sdr"]
+            assert writers == ["gong-pull", "in-app-ai-support", "inbound-sdr"]
 
             # Guidance context rejects agent writer
             cur.execute(

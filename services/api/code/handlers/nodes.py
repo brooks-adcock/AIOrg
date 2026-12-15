@@ -142,15 +142,21 @@ def _context_department(conn, *, tenant_id: UUID, context_id: UUID) -> str:
 @router.get("/v1/templates")
 def list_templates_route(
     auth: AuthContext = Depends(get_auth_context),
+    target_type: str | None = Query(default=None),
     executor_kind: str | None = Query(default=None),
+    context_node_kind: str | None = Query(default=None),
     target_connector_type: str | None = Query(default=None),
+    direction: str | None = Query(default=None),
 ) -> dict[str, Any]:
     def _call():
         with db.connect(tenant_id=auth.tenant_id) as conn:
             templates = list_templates(
                 conn,
+                target_type=target_type,
                 executor_kind=executor_kind,
+                context_node_kind=context_node_kind,
                 target_connector_type=target_connector_type,
+                direction=direction,
             )
         return {"templates": templates}
 

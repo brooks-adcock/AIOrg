@@ -6,13 +6,25 @@ The organizational graph is the primary way to explore the organization in AIOrg
 
 - Contexts, LLM agents, connectors, and specialist agents appear as first-class nodes on the same graph, grouped into department swimlanes.
 - Selecting any node opens a right-hand drawer (`Sheet`) with a pinned header (`name`, `description`, `type`, `on/off` toggle) and five shared top tabs: **`Configure` | `Status` | `Connections` | `Flags` | `Access`**.
-- **`Configure`** renders either a registered custom view (e.g., Tavus Conversation settings for `Inbound SDR` and `In-App AI Support`, or read-only status for `Agent Supervisor`) or the kind default (`model` + versioned `prompt` + `allow_internet_access` for LLM agents; `secret_ref` + handler config for connectors; inline `Properties + Markdown Body` editor + version history for contexts). Creating or wiring a node populates a draft from a **materialized best-practice template**; users can iterate with the **global chat agent** and commit a new version upon accepting.
+- **`Configure`** renders either a registered custom view (e.g., Tavus Conversation settings for `Inbound SDR` and `In-App AI Support`, or read-only status for `Agent Supervisor`) or the kind default (`model` + versioned `prompt` + `allow_internet_access` for LLM agents; `secret_ref` + handler config for connectors; inline `Properties + Markdown Body` editor + version history for contexts). New nodes are created via the **Node Creation Wizard** (below); creating or wiring a node populates a draft from a **materialized best-practice template**; users can iterate with the **global chat agent** and commit a new version upon accepting.
 - **`Status`** provides a live readout of active work and parallel execution units under the node's umbrella (e.g., concurrent live Tavus calls, parallel per-item workers over a collection, recent runs).
 - **`Connections`** edits a node's inputs and outputs (free Context wiring for LLM agents; slot-constrained wiring for specialists and connectors) and includes an **Expand** button on connected contexts to open a near-full-viewport modal `Dialog` (`document`/`guidance` reader/editor, or `collection` with a left item-navigator rail).
 - **`Flags` (Red Flags)** displays concern records (`concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`) authored primarily by `Agent Supervisor` (AI) and optionally by humans.
 - **`Access` (Group RBAC)** assigns tenant groups `minimum` (see node exists on map) | `view` (see internal detail) | `edit` | `admin` on either a department swimlane or an individual node (**more specific wins**).
 - The inbound SDR and in-app AI support nodes share the Tavus Conversation specialist model: a visitor starts a live session from an embed, the specialist reads its wired upstream context (`SDR Enablement` or `Product Documentation`), and the resulting transcript appends to `Account & Prospect Conversations`.
-- See `docs/prd/nodes.md` for the node architecture, context-item model (`Properties + Markdown Body`), and roles of each starter-graph node.
+- See `docs/prd/nodes.md` for the node architecture, context-item model (`Properties + Markdown Body`), starter-graph roles, and Pull/Push external integration naming.
+
+#### Node Creation Wizard
+
+Right-click (or equivalent) on the org graph opens a multi-step **Node Creation Wizard** instead of a raw storage-shaped dialog.
+
+- **Step 1 — three sections:** **Agent** (`Basic Agent`, `Specialist Agent`), **Context** (`Guidance`, `Document`, `Collection`), **Connector** (`Connector`).
+- **Templates + Blank:** Basic Agents and all Context kinds offer filtered **`node_templates`** presets plus **Blank**; Connectors use provider search over **8 implemented providers** (`Salesforce`, `Zendesk`, `Gong`, `Jira`, `Notion`, `GitHub`, `Cursor`, `Zoom`) with **Pull** / **Push** direction and, for MCP-style integrations, directional paired-agent templates plus **Blank agent**.
+- **Specialist Agent:** Picker supports **Tavus Conversation** only (`Agent Supervisor` excluded); presets include *Inbound SDR*, *In-App AI Support*, and *Blank Tavus*.
+- **1-node vs 2-node connectors:** `Gong Pull`, `Zoom Pull`, and `Salesforce Pull` are single Specialist Connector nodes; other provider/direction pairs create a wired **2-node** `Connector` + `Agent` pair (`Connector → Agent` for Pull, `Agent → Connector` for Push).
+- **Form defaults:** Department dropdown pre-filled from the clicked swimlane; `slug` and `path` hidden and auto-derived when omitted; templates **auto-select** recommended Context paths that already exist on the graph.
+- **Unbound secrets:** Connectors may be created without a Connection Secret but are forced **Off** (`is_enabled = false`) with a clear warning until bound (UI + API).
+- **Post-create:** The right-hand **`NodeDrawer`** opens automatically (Connector drawer when unbound so the warning is immediate).
 
 ### Human enablement and automation boundaries
 

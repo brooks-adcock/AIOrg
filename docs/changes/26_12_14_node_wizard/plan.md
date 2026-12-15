@@ -20,7 +20,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Verify `seed_dogfood()` is idempotent and yields the 9 renamed Push/Pull external nodes (`Gong Pull`, `Zoom Pull`, `Salesforce Pull`, `Zendesk Pull`, `Salesforce Account Push`, `Salesforce Opportunity Push`, `Zendesk Push`, `Notion Push`, `Jira Push`) with zero duplicate old slugs and `Account Updater` / `Opportunity Updater` intact.
 - Verify `node_templates` check constraint enforces valid agent vs. context template rows and seeds all template categories cleanly.
 **Depends on:** —
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -40,7 +40,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Verify creating a `python_connector` without `connection_id` persists `is_enabled = false`, attempting `PATCH /v1/agents/{id}` with `{"is_enabled": true}` returns `400`, and binding a secret then enabling succeeds.
 - Verify `POST /v1/agents` (Basic Agent, Tavus Specialist, Specialist Connector, and 2-node MCP Connector + paired Agent) and `POST /v1/contexts` (with `template_ref` and omitted `path`) succeed and auto-disambiguate duplicate names.
 **Depends on:** Phase 1
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -55,7 +55,7 @@ Every phase has an explicit **Testing Gate** that must pass before advancing to 
 - Run `docker exec aiorg-ui-1 npm run lint` and `docker exec aiorg-ui-1 npm run build`.
 - Verify `Connection Secrets` Add Secret dropdown lists the exact 8 backend-supported providers and an unbound Connector drawer shows the warning and disables enabling until a secret is saved.
 **Depends on:** Phase 2
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -81,7 +81,7 @@ Wire `org-graph.tsx` and `App.tsx` to replace `NewNodeDialog`, detect `initialDe
   - Create a Specialist Connector (`Gong Pull`) unbound → forced `Off` with warning → opens Connector drawer with warning visible.
   - Create an MCP Connector pair (e.g., `GitHub` Pull or `Jira` Push with template + Blank) → creates 2 wired nodes side-by-side in the lane and opens the appropriate drawer.
 **Depends on:** Phase 3
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -99,4 +99,4 @@ Wire `org-graph.tsx` and `App.tsx` to replace `NewNodeDialog`, detect `initialDe
 - Run full backend `docker exec aiorg-api-1 pytest /app/code/tests` plus UI `docker exec aiorg-ui-1 npm run lint` and `docker exec aiorg-ui-1 npm run build`.
 - Confirm zero stale references to the renamed `* Sync` / external `* Updater` starter nodes in updated PRD/architecture docs.
 **Depends on:** Phase 4
-**Status:** ⬜
+**Status:** ✅

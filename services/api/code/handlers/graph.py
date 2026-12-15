@@ -10,7 +10,12 @@ from pydantic import BaseModel, Field
 
 from aiorg import db
 from aiorg.auth import AuthContext, get_auth_context
-from aiorg.nodes import has_min_permission, resolve_all_node_permissions, resolve_node_permission
+from aiorg.nodes import (
+    has_min_permission,
+    resolve_all_node_permissions,
+    resolve_connector_type_for_version,
+    resolve_node_permission,
+)
 
 router = APIRouter(tags=["graph"])
 
@@ -114,7 +119,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             cur.execute(
                 """
                 select a.id, a.slug, a.name, a.department, a.is_enabled, a.description,
-                       av.executor_kind, av.handler_ref, av.config,
+                       av.executor_kind, av.handler_ref, av.connection_id, av.config,
                        p.x, p.y
                 from agents a
                 join agent_versions av on av.id = a.active_version_id
@@ -225,6 +230,7 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
                 "subtitle": description,
                 "description": description,
                 "department": row["department"],
+                "path": row["path"],
                 "is_enabled": bool(row["is_enabled"]),
                 "open_flag_count": int(context_flag_counts.get(row["id"], 0)),
                 "effective_permission": effective,
@@ -281,6 +287,18 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             }
             if row["handler_ref"]:
                 node["handler_ref"] = row["handler_ref"]
+            if row["executor_kind"] == "python_connector":
+                connector_type = resolve_connector_type_for_version(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    version={
+                        "connection_id": row.get("connection_id"),
+                        "config": config,
+                        "handler_ref": row.get("handler_ref"),
+                    },
+                )
+                if connector_type:
+                    node["connector_type"] = connector_type
             status = config.get("canvas_status")
             if status:
                 node["status"] = status

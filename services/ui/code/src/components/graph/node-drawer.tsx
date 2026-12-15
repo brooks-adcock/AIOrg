@@ -490,6 +490,17 @@ export function NodeDrawer({
     [detail],
   )
 
+  const isUnboundConnector = useMemo(() => {
+    if (detail?.node_type !== 'agent') return false
+    if (detail.configure.executor_kind !== 'python_connector') return false
+    return !detail.configure.connection_id
+  }, [detail])
+
+  const connectorEnableBlockedReason =
+    isUnboundConnector && detail?.node_type === 'agent' && !detail.is_enabled
+      ? 'Connection secret required — bind a secret in Configure before turning this connector on.'
+      : null
+
   async function invalidateGraph() {
     await queryClient.invalidateQueries({ queryKey: ['graph'] })
   }
@@ -938,6 +949,8 @@ export function NodeDrawer({
                     description={headerDescription}
                     isEnabled={detail?.is_enabled ?? true}
                     busy={busy || savingHeader}
+                    isUnboundConnector={isUnboundConnector}
+                    enableBlockedReason={connectorEnableBlockedReason}
                     onTitleChange={setHeaderTitle}
                     onDescriptionChange={setHeaderDescription}
                     onSave={saveHeader}
@@ -1188,6 +1201,8 @@ function DrawerHeaderFields(props: {
   isEnabled: boolean
   busy: boolean
   titleLabel: string
+  isUnboundConnector?: boolean
+  enableBlockedReason?: string | null
   onTitleChange: (v: string) => void
   onDescriptionChange: (v: string) => void
   onSave: () => void
@@ -1225,7 +1240,8 @@ function DrawerHeaderFields(props: {
               type="button"
               size="sm"
               variant={props.isEnabled ? 'secondary' : 'default'}
-              disabled={props.busy}
+              disabled={props.busy || Boolean(props.enableBlockedReason)}
+              title={props.enableBlockedReason ?? undefined}
               onClick={() => props.onToggleEnabled(!props.isEnabled)}
             >
               {props.isEnabled ? 'Turn off' : 'Turn on'}
@@ -1237,6 +1253,14 @@ function DrawerHeaderFields(props: {
           </>
         ) : null}
       </div>
+      {props.isUnboundConnector ? (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3">
+          <p className="text-sm font-medium text-destructive">Connection secret required</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Bind a secret in Configure, then save a new version before turning this connector on.
+          </p>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -1407,6 +1431,12 @@ function AgentConfigureTab(props: {
         ) : null}
         <div className="grid gap-2">
           <Label>Connection secret</Label>
+          {!props.connectionId ? (
+            <p className="text-sm text-muted-foreground">
+              Select a connection secret and click <span className="font-medium">Save new version</span> to
+              unlock turning this connector on.
+            </p>
+          ) : null}
           <select
             className={selectClassName}
             disabled={!props.canEdit || props.busy}

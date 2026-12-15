@@ -41,7 +41,7 @@ All `4xx`/`5xx` responses return FastAPI's standard JSON error payload:
 }
 ```
 Common status codes:
-- `400 Bad Request` — Invalid payload, self-loop edge, cycle detected in `agent_dependencies`, or violating context write rules (e.g. wiring an agent output to a `guidance` context).
+- `400 Bad Request` — Invalid payload, self-loop edge, cycle detected in `agent_dependencies`, violating context write rules (e.g. wiring an agent output to a `guidance` context), or enabling a `python_connector` whose active version has no bound `connection_id`.
 - `401 Unauthorized` — Missing/invalid JWT or webhook signature.
 - `402 Payment Required` — Tenant usage allowance exceeded.
 - `403 Forbidden` — Insufficient RBAC permission level (`minimum`/`view`/`edit`/`admin`) or disallowed embed `Origin`.
@@ -91,7 +91,7 @@ Common status codes:
 | | `PUT /v1/contexts/{context_id}/access` | `admin` | Replace node-level RBAC overrides (`rbac_node_permissions`) for this context |
 | | `GET /v1/contexts/{context_id}/children` | `view` | List child `contexts` inside a `collection` context |
 | | `POST /v1/contexts/{context_id}/children` | `edit` | Create or keyed-upsert a child `context` (`properties` + `markdown`) inside a `collection` |
-| **Templates & Models** | `GET /v1/templates` | `view` | List global best-practice `node_templates` (optionally filtered by `executor_kind` / `target_connector_type`) |
+| **Templates & Models** | `GET /v1/templates` | `view` | List global `node_templates` for the Node Creation Wizard (optional filters: `target_type`, `executor_kind`, `context_node_kind`, `target_connector_type`, `direction`) |
 | | `GET /v1/models` | `view` | List platform-curated LLM models available for `llm` agents |
 | **Red Flags** | `GET /v1/flags` | `view` | List `node_flags` across the tenant (filterable by `addressed`, `agent_id`, `context_id`) |
 | | `POST /v1/flags` | `edit` | Create a new Red Flag on an `agent_id` or `context_id` |
@@ -124,7 +124,9 @@ Common status codes:
 
 #### `GET /v1/graph`
 Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and `agents`, plus relational edges derived from active `agent_version_sources` and `agent_version_outputs`.
-- **Permission-scoped node payload:** When a caller's `effective_permission` on a node is `minimum`, the node entry returns only canvas card identity (`id`, `node_type`, `kind`, `title`, `department`, `is_enabled`, `effective_permission: "minimum"`, `x`, `y`), omitting internal operational fields (`description`, `subtitle`, `status`, `handler_ref`, `schema_ref`, `open_flag_count`).
+- **Permission-scoped node payload:** When a caller's `effective_permission` on a node is `minimum`, the node entry returns only canvas card identity (`id`, `node_type`, `kind`, `title`, `department`, `is_enabled`, `effective_permission: "minimum"`, `x`, `y`), omitting internal operational fields (`description`, `subtitle`, `path`, `status`, `handler_ref`, `connector_type`, `schema_ref`, `open_flag_count`).
+- **Non-`minimum` context nodes** include canonical `path` (for wizard recommended-path matching and wiring).
+- **Non-`minimum` `python_connector` agent nodes** include resolved `connector_type` (for Connection Secrets dropdown filtering in the drawer/wizard).
 
 **Response `200 OK`:**
 ```json
@@ -139,6 +141,7 @@ Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and 
       "subtitle": "Transcripts of prospect and customer calls",
       "description": "Transcripts of prospect and customer calls",
       "department": "sales",
+      "path": "raw/prospect-calls",
       "is_enabled": true,
       "schema_ref": null,
       "open_flag_count": 0,
@@ -158,6 +161,7 @@ Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and 
       "is_enabled": true,
       "handler_ref": "specialist.tavus_sdr",
       "status": "succeeded",
+      "connector_type": null,
       "open_flag_count": 1,
       "effective_permission": "admin",
       "x": 40.0,
@@ -207,6 +211,12 @@ Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and 
 
 #### `POST /v1/agents`
 Creates a new agent, connector, or specialist node in the specified `department` swimlane (requires swimlane `admin` permission for `department` or tenant admin), mints its initial `agent_versions` row (`version_num = 1`, optionally materialized from `template_ref`), binds optional initial `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`), sets `agents.active_version_id`, and optionally persists initial `(x, y)` coordinates in `graph_node_positions`.
+
+- **`slug` (optional):** When omitted or blank, the server derives a unique slug from `name` (and tenant collision rules). The Node Creation Wizard omits `slug` and relies on auto-derivation.
+- **`connector_type` (optional):** Provider key for `python_connector` nodes (e.g. `salesforce`, `zendesk`). When set (or inferable from `template_ref` / `config`), stored in active `agent_versions.config.connector_type`, combined with default `handler_ref` (`connector.<provider>`), and used by the UI to filter Connection Secrets.
+- **Unbound connector guardrail:** When `executor_kind = 'python_connector'` and `connection_id` is `null`, the API **forces** `is_enabled = false` regardless of the request body.
+- **Tavus specialist defaults:** When `executor_kind = 'specialist'` with `handler_ref = 'specialist.tavus_sdr'` (explicit or defaulted), merges Tavus preset config from the template/body and creates an `agent_surfaces` embed row when needed so new Tavus nodes open cleanly in the drawer.
+
 ```json
 {
   "name": "Security Reviewer",
@@ -358,6 +368,9 @@ Returns the unified 5-tab drawer payload for an agent, connector, or specialist 
 
 #### `PATCH /v1/agents/{agent_id}`
 Updates the agent's shared node spine. Updating `is_enabled` requires `effective_permission == admin`; updating `name`, `description`, or `department` requires `effective_permission >= edit`.
+
+Returns `400 Bad Request` (`NodeValidationError`) when the caller sets `is_enabled: true` on an agent whose active `agent_version` has `executor_kind = 'python_connector'` and `connection_id IS NULL` (connector must bind a Connection Secret before enabling).
+
 ```json
 {
   "name": "Competitive Researcher",
@@ -573,11 +586,14 @@ Replaces node-level RBAC overrides (`rbac_node_permissions`) for this agent. Req
 Creates a new top-level context node (`node_kind`: `document`, `collection`, or `guidance`; `parent_context_id = null`) in the specified `department` swimlane (requires swimlane `admin` permission for `department` or tenant admin):
 - When `node_kind = 'collection'`, requires `collection_mode` (`'append_only'` or `'keyed'`).
 - When `node_kind` is `'document'` or `'guidance'`, commits initial `context_versions` row (`version_num = 1`) from `properties` + `markdown` and sets `current_version_id`.
+- **`path` (optional):** When omitted or blank, the server derives a unique path from `department` + `title`. The Node Creation Wizard omits `path` and relies on auto-derivation.
+- **`template_ref` (optional):** Must reference a `node_templates` row with `target_type = 'context'`; seeds `node_kind`, `collection_mode`, `schema_ref`, `properties`, and `markdown` from template defaults (body fields override template defaults).
 - Optionally persists initial `(x, y)` coordinates in `graph_node_positions`.
 ```json
 {
   "title": "Security Standards",
   "path": "engineering/security-standards",
+  "template_ref": null,
   "description": "Mandatory application and infrastructure security controls",
   "department": "engineering",
   "node_kind": "guidance",
@@ -864,7 +880,16 @@ Creates (for `append_only` collections) or upserts by `key`/`path` (for `keyed` 
 ### 3.4 Templates, Models & Red Flags
 
 #### `GET /v1/templates`
-Query parameters: `executor_kind` (optional), `target_connector_type` (optional).
+Lists global `node_templates` rows used by the Node Creation Wizard and `template_ref` materialization.
+
+**Query parameters (all optional):**
+- `target_type` — `agent` | `context`
+- `executor_kind` — `llm` | `python_connector` | `specialist` (meaningful when `target_type = agent`)
+- `context_node_kind` — `document` | `collection` | `guidance` (meaningful when `target_type = context`)
+- `target_connector_type` — provider key (e.g. `salesforce`, `zendesk`, `gong`, `cursor`)
+- `direction` — `pull` | `push` (connector and paired-agent templates)
+
+**Response `200 OK`:**
 ```json
 {
   "templates": [
@@ -872,12 +897,43 @@ Query parameters: `executor_kind` (optional), `target_connector_type` (optional)
       "slug": "engineering-manager-cursor",
       "name": "Engineering Manager → Cursor",
       "description": "Dispatches stories to Cursor background agents with verification gates",
+      "target_type": "agent",
       "executor_kind": "llm",
+      "context_node_kind": null,
       "target_connector_type": "cursor",
+      "direction": "push",
+      "handler_ref": null,
       "default_model": "claude-sonnet-4-6",
       "default_prompt": "...",
       "default_allow_internet_access": false,
-      "default_config": {}
+      "default_config": {},
+      "default_collection_mode": null,
+      "default_schema_ref": null,
+      "default_markdown": null,
+      "default_properties": {},
+      "recommended_input_paths": ["engineering/stories"],
+      "recommended_output_paths": []
+    },
+    {
+      "slug": "product-strategy",
+      "name": "Product Strategy",
+      "description": "Human-owned product direction guidance",
+      "target_type": "context",
+      "executor_kind": null,
+      "context_node_kind": "guidance",
+      "target_connector_type": null,
+      "direction": null,
+      "handler_ref": null,
+      "default_model": null,
+      "default_prompt": null,
+      "default_allow_internet_access": false,
+      "default_config": {},
+      "default_collection_mode": null,
+      "default_schema_ref": null,
+      "default_markdown": "# Product Strategy\n\n...",
+      "default_properties": {},
+      "recommended_input_paths": [],
+      "recommended_output_paths": []
     }
   ]
 }
@@ -975,7 +1031,7 @@ Lists `connector_connections` in the tenant (optionally filtered by `?connector_
       "masked_hint": "••••9f2a",
       "metadata": { "instance_url": "https://acme.my.salesforce.com" },
       "used_by": [
-        { "agent_id": "01a25be8-...", "slug": "salesforce-sync", "name": "Salesforce Sync" }
+        { "agent_id": "01a25be8-...", "slug": "salesforce-pull", "name": "Salesforce Pull" }
       ],
       "created_at": "2026-12-12T00:00:00Z",
       "updated_at": "2026-12-12T00:00:00Z"

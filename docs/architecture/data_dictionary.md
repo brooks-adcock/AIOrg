@@ -256,7 +256,7 @@ Identity and active configuration pointer for every executable canvas node (`llm
 |---|---|---|---|---|
 | `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 agent identifier. |
 | `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
-| `slug` | `text` | `NOT NULL` | `UNIQUE (tenant_id, slug)` | Stable slug per tenant (e.g. `inbound-sdr`, `product-researcher`, `gong-sync`). |
+| `slug` | `text` | `NOT NULL` | `UNIQUE (tenant_id, slug)` | Stable slug per tenant (e.g. `inbound-sdr`, `product-researcher`, `gong-pull`). |
 | `name` | `text` | `NOT NULL` | | Display title on the canvas. |
 | `description` | `text` | `NOT NULL DEFAULT ''` | | Canvas subtitle / summary of the agent's responsibility. |
 | `department` | `text` | `NOT NULL` | | Swimlane department (`sales`, `marketing`, `product`, `engineering`, `cx`, `operations`). |
@@ -343,21 +343,34 @@ Materialized directed agent-to-agent dependency edges derived from active `agent
 
 ### `node_templates`
 
-Global catalog of best-practice presets for agent nodes and agent-to-connector pairings (e.g. `Engineering Manager -> Cursor` vs. `Claude`). Applying a template materializes its defaults into a new `agent_versions` row (`template_ref = slug`).
+Global catalog for the Node Creation Wizard and seed materialization: **agent** templates (`llm`, `specialist`, directional `python_connector` and paired-agent presets), **context** templates (`guidance`, `document`, `collection`), and opinionated `recommended_input_paths` / `recommended_output_paths` for wizard Context auto-selection.
 
 - **RLS:** Global read-only catalog (no `tenant_id`).
+- **Invariants (`node_templates_kind_check`):**
+  - `target_type = 'agent'` requires non-null `executor_kind` and `context_node_kind IS NULL`.
+  - `target_type = 'context'` requires non-null `context_node_kind` and `executor_kind IS NULL`.
 
 | Column | Type | Nullable / Default | Keys & Constraints | Description |
 |---|---|---|---|---|
-| `slug` | `text` | `NOT NULL` | `PK` | Unique template identifier (e.g. `engineering-manager-cursor`, `support-agent-zendesk`). |
+| `slug` | `text` | `NOT NULL` | `PK` | Unique template identifier (e.g. `engineering-manager-cursor`, `tavus-inbound-sdr`, `zendesk-pull-agent`). |
 | `name` | `text` | `NOT NULL` | | Human-readable template name. |
 | `description` | `text` | `NOT NULL DEFAULT ''` | | Summary of when and how to use this template. |
-| `executor_kind` | `text` | `NOT NULL DEFAULT 'llm'` | `CHECK (executor_kind IN ('llm', 'python_connector', 'specialist'))` | Target executor kind. |
-| `target_connector_type` | `text` | `NULL` | | Optional connector pairing (`cursor`, `claude`, `zendesk`, `jira`, `notion`, `salesforce`). |
-| `default_model` | `text` | `NULL` | | Default LLM model slug when materialized. |
-| `default_prompt` | `text` | `NULL` | | Default system/task prompt when materialized. |
-| `default_allow_internet_access` | `boolean` | `NOT NULL DEFAULT false` | | Default `allow_internet_access` setting when materialized. |
-| `default_config` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Default JSONB `config` payload when materialized. |
+| `target_type` | `text` | `NOT NULL DEFAULT 'agent'` | `CHECK (target_type IN ('agent', 'context'))` | Whether this row templates an agent/connector/specialist (`agent`) or a context node (`context`). |
+| `executor_kind` | `text` | `NULL` | `CHECK (executor_kind IS NULL OR executor_kind IN ('llm', 'python_connector', 'specialist'))` | Required when `target_type = 'agent'`; must be `NULL` for context templates. |
+| `context_node_kind` | `text` | `NULL` | `CHECK (context_node_kind IS NULL OR context_node_kind IN ('document', 'collection', 'guidance'))` | Required when `target_type = 'context'`; must be `NULL` for agent templates. |
+| `target_connector_type` | `text` | `NULL` | | Optional provider pairing for connector or paired-agent templates (`gong`, `zoom`, `salesforce`, `zendesk`, `jira`, `notion`, `github`, `cursor`). |
+| `direction` | `text` | `NULL` | `CHECK (direction IS NULL OR direction IN ('pull', 'push'))` | Integration direction for connector / paired-agent templates (`pull` inbound sync, `push` outbound MCP handoff). |
+| `handler_ref` | `text` | `NULL` | | Default Python handler when materializing `python_connector` or `specialist` agent templates (e.g. `connector.gong`, `specialist.tavus_sdr`). |
+| `default_model` | `text` | `NULL` | | Default LLM model slug when materializing `llm` templates. |
+| `default_prompt` | `text` | `NULL` | | Default system/task prompt when materializing agent templates. |
+| `default_allow_internet_access` | `boolean` | `NOT NULL DEFAULT false` | | Default `allow_internet_access` for `llm` templates. |
+| `default_config` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Default JSONB `config` when materializing agent templates. |
+| `default_collection_mode` | `text` | `NULL` | `CHECK (default_collection_mode IS NULL OR default_collection_mode IN ('append_only', 'keyed'))` | Default `collection_mode` when materializing `collection` context templates. |
+| `default_schema_ref` | `text` | `NULL` | | Default `schema_ref` for context templates. |
+| `default_markdown` | `text` | `NULL` | | Starter Markdown body for context templates. |
+| `default_properties` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Starter Properties header for context templates. |
+| `recommended_input_paths` | `text[]` | `NOT NULL DEFAULT '{}'` | | Context `path` values the wizard should prefer for upstream wiring when present on the graph. |
+| `recommended_output_paths` | `text[]` | `NOT NULL DEFAULT '{}'` | | Context `path` values the wizard should prefer for downstream wiring when present on the graph. |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Template creation timestamp. |
 
 ---
