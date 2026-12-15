@@ -7,6 +7,7 @@ import os
 import time
 
 from aiorg import db
+from aiorg.executor import execute_agent_run
 
 log = logging.getLogger("aiorg.worker")
 
@@ -23,60 +24,18 @@ def claim_ready_runs(limit: int = 5) -> list[dict]:
 
 
 def handle_run(run: dict) -> None:
-    """Specialist interactive agents are webhook-driven; batch LLM executor comes later."""
-    with db.connect(tenant_id=run["tenant_id"]) as conn:
-        with conn.cursor() as cur:
-            if not run.get("has_direct_change"):
-                cur.execute(
-                    """
-                    update agent_runs
-                    set status = 'skipped_noop', finished_at = now()
-                    where id = %s
-                    """,
-                    (run["id"],),
-                )
-                log.info("skipped noop run %s", run["id"])
-                return
-
-            cur.execute(
-                """
-                update agent_runs
-                set status = 'failed',
-                    error_message = 'LLM executor not implemented yet',
-                    finished_at = now()
-                where id = %s
-                """,
-                (run["id"],),
-            )
-            cur.execute(
-                """
-                with recursive descendants as (
-                  select downstream_agent_id as agent_id
-                  from agent_dependencies
-                  where tenant_id = %s and upstream_agent_id = %s
-                  union
-                  select d.downstream_agent_id
-                  from descendants ds
-                  join agent_dependencies d
-                    on d.tenant_id = %s and d.upstream_agent_id = ds.agent_id
-                )
-                update agent_runs r
-                set status = 'blocked_upstream',
-                    blocked_by_run_id = %s,
-                    finished_at = now()
-                where r.tenant_id = %s
-                  and r.status = 'pending'
-                  and r.agent_id in (select agent_id from descendants)
-                """,
-                (
-                    run["tenant_id"],
-                    run["agent_id"],
-                    run["tenant_id"],
-                    run["id"],
-                    run["tenant_id"],
-                ),
-            )
-            log.warning("run %s failed: executor stub; blocked downstream pending runs", run["id"])
+    result = execute_agent_run(run)
+    status = result.get("status")
+    if status == "succeeded":
+        log.info(
+            "run %s succeeded (%s versions)",
+            result.get("run_id"),
+            len(result.get("committed_version_ids") or []),
+        )
+    elif status == "skipped_noop":
+        log.info("skipped noop run %s", result.get("run_id"))
+    else:
+        log.warning("run %s %s: %s", result.get("run_id"), status, result.get("error"))
 
 
 def main() -> None:

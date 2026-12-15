@@ -16,12 +16,78 @@ export type PermissionLevel = 'minimum' | 'view' | 'edit' | 'admin'
 export type CollectionMode = 'append_only' | 'keyed'
 
 export type RunStatus =
+  | 'off'
   | 'pending'
   | 'running'
   | 'succeeded'
   | 'skipped'
   | 'failed'
   | 'blocked'
+
+export type GraphDisplayMode = 'node_type' | 'status'
+
+export const GRAPH_DISPLAY_MODE_LABEL: Record<GraphDisplayMode, string> = {
+  node_type: 'Color by Node Type',
+  status: 'Color by Status',
+}
+
+export const GRAPH_DISPLAY_MODE_SHORT_LABEL: Record<GraphDisplayMode, string> = {
+  node_type: 'Node Type',
+  status: 'Status',
+}
+
+export const GRAPH_DISPLAY_MODE_HINT: Record<GraphDisplayMode, string> = {
+  node_type: 'Construction',
+  status: 'Monitoring',
+}
+
+export type StatusHighlightState = 'off' | 'on' | 'active' | 'neutral'
+
+export const STATUS_HIGHLIGHT_CLASS: Record<
+  StatusHighlightState,
+  { card: string; iconWrap: string; label: string }
+> = {
+  off: {
+    card: 'border-status-off/50 bg-muted/40 opacity-50',
+    iconWrap: 'bg-muted text-muted-foreground',
+    label: 'text-muted-foreground',
+  },
+  on: {
+    card: 'border-status-succeeded/70 bg-card',
+    iconWrap: 'bg-status-succeeded/15 text-status-succeeded',
+    label: 'text-status-succeeded',
+  },
+  active: {
+    card: 'border-status-running ring-2 ring-status-running/40 motion-safe:animate-pulse bg-card',
+    iconWrap: 'bg-status-running/15 text-status-running',
+    label: 'text-status-running',
+  },
+  neutral: {
+    card: 'border-border bg-card/80',
+    iconWrap: 'bg-muted text-muted-foreground',
+    label: 'text-muted-foreground',
+  },
+}
+
+export function resolveStatusHighlightState(
+  data: Pick<GraphNodeData, 'kind' | 'nodeType' | 'isEnabled' | 'status'>,
+): StatusHighlightState {
+  if (data.isEnabled === false || data.status === 'off') {
+    return 'off'
+  }
+  if (
+    data.nodeType === 'context' ||
+    data.kind === 'document' ||
+    data.kind === 'guidance' ||
+    data.kind === 'collection'
+  ) {
+    return 'neutral'
+  }
+  if (data.status === 'running') {
+    return 'active'
+  }
+  return 'on'
+}
 
 export const NODE_KIND_LABEL: Record<NodeKind, string> = {
   document: 'Document',
@@ -47,6 +113,7 @@ export const NODE_KIND_CLASS: Record<NodeKind, { border: string; text: string; d
 }
 
 export const STATUS_LABEL: Record<RunStatus, string> = {
+  off: 'Off',
   pending: 'Pending',
   running: 'Running',
   succeeded: 'Succeeded',
@@ -57,6 +124,7 @@ export const STATUS_LABEL: Record<RunStatus, string> = {
 
 /** Complete class literals per run status, keyed to the --status-* tokens. */
 export const STATUS_DOT: Record<RunStatus, string> = {
+  off: 'bg-status-off',
   pending: 'bg-status-pending',
   running: 'bg-status-running',
   succeeded: 'bg-status-succeeded',
@@ -149,5 +217,6 @@ export interface GraphNodeData {
   openFlagCount?: number
   collectionMode?: CollectionMode | null
   effectivePermission?: PermissionLevel
+  displayMode?: GraphDisplayMode
   [key: string]: unknown
 }

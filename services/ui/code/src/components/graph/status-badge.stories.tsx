@@ -14,7 +14,7 @@ type Story = StoryObj<typeof meta>
 
 export const Running: Story = { args: { status: 'running' } }
 
-const ALL: RunStatus[] = ['pending', 'running', 'succeeded', 'skipped', 'failed', 'blocked']
+const ALL: RunStatus[] = ['off', 'pending', 'running', 'succeeded', 'skipped', 'failed', 'blocked']
 
 export const AllStatuses: Story = {
   args: { status: 'running' },

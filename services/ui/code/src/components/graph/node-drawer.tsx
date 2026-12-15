@@ -4,6 +4,7 @@ import {
   ExternalLinkIcon,
   FlagIcon,
   Maximize2Icon,
+  PlayIcon,
   Trash2Icon,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -1056,7 +1057,14 @@ export function NodeDrawer({
 
                         <TabsContent value="status" className="mt-0 space-y-4">
                           {detail.node_type === 'agent' ? (
-                            <AgentStatusTab detail={detail} openFlagCount={openFlagCount} />
+                            <AgentStatusTab
+                              detail={detail}
+                              openFlagCount={openFlagCount}
+                              onRefresh={async () => {
+                                await reloadDetail()
+                                await invalidateGraph()
+                              }}
+                            />
                           ) : (
                             <ContextStatusTab detail={detail} />
                           )}
@@ -1751,10 +1759,52 @@ function ContextConfigureTab(props: {
   )
 }
 
-function AgentStatusTab({ detail, openFlagCount }: { detail: AgentDetail; openFlagCount: number }) {
+function AgentStatusTab({
+  detail,
+  openFlagCount,
+  onRefresh,
+}: {
+  detail: AgentDetail
+  openFlagCount: number
+  onRefresh: () => Promise<void>
+}) {
+  const [queuing, setQueuing] = useState(false)
+  const canRunNow =
+    detail.executor_kind === 'llm' &&
+    (detail.effective_permission === 'edit' || detail.effective_permission === 'admin')
+
+  async function handleRunNow() {
+    setQueuing(true)
+    try {
+      const res = await fetch(`${apiBase}/v1/agents/${detail.id}/run`, { method: 'POST' })
+      if (!res.ok) {
+        toast.error(await parseApiError(res))
+        return
+      }
+      toast.success('Agent run queued')
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setQueuing(false)
+    }
+  }
+
   const lastRun = detail.status.runs[0]
   return (
     <div className="space-y-4">
+      {canRunNow ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={queuing || !detail.is_enabled}
+          onClick={() => void handleRunNow()}
+        >
+          <PlayIcon className="mr-1.5 h-3.5 w-3.5" />
+          {queuing ? 'Queuing…' : 'Run now'}
+        </Button>
+      ) : null}
       <StatusStats
         items={[
           {

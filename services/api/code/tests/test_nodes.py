@@ -1061,3 +1061,66 @@ def test_create_two_node_connector_and_paired_agent() -> None:
 
     client.delete(f"/v1/agents/{paired_id}", headers=headers)
 
+
+def test_manual_agent_run_endpoint() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = {"X-Tenant-Slug": "dogfood"}
+    run_id: str | None = None
+    try:
+        models_resp = client.get("/v1/models", headers=headers)
+        assert models_resp.status_code == 200, models_resp.text
+        model_ids = {m["id"] for m in models_resp.json()["models"]}
+        assert "gpt-5.4" not in model_ids
+        for expected_id in (
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+        ):
+            assert expected_id in model_ids
+
+        graph_resp = client.get("/v1/graph", headers=headers)
+        assert graph_resp.status_code == 200, graph_resp.text
+        nodes = graph_resp.json()["nodes"]
+        llm_agent = next(
+            n
+            for n in nodes
+            if n.get("kind") == "agent-llm"
+            and n.get("slug") == "product-researcher"
+            and n.get("is_enabled") is True
+        )
+        agent_id = llm_agent["id"]
+
+        first_run = client.post(f"/v1/agents/{agent_id}/run", headers=headers)
+        assert first_run.status_code == 202, first_run.text
+        first_body = first_run.json()
+        run_id = first_body["run_id"]
+        assert first_body["agent_id"] == str(agent_id)
+        assert first_body["status"] == "pending"
+        assert first_body["trigger_reason"] == "manual"
+
+        second_run = client.post(f"/v1/agents/{agent_id}/run", headers=headers)
+        assert second_run.status_code == 202, second_run.text
+        assert second_run.json()["run_id"] == run_id
+
+        comp_agent = next(n for n in nodes if n.get("slug") == "competitive-researcher")
+        view_forbidden = client.post(
+            f"/v1/agents/{comp_agent['id']}/run",
+            headers=_group_headers("sales"),
+        )
+        assert view_forbidden.status_code == 403
+
+        specialist = next(n for n in nodes if n.get("slug") == "inbound-sdr")
+        specialist_bad = client.post(
+            f"/v1/agents/{specialist['id']}/run",
+            headers=headers,
+        )
+        assert specialist_bad.status_code == 400
+    finally:
+        if run_id is not None:
+            with db.connect(tenant_id=tenant_id) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("delete from agent_runs where id = %s", (UUID(run_id),))
+

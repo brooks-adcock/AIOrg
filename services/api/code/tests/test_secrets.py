@@ -16,6 +16,7 @@ from aiorg.llm import (
     BedrockConverseLlmRuntime,
     LocalDeterministicLlmRuntime,
     assert_llm_config,
+    get_llm_provider,
     get_llm_runtime,
 )
 from aiorg.secrets import (
@@ -183,7 +184,9 @@ def test_delete_secret_in_use_blocked() -> None:
     assert del_resp.status_code == 409
 
 
-def test_dev_vs_prod_adapters_and_fail_closed_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prod_mode_rejects_local_adapters_and_resolves_aws_seams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seed = seed_dogfood()
     tenant_id = UUID(seed["tenant_id"])
 
@@ -209,6 +212,16 @@ def test_dev_vs_prod_adapters_and_fail_closed_guard(monkeypatch: pytest.MonkeyPa
         assert_llm_config()
     with pytest.raises(RuntimeError, match="LLM_BACKEND=local_deterministic is forbidden"):
         get_llm_runtime()
+    with pytest.raises(RuntimeError, match="LLM_BACKEND=local_deterministic is forbidden"):
+        get_llm_provider()
+
+    monkeypatch.setenv("LLM_BACKEND", "direct")
+    with pytest.raises(RuntimeError, match="LLM_BACKEND=direct is forbidden"):
+        assert_llm_config()
+    with pytest.raises(RuntimeError, match="LLM_BACKEND=direct is forbidden"):
+        get_llm_runtime()
+    with pytest.raises(RuntimeError, match="LLM_BACKEND=direct is forbidden"):
+        get_llm_provider()
 
     # 2. Verify prod adapters resolve cleanly when configured for prod
     monkeypatch.setenv("AUTH_MODE", "auth0")
@@ -253,7 +266,7 @@ def test_dev_vs_prod_adapters_and_fail_closed_guard(monkeypatch: pytest.MonkeyPa
     # 4. Verify BedrockConverseLlmRuntime via mocked boto3 bedrock-runtime client
     class FakeBedrockClient:
         def converse(self, **kwargs):
-            assert kwargs["modelId"] == "claude-sonnet-4-6"
+            assert kwargs["modelId"] == "us.anthropic.claude-sonnet-4-6"
             return {
                 "output": {
                     "message": {

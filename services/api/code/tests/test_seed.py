@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from uuid import UUID
 
 from fastapi.testclient import TestClient
@@ -184,3 +185,171 @@ def test_migration_008_rls_and_fk_constraints() -> None:
             ):
                 cur.execute(f"select count(*)::int as n from {table}")
                 assert cur.fetchone()["n"] == 0, table
+
+
+def _dependency_graph_has_cycle(edges: list[tuple[UUID, UUID]]) -> bool:
+    adj: dict[UUID, list[UUID]] = defaultdict(list)
+    nodes: set[UUID] = set()
+    for upstream, downstream in edges:
+        adj[upstream].append(downstream)
+        nodes.add(upstream)
+        nodes.add(downstream)
+
+    visited: set[UUID] = set()
+    stack: set[UUID] = set()
+
+    def dfs(node: UUID) -> bool:
+        visited.add(node)
+        stack.add(node)
+        for neighbor in adj[node]:
+            if neighbor not in visited:
+                if dfs(neighbor):
+                    return True
+            elif neighbor in stack:
+                return True
+        stack.remove(node)
+        return False
+
+    return any(node not in visited and dfs(node) for node in nodes)
+
+
+def test_starter_llm_agents_seeded_reactive_with_acyclic_dependencies() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select a.slug, a.is_enabled, av.trigger_mode, av.debounce_seconds
+                from agents a
+                join agent_versions av on av.id = a.active_version_id
+                where a.tenant_id = %s and av.executor_kind = 'llm'
+                order by a.slug
+                """,
+                (tenant_id,),
+            )
+            llm_rows = cur.fetchall()
+            assert llm_rows
+            for row in llm_rows:
+                assert row["is_enabled"] is True, row["slug"]
+                assert row["trigger_mode"] == "reactive", row["slug"]
+                assert row["debounce_seconds"] == 2, row["slug"]
+
+            cur.execute(
+                """
+                select a.slug, avs.triggers_run
+                from agents a
+                join agent_versions av on av.id = a.active_version_id
+                join agent_version_sources avs on avs.agent_version_id = av.id
+                where a.tenant_id = %s and av.executor_kind = 'llm'
+                """,
+                (tenant_id,),
+            )
+            for row in cur.fetchall():
+                assert row["triggers_run"] is True, row["slug"]
+
+            cur.execute(
+                """
+                select a.slug, avs.triggers_run
+                from agents a
+                join agent_versions av on av.id = a.active_version_id
+                join agent_version_sources avs on avs.agent_version_id = av.id
+                where a.tenant_id = %s and a.slug in ('inbound-sdr', 'in-app-ai-support')
+                """,
+                (tenant_id,),
+            )
+            specialist_sources = cur.fetchall()
+            assert specialist_sources
+            for row in specialist_sources:
+                assert row["triggers_run"] is False, row["slug"]
+
+            cur.execute(
+                """
+                select upstream_agent_id, downstream_agent_id
+                from agent_dependencies
+                where tenant_id = %s
+                """,
+                (tenant_id,),
+            )
+            dep_rows = cur.fetchall()
+
+    assert len(dep_rows) > 15
+    edges = [(row["upstream_agent_id"], row["downstream_agent_id"]) for row in dep_rows]
+    assert not _dependency_graph_has_cycle(edges)
+
+
+def test_seed_dogfood_reset_endpoint_clears_transient_runs_and_children() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = {"X-Tenant-Slug": TENANT_SLUG, "X-Dev-User-Id": "dev-admin"}
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select id from contexts where tenant_id = %s and path = %s",
+                (tenant_id, "raw/prospect-calls"),
+            )
+            conversations_id = str(cur.fetchone()["id"])
+
+    child_resp = client.post(
+        f"/v1/contexts/{conversations_id}/children",
+        headers=headers,
+        json={
+            "key": "reset-test-call",
+            "title": "Reset Test Call Transcript",
+            "properties": {"speaker": "AE", "duration_sec": 90},
+            "markdown": "# Reset Test Call\n\nTransient child for seed reset.",
+            "change_summary": "Added transcript for reset test",
+        },
+    )
+    assert child_resp.status_code == 201, child_resp.text
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select count(*)::int as n
+                from contexts child
+                join contexts parent on parent.id = child.parent_context_id
+                where child.tenant_id = %s and parent.path = %s
+                """,
+                (tenant_id, "raw/prospect-calls"),
+            )
+            assert int(cur.fetchone()["n"]) >= 1
+            cur.execute(
+                """
+                select count(*)::int as n
+                from agent_runs
+                where tenant_id = %s and status = 'pending'
+                """,
+                (tenant_id,),
+            )
+            assert int(cur.fetchone()["n"]) >= 1
+
+    reset_resp = client.post("/v1/seed/dogfood", headers=headers, json={"reset": True})
+    assert reset_resp.status_code == 200, reset_resp.text
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select count(*)::int as n from agent_runs where tenant_id = %s",
+                (tenant_id,),
+            )
+            assert int(cur.fetchone()["n"]) == 0
+            cur.execute(
+                """
+                select count(*)::int as n
+                from contexts child
+                join contexts parent on parent.id = child.parent_context_id
+                where child.tenant_id = %s and parent.path = %s
+                """,
+                (tenant_id, "raw/prospect-calls"),
+            )
+            assert int(cur.fetchone()["n"]) == 0
+            cur.execute(
+                "select count(*)::int as n from crm_accounts where tenant_id = %s",
+                (tenant_id,),
+            )
+            assert int(cur.fetchone()["n"]) == 3

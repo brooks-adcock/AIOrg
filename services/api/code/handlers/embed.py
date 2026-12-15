@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aiorg import db
@@ -512,10 +512,10 @@ def usage_summary(
 
 
 @router.post("/v1/seed/dogfood")
-def seed() -> dict[str, Any]:
+def seed(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
     if app_env() in {"prod", "production"}:
         raise HTTPException(status_code=403, detail="seed disabled in production")
-    return seed_dogfood()
+    return seed_dogfood(reset=bool((body or {}).get("reset", False)))
 
 
 def _resolve_surface_tenant(embed_key: str) -> UUID | None:

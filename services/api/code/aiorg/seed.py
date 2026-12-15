@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from aiorg import commit, crm, db
+from aiorg.nodes import recompute_agent_dependencies
 from aiorg.crm import (
     ACCOUNT_SCHEMA_REF,
     CONTACT_SCHEMA_REF,
@@ -32,6 +33,18 @@ APPEND_ONLY_COLLECTION_PATHS = {
     "engineering/release-notes",
     "sales/closed-won-handoffs",
 }
+
+RESET_WIPE_CHILD_COLLECTION_PATHS = (
+    "raw/prospect-calls",
+    "raw/meeting-transcripts",
+    "product/prds",
+    "engineering/stories",
+    "engineering/bugs",
+    "engineering/release-notes",
+    "sales/closed-won-handoffs",
+    "sales/account-actions",
+    "cx/escalations",
+)
 
 SWIMLANE_DEPARTMENTS = ("sales", "marketing", "product", "engineering", "cx", "operations")
 
@@ -161,17 +174,19 @@ Never invent pricing beyond the enablement context. Keep the call under 5 minute
 """
 
 
-def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
+def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
     """Create or refresh the dogfood tenant subgraph. Safe to re-run.
 
     Uses ADMIN_DATABASE_URL (postgres) so tenant bootstrap is not blocked by RLS.
     """
     with db.connect(admin=True) as conn:
+        tenant_existed = False
         with conn.cursor() as cur:
             cur.execute("select id from tenants where slug = %s", (TENANT_SLUG,))
             row = cur.fetchone()
             if row:
                 tenant_id = row["id"]
+                tenant_existed = True
                 log.info("dogfood tenant exists (%s); ensuring subgraph", tenant_id)
             else:
                 tenant_id = uuid7()
@@ -189,6 +204,9 @@ def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
                 "select set_config('app.current_tenant_id', %s, true)",
                 (str(tenant_id),),
             )
+
+        if reset and tenant_existed:
+            _wipe_dogfood_reset_state(conn, tenant_id=tenant_id)
 
         _ensure_node_templates(conn)
         connector_connections = _ensure_connector_connections(conn, tenant_id)
@@ -212,6 +230,13 @@ def seed_dogfood(*, force: bool = False) -> dict[str, Any]:
             agent_id=agent_id,
             connector_connections=connector_connections,
         )
+
+        if reset:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "delete from agent_runs where tenant_id = %s and status = 'pending'",
+                    (tenant_id,),
+                )
 
     return {
         "tenant_id": str(tenant_id),
@@ -585,7 +610,7 @@ def _ensure_canvas_stubs(
             "department": "product",
             "executor_kind": "llm",
             "subtitle": "Finds product gaps and win/loss reasons in calls",
-            "status": "running",
+            "status": "succeeded",
             "output_key": "gaps",
             "source_keys": ["conversations", "accounts", "opportunities"],
         },
@@ -1280,6 +1305,145 @@ def _ensure_canvas_stubs(
                     (x, y, tenant_id, node_type, node_id, legacy[0], legacy[1]),
                 )
 
+    recompute_agent_dependencies(conn, tenant_id=tenant_id)
+
+
+_SEEDED_CRM_ACCOUNT_NAMES = ("Pindrop", "ServiceTrade", "Northstar Logistics")
+_SEEDED_CRM_OPPORTUNITY_NAMES = (
+    "Pindrop Multi-BU Expansion",
+    "ServiceTrade Enterprise Rollout",
+    "Northstar Growth Pilot",
+    "Pindrop Initial Annual",
+    "Northstar Enterprise Eval",
+)
+
+
+def _wipe_dogfood_reset_state(conn, *, tenant_id: UUID) -> None:
+    """Clear transient run/output state while preserving seeded CRM and issue tickets."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update context_versions
+            set run_id = null
+            where tenant_id = %s and run_id is not null
+            """,
+            (tenant_id,),
+        )
+        cur.execute("delete from agent_runs where tenant_id = %s", (tenant_id,))
+        cur.execute("delete from usage_events where tenant_id = %s", (tenant_id,))
+        cur.execute(
+            """
+            select c.id
+            from contexts c
+            join contexts parent
+              on parent.id = c.parent_context_id
+             and parent.tenant_id = c.tenant_id
+            where c.tenant_id = %s
+              and parent.path = any(%s)
+            """,
+            (tenant_id, list(RESET_WIPE_CHILD_COLLECTION_PATHS)),
+        )
+        child_ids: list[UUID] = [row["id"] for row in cur.fetchall()]
+
+        cur.execute(
+            """
+            select context_id
+            from crm_opportunities
+            where tenant_id = %s and not (name = any(%s))
+            """,
+            (tenant_id, list(_SEEDED_CRM_OPPORTUNITY_NAMES)),
+        )
+        child_ids.extend(row["context_id"] for row in cur.fetchall())
+
+        cur.execute(
+            """
+            select context_id
+            from crm_accounts
+            where tenant_id = %s and not (name = any(%s))
+            """,
+            (tenant_id, list(_SEEDED_CRM_ACCOUNT_NAMES)),
+        )
+        child_ids.extend(row["context_id"] for row in cur.fetchall())
+
+        child_ids = list(dict.fromkeys(child_ids))
+        if not child_ids:
+            return
+        cur.execute(
+            """
+            delete from version_citations
+            where tenant_id = %s
+              and (
+                source_version_id in (
+                  select id from context_versions
+                  where tenant_id = %s and context_id = any(%s)
+                )
+                or context_version_id in (
+                  select id from context_versions
+                  where tenant_id = %s and context_id = any(%s)
+                )
+              )
+            """,
+            (tenant_id, tenant_id, child_ids, tenant_id, child_ids),
+        )
+        cur.execute(
+            """
+            delete from version_sources
+            where tenant_id = %s
+              and (
+                source_version_id in (
+                  select id from context_versions
+                  where tenant_id = %s and context_id = any(%s)
+                )
+                or context_version_id in (
+                  select id from context_versions
+                  where tenant_id = %s and context_id = any(%s)
+                )
+              )
+            """,
+            (tenant_id, tenant_id, child_ids, tenant_id, child_ids),
+        )
+        cur.execute(
+            """
+            delete from agent_version_sources
+            where tenant_id = %s and source_context_id = any(%s)
+            """,
+            (tenant_id, child_ids),
+        )
+        cur.execute(
+            """
+            delete from agent_version_outputs
+            where tenant_id = %s and target_context_id = any(%s)
+            """,
+            (tenant_id, child_ids),
+        )
+        cur.execute(
+            """
+            delete from graph_edge_routes
+            where tenant_id = %s
+              and (source_node_id = any(%s) or target_node_id = any(%s))
+            """,
+            (tenant_id, child_ids, child_ids),
+        )
+        cur.execute(
+            """
+            delete from graph_node_positions
+            where tenant_id = %s and node_id = any(%s)
+            """,
+            (tenant_id, child_ids),
+        )
+        cur.execute(
+            """
+            update contexts
+            set current_version_id = null
+            where tenant_id = %s and id = any(%s)
+            """,
+            (tenant_id, child_ids),
+        )
+        cur.execute(
+            "delete from contexts where tenant_id = %s and id = any(%s)",
+            (tenant_id, child_ids),
+        )
+
 
 def _ensure_stub_context(
     conn,
@@ -1497,6 +1661,10 @@ def _ensure_stub_agent(
             version_id = row["active_version_id"]
             if spec["executor_kind"] == "llm":
                 cur.execute(
+                    "update agents set is_enabled = true where id = %s",
+                    (row["id"],),
+                )
+                cur.execute(
                     """
                     update agent_versions
                     set executor_kind = 'llm',
@@ -1506,6 +1674,8 @@ def _ensure_stub_agent(
                         template_ref = %s,
                         handler_ref = null,
                         connection_id = null,
+                        trigger_mode = 'reactive',
+                        debounce_seconds = 2,
                         config = (config - 'canvas_output_context_id'
                           - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
                           || %s::jsonb
@@ -1522,6 +1692,14 @@ def _ensure_stub_agent(
                         db.jsonb(config),
                         version_id,
                     ),
+                )
+                cur.execute(
+                    """
+                    update agent_version_sources
+                    set triggers_run = true
+                    where tenant_id = %s and agent_version_id = %s
+                    """,
+                    (tenant_id, version_id),
                 )
             else:
                 cur.execute(
@@ -1556,12 +1734,13 @@ def _ensure_stub_agent(
             return row["id"]
 
         agent_id = row["id"] if row else uuid7()
+        is_enabled = spec["executor_kind"] == "llm"
         if not row:
             cur.execute(
                 """
                 insert into agents (
                   id, tenant_id, slug, name, description, department, is_enabled
-                ) values (%s, %s, %s, %s, %s, %s, false)
+                ) values (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     agent_id,
@@ -1570,10 +1749,17 @@ def _ensure_stub_agent(
                     spec["name"],
                     spec["subtitle"],
                     spec["department"],
+                    is_enabled,
                 ),
+            )
+        elif is_enabled:
+            cur.execute(
+                "update agents set is_enabled = true where id = %s",
+                (agent_id,),
             )
 
         version_id = uuid7()
+        triggers_run = spec["executor_kind"] == "llm"
         if spec["executor_kind"] == "llm":
             cur.execute(
                 """
@@ -1581,7 +1767,7 @@ def _ensure_stub_agent(
                   id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
                   allow_internet_access, template_ref, config, trigger_mode,
                   debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, 'llm', %s, %s, %s, %s, %s, 'manual', 0, 'seed')
+                ) values (%s, %s, %s, 1, 'llm', %s, %s, %s, %s, %s, 'reactive', 2, 'seed')
                 """,
                 (
                     version_id,
@@ -1619,9 +1805,16 @@ def _ensure_stub_agent(
                 insert into agent_version_sources (
                   id, tenant_id, agent_version_id, source_context_id, slot_name,
                   read_mode, triggers_run
-                ) values (%s, %s, %s, %s, %s, 'full_doc', false)
+                ) values (%s, %s, %s, %s, %s, 'full_doc', %s)
                 """,
-                (uuid7(), tenant_id, version_id, contexts[source_key], source_key),
+                (
+                    uuid7(),
+                    tenant_id,
+                    version_id,
+                    contexts[source_key],
+                    source_key,
+                    triggers_run,
+                ),
             )
         _sync_version_context_outputs(
             conn,
@@ -2403,27 +2596,54 @@ def _ensure_agent_source(
     slot_name: str,
 ) -> None:
     with conn.cursor() as cur:
-        cur.execute("select active_version_id from agents where id = %s", (agent_id,))
+        cur.execute(
+            """
+            select a.active_version_id, av.executor_kind
+            from agents a
+            left join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            """,
+            (tenant_id, agent_id),
+        )
         row = cur.fetchone()
         if not row or not row["active_version_id"]:
             return
+        triggers_run = row["executor_kind"] == "llm"
         cur.execute(
             """
-            select id from agent_version_sources
+            select id, triggers_run
+            from agent_version_sources
             where tenant_id = %s and agent_version_id = %s and source_context_id = %s
             """,
             (tenant_id, row["active_version_id"], context_id),
         )
-        if cur.fetchone():
+        existing = cur.fetchone()
+        if existing:
+            if triggers_run and not existing["triggers_run"]:
+                cur.execute(
+                    """
+                    update agent_version_sources
+                    set triggers_run = true
+                    where id = %s
+                    """,
+                    (existing["id"],),
+                )
             return
         cur.execute(
             """
             insert into agent_version_sources (
               id, tenant_id, agent_version_id, source_context_id, slot_name,
               read_mode, triggers_run
-            ) values (%s, %s, %s, %s, %s, 'full_doc', false)
+            ) values (%s, %s, %s, %s, %s, 'full_doc', %s)
             """,
-            (uuid7(), tenant_id, row["active_version_id"], context_id, slot_name),
+            (
+                uuid7(),
+                tenant_id,
+                row["active_version_id"],
+                context_id,
+                slot_name,
+                triggers_run,
+            ),
         )
 
 

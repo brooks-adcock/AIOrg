@@ -57,7 +57,7 @@ Common status codes:
 | Area | Method & Path | Min Permission | Purpose |
 |---|---|---|---|
 | **Health & Dev** | `GET /healthz`, `GET /v1/health` | Public | Database connectivity healthcheck |
-| | `POST /v1/seed/dogfood` | Dev only | Idempotently seed the `dogfood` tenant |
+| | `POST /v1/seed/dogfood` | Dev only | Idempotently seed the `dogfood` tenant (optional `{"reset": true}` body) |
 | **Graph Canvas** | `GET /v1/graph` | `minimum` | Load all canvas nodes (`context` + `agent`), relational edges, flags summary, and caller's effective permission per node |
 | | `PUT /v1/graph/positions` | `view` | Persist `(x, y)` coordinates for canvas nodes |
 | | `PUT /v1/graph/routes` | `view` | Persist custom edge waypoint coordinates |
@@ -66,6 +66,7 @@ Common status codes:
 | | `PATCH /v1/agents/{agent_id}` | `edit` (`admin` for `is_enabled`) | Update shared spine (`name`, `description`, `department`, `is_enabled`) |
 | | `DELETE /v1/agents/{agent_id}` | `admin` | Delete an agent node, detaching any upstream `target_agent_id` edges and cleaning up layout coordinates |
 | | `POST /v1/agents/{agent_id}/coedit` | `edit` | Generate a non-persisted draft (`prompt`, `model`, `allow_internet_access`, `config`) via template or chat instruction |
+| | `POST /v1/agents/{agent_id}/run` | `edit` | Enqueue an immediate manual run for an `llm` agent (`202 Accepted`) |
 | | `GET /v1/agents/{agent_id}/versions` | `view` | List version history (`agent_versions`) for this agent |
 | | `POST /v1/agents/{agent_id}/versions` | `edit` | Mint and activate a new `agent_version` (cloning current inputs/outputs) |
 | | `GET /v1/agents/{agent_id}/versions/{version_id}` | `view` | Read full snapshot of a specific `agent_version` (including its `inputs` and `outputs` wiring) |
@@ -380,6 +381,19 @@ Returns `400 Bad Request` (`NodeValidationError`) when the caller sets `is_enabl
 }
 ```
 **Response `200 OK`:** Returns updated `GET /v1/agents/{agent_id}` payload.
+
+#### `POST /v1/agents/{agent_id}/run`
+Enqueues or refreshes an immediate `pending` `agent_run` on the agent's active `agent_version` with `trigger_reason = 'manual'` and `has_direct_change = true`. Intended for enabled `executor_kind = 'llm'` agents when the caller wants execution without waiting for upstream context commits. Requires `effective_permission >= edit`. Returns `400` when the agent is disabled or not an `llm` executor.
+
+**Response `202 Accepted`:**
+```json
+{
+  "run_id": "01a25df0-...",
+  "agent_id": "01a25be8-...",
+  "status": "pending",
+  "trigger_reason": "manual"
+}
+```
 
 #### `DELETE /v1/agents/{agent_id}`
 Deletes a custom or starter agent node from the tenant graph. Requires `effective_permission == admin` on the agent.
@@ -940,16 +954,31 @@ Lists global `node_templates` rows used by the Node Creation Wizard and `templat
 ```
 
 #### `GET /v1/models`
+Returns the platform-curated model catalog from the active `LlmProvider.list_models()` for the deployment's `LLM_BACKEND` (and, when `LLM_BACKEND=direct`, whichever vendor API keys are configured). The canonical set is four models: `claude-sonnet-4-6`, `claude-opus-4-6`, `gemini-2.5-pro`, `gemini-2.5-flash`.
+
 ```json
 {
   "models": [
     { "id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "provider": "anthropic" },
     { "id": "claude-opus-4-6", "label": "Claude Opus 4.6", "provider": "anthropic" },
     { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "provider": "google" },
-    { "id": "gpt-5.4", "label": "GPT-5.4", "provider": "openai" }
+    { "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "provider": "google" }
   ]
 }
 ```
+
+#### `POST /v1/seed/dogfood`
+Dev-only (`AUTH_MODE=dev_bypass`). Idempotently creates or updates the `dogfood` tenant starter graph. Optional request body:
+
+```json
+{ "reset": true }
+```
+
+When `reset` is `true`, clears and re-seeds dogfood data (including reactive starter `llm` agents and recomputed `agent_dependencies`) before applying the standard idempotent seed pass.
+
+**Response `200 OK`:** Seed summary payload (tenant id/slug and created/updated counts).
+
+---
 
 #### `GET /v1/flags`
 Query parameters: `addressed` (`true` | `false`, optional), `agent_id` (optional), `context_id` (optional).

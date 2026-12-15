@@ -59,3 +59,67 @@ export const Agent: Story = {
 export const Document: Story = {
   render: () => <NodePreview node={base('d', { kind: 'document', title: 'Product Gaps', subtitle: 'Product gaps and win/loss reasons from calls' })} />,
 }
+
+export const StatusModeOff: Story = {
+  render: () => (
+    <NodePreview
+      node={base('status-off', {
+        kind: 'agent-llm',
+        nodeType: 'agent',
+        title: 'Disabled Agent',
+        subtitle: 'Not scheduled',
+        displayMode: 'status',
+        isEnabled: false,
+        status: 'off',
+      })}
+    />
+  ),
+}
+
+export const StatusModeOn: Story = {
+  render: () => (
+    <NodePreview
+      node={base('status-on', {
+        kind: 'agent-llm',
+        nodeType: 'agent',
+        title: 'Product Researcher',
+        subtitle: 'Idle between runs',
+        displayMode: 'status',
+        isEnabled: true,
+        status: 'succeeded',
+      })}
+    />
+  ),
+}
+
+export const StatusModeActive: Story = {
+  render: () => (
+    <NodePreview
+      node={base('status-active', {
+        kind: 'agent-llm',
+        nodeType: 'agent',
+        title: 'Researcher',
+        subtitle: 'Run in progress',
+        displayMode: 'status',
+        isEnabled: true,
+        status: 'running',
+      })}
+    />
+  ),
+}
+
+export const StatusModeCollectionWithFlags: Story = {
+  render: () => (
+    <NodePreview
+      node={base('status-col', {
+        kind: 'collection',
+        nodeType: 'context',
+        title: 'Prospect Calls',
+        subtitle: 'Transcripts of prospect and customer calls',
+        displayMode: 'status',
+        openFlagCount: 1,
+        collectionMode: 'append_only',
+      })}
+    />
+  ),
+}

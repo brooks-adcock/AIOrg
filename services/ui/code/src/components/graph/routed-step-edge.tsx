@@ -18,6 +18,7 @@ export type RoutedStepEdgeData = {
   sourceSlot?: EdgeSlot
   targetSlot?: EdgeSlot
   highlighted?: boolean
+  markerColor?: string
   onRouteCommit?: (edgeId: string, source: string, target: string, points: RoutePoint[]) => void
 }
 
@@ -272,17 +273,18 @@ export function RoutedStepEdge({
   const hasCustomRoute = stored.length > 0
   const resetAnchor = midpoint(corners)
   const isHighlighted = showHandles || Boolean(data?.highlighted)
-  const activeMarkerId = `edge-arrow-active-${id}`
+  const customMarkerColor = isHighlighted ? 'var(--primary)' : data?.markerColor
+  const customMarkerId = `edge-arrow-custom-${id}`
   const edgeStyle = isHighlighted
-    ? { ...style, stroke: 'var(--primary)', strokeWidth: 2.5 }
+    ? { ...style, stroke: 'var(--primary)', strokeWidth: 2.5, opacity: 1 }
     : style
 
   return (
     <>
-      {isHighlighted && markerEnd ? (
+      {customMarkerColor && markerEnd ? (
         <defs>
           <marker
-            id={activeMarkerId}
+            id={customMarkerId}
             className="react-flow__arrowhead"
             markerWidth={16}
             markerHeight={16}
@@ -297,7 +299,7 @@ export function RoutedStepEdge({
               strokeLinecap="round"
               strokeLinejoin="round"
               points="-5,-4 0,0 -5,4 -5,-4"
-              style={{ strokeWidth: 1, stroke: 'var(--primary)', fill: 'var(--primary)' }}
+              style={{ strokeWidth: 1, stroke: customMarkerColor, fill: customMarkerColor }}
             />
           </marker>
         </defs>
@@ -305,7 +307,7 @@ export function RoutedStepEdge({
       <BaseEdge
         id={id}
         path={path}
-        markerEnd={isHighlighted && markerEnd ? `url(#${activeMarkerId})` : markerEnd}
+        markerEnd={customMarkerColor && markerEnd ? `url(#${customMarkerId})` : markerEnd}
         markerStart={markerStart}
         style={edgeStyle}
         interactionWidth={interactionWidth}

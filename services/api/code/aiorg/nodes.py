@@ -68,6 +68,40 @@ def _kind_for_agent(executor_kind: str) -> str:
     return "agent-llm"
 
 
+_AGENT_RUN_STATUS_UI_MAP = {
+    "skipped_noop": "skipped",
+    "blocked_upstream": "blocked",
+}
+
+
+def map_agent_run_status_to_ui(db_status: str) -> str:
+    return _AGENT_RUN_STATUS_UI_MAP.get(db_status, db_status)
+
+
+def _canvas_status_fallback(canvas_status: Any) -> str | None:
+    if not canvas_status:
+        return None
+    if canvas_status == "running":
+        return "succeeded"
+    return str(canvas_status)
+
+
+def resolve_agent_display_status(
+    *,
+    is_enabled: bool,
+    has_running_run: bool,
+    latest_run_db_status: str | None,
+    canvas_status: Any,
+) -> str | None:
+    if not is_enabled:
+        return "off"
+    if has_running_run:
+        return "running"
+    if latest_run_db_status is not None:
+        return map_agent_run_status_to_ui(latest_run_db_status)
+    return _canvas_status_fallback(canvas_status)
+
+
 def _group_swimlane_level(
     *,
     group_id: UUID,
@@ -1117,9 +1151,15 @@ def recompute_agent_dependencies(conn, *, tenant_id: UUID) -> None:
             join agent_version_outputs avo
               on avo.agent_version_id = up_a.active_version_id
              and avo.tenant_id = up_a.tenant_id
+            join agents target_a
+              on target_a.id = avo.target_agent_id
+             and target_a.tenant_id = up_a.tenant_id
+            join agent_versions target_av
+              on target_av.id = target_a.active_version_id
             where up_a.tenant_id = %s
               and up_a.active_version_id is not null
               and avo.target_agent_id is not null
+              and target_av.executor_kind <> 'python_connector'
             """,
             (tenant_id,),
         )
@@ -1577,9 +1617,12 @@ def get_agent_detail(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, An
         version=row,
     )
 
-    summary_status = config.get("canvas_status")
-    if not summary_status and runs:
-        summary_status = runs[0]["status"]
+    summary_status = resolve_agent_display_status(
+        is_enabled=bool(row["is_enabled"]),
+        has_running_run=any(r["status"] == "running" for r in runs),
+        latest_run_db_status=runs[0]["status"] if runs else None,
+        canvas_status=config.get("canvas_status"),
+    )
 
     active_sessions = sum(1 for s in sessions if s["status"] in ("pending", "active"))
     access_payload = get_node_access_payload(
@@ -2095,6 +2138,63 @@ def _detach_upstream_target_agent(
             "update agents set active_version_id = %s, updated_at = now() where id = %s",
             (new_version_id, upstream_agent_id),
         )
+
+
+def trigger_agent_run(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.id, a.department, a.is_enabled, a.active_version_id, av.executor_kind
+            from agents a
+            left join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+    if not agent:
+        raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "edit")
+
+    if not agent["is_enabled"]:
+        raise NodeValidationError("agent must be enabled to run")
+    if not agent["active_version_id"] or agent["executor_kind"] != "llm":
+        raise NodeValidationError("manual run is only supported for llm agents")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into agent_runs (
+              id, tenant_id, agent_id, agent_version_id, status, trigger_reason,
+              has_direct_change, run_after, first_marked_at
+            ) values (
+              %s, %s, %s, %s, 'pending', 'manual', true, now(), now()
+            )
+            on conflict (tenant_id, agent_id) where (status = 'pending')
+            do update set
+              agent_version_id = excluded.agent_version_id,
+              trigger_reason = 'manual',
+              has_direct_change = true,
+              run_after = now()
+            returning id, status, trigger_reason
+            """,
+            (uuid7(), auth.tenant_id, agent_id, agent["active_version_id"]),
+        )
+        row = cur.fetchone()
+
+    return {
+        "run_id": str(row["id"]),
+        "agent_id": str(agent_id),
+        "status": row["status"],
+        "trigger_reason": row["trigger_reason"],
+    }
 
 
 def coedit_agent_draft(

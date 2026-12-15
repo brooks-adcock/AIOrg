@@ -64,6 +64,7 @@
   --status-skipped: oklch(0.6 0 0);
   --status-failed: oklch(0.577 0.245 27.325);
   --status-blocked: oklch(0.6 0.12 40);
+  --status-off: oklch(0.55 0 0);
 
   --sidebar: oklch(0.985 0 0);
   --sidebar-foreground: oklch(0.145 0 0);
@@ -125,6 +126,7 @@
   --status-skipped: oklch(0.6 0 0);
   --status-failed: oklch(0.704 0.191 22.216);
   --status-blocked: oklch(0.68 0.13 40);
+  --status-off: oklch(0.52 0 0);
 
   --sidebar: oklch(0.205 0.004 265);
   --sidebar-foreground: oklch(0.985 0 0);
@@ -189,6 +191,7 @@
   --color-status-skipped: var(--status-skipped);
   --color-status-failed: var(--status-failed);
   --color-status-blocked: var(--status-blocked);
+  --color-status-off: var(--status-off);
 
   --color-canvas: var(--canvas);
   --color-canvas-grid: var(--canvas-grid);
@@ -222,6 +225,12 @@
 
 .react-flow__edge-routedStep .react-flow__edge-path {
   transition: stroke 120ms ease, stroke-width 120ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .react-flow__edge.animated path {
+    animation: none;
+  }
 }
 
 .react-flow__edges > svg:has([data-edge-active="true"]) {

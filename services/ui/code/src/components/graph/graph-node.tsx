@@ -16,6 +16,8 @@ import { cn } from '@/lib/utils'
 import {
   NODE_KIND_CLASS,
   NODE_KIND_LABEL,
+  STATUS_HIGHLIGHT_CLASS,
+  resolveStatusHighlightState,
   type CollectionMode,
   type GraphNodeData,
   type NodeKind,
@@ -46,66 +48,83 @@ export function GraphNodeCard({ data, selected }: NodeProps<GraphFlowNode>) {
   const kindClass = NODE_KIND_CLASS[data.kind]
   const Icon = KIND_ICON[data.kind]
   const openFlags = data.openFlagCount ?? 0
-  const isDisabled = data.isEnabled === false
   const isRestricted = data.effectivePermission === 'minimum'
+  const isStatusMode = data.displayMode === 'status'
+  const statusState = resolveStatusHighlightState(data)
+  const statusClass = STATUS_HIGHLIGHT_CLASS[statusState]
+  const isDisabled = data.isEnabled === false || data.status === 'off'
+  const effectiveStatus = isDisabled ? 'off' : data.status
+
+  const hasPills =
+    Boolean(effectiveStatus) ||
+    openFlags > 0 ||
+    (data.kind === 'collection' && Boolean(data.collectionMode)) ||
+    Boolean(data.schemaRef) ||
+    isRestricted
 
   return (
     <div
       className={cn(
-        'w-56 rounded-lg border bg-card text-card-foreground shadow-sm transition-shadow',
-        'hover:shadow-md',
-        kindClass.border,
-        isDisabled && 'opacity-60',
+        'w-56 rounded-lg border text-card-foreground shadow-sm transition-shadow hover:shadow-md',
+        isStatusMode ? statusClass.card : cn('bg-card', kindClass.border, isDisabled && 'opacity-60'),
         selected && 'ring-2 ring-ring ring-offset-2 ring-offset-background',
       )}
+      data-highlight-state={isStatusMode ? statusState : undefined}
     >
       {data.kind !== 'guidance' ? (
         <Handle type="target" position={Position.Left} className="!size-2 !border-background !bg-muted-foreground" />
       ) : null}
 
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
-        <span className={cn('grid size-6 place-items-center rounded-md bg-muted', kindClass.text)}>
+        <span
+          className={cn(
+            'grid size-6 shrink-0 place-items-center rounded-md',
+            isStatusMode ? statusClass.iconWrap : cn('bg-muted', kindClass.text),
+          )}
+        >
           <Icon className="size-3.5" />
         </span>
-        <span className={cn('min-w-0 flex-1 text-xs font-semibold uppercase tracking-wide', kindClass.text)}>
+        <span
+          className={cn(
+            'min-w-0 flex-1 truncate text-xs font-semibold uppercase tracking-wide',
+            isStatusMode ? statusClass.label : kindClass.text,
+          )}
+        >
           {NODE_KIND_LABEL[data.kind]}
         </span>
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-          {openFlags > 0 ? (
-            <Badge variant="destructive" className="gap-0.5 px-1.5 py-0 text-xs">
-              <FlagIcon className="size-3" />
-              {openFlags}
-            </Badge>
-          ) : null}
-          {data.kind === 'collection' && data.collectionMode ? (
-            <Badge variant="outline" className="px-1.5 py-0 text-xs font-normal">
-              {COLLECTION_MODE_LABEL[data.collectionMode]}
-            </Badge>
-          ) : null}
-          {isDisabled ? (
-            <Badge variant="outline" className="px-1.5 py-0 text-xs font-normal">
-              Off
-            </Badge>
-          ) : null}
-          {data.schemaRef ? (
-            <Badge variant="secondary" className="px-1.5 py-0 text-xs">
-              Structured
-            </Badge>
-          ) : null}
-        </div>
       </div>
 
       <div className="space-y-1 px-3 py-2.5">
         <p className="text-sm font-medium leading-tight">{data.title}</p>
-        {isRestricted ? (
-          <Badge variant="outline" className="mt-0.5 px-1.5 py-0 text-xs font-normal text-muted-foreground">
-            Restricted
-          </Badge>
-        ) : null}
         {data.subtitle ? (
           <p className="text-xs text-muted-foreground leading-snug">{data.subtitle}</p>
         ) : null}
-        {data.status ? <StatusBadge status={data.status} className="mt-1.5" /> : null}
+        {hasPills ? (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            {effectiveStatus ? <StatusBadge status={effectiveStatus} /> : null}
+            {openFlags > 0 ? (
+              <Badge variant="destructive" className="gap-0.5 px-1.5 py-0 text-xs">
+                <FlagIcon className="size-3" />
+                {openFlags}
+              </Badge>
+            ) : null}
+            {data.kind === 'collection' && data.collectionMode ? (
+              <Badge variant="outline" className="px-1.5 py-0 text-xs font-normal">
+                {COLLECTION_MODE_LABEL[data.collectionMode]}
+              </Badge>
+            ) : null}
+            {data.schemaRef ? (
+              <Badge variant="secondary" className="px-1.5 py-0 text-xs">
+                Structured
+              </Badge>
+            ) : null}
+            {isRestricted ? (
+              <Badge variant="outline" className="px-1.5 py-0 text-xs font-normal text-muted-foreground">
+                Restricted
+              </Badge>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <Handle type="source" position={Position.Right} className="!size-2 !border-background !bg-muted-foreground" />

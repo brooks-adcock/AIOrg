@@ -1,16 +1,30 @@
-# Agent Runtime: Prompts, Bedrock, Langfuse & Parallel Nodelets
+# Agent Runtime: Prompts, LLM Providers, Langfuse & Parallel Nodelets
 
-How AIOrg executes agent nodes using **AWS Bedrock**, traces and manages platform prompts with **Langfuse**, separates **System Prompts** from **Tenant Prompts**, and scales execution across collection changes via parallel **nodelets**.
+How AIOrg executes agent nodes through a polymorphic **`LlmProvider`** layer, traces and manages platform prompts with **Langfuse**, separates **System Prompts** from **Tenant Prompts**, and scales execution across collection changes via parallel **nodelets**.
 
 ---
 
-## 1. Three-Way Runtime Split: Postgres vs. Bedrock vs. Langfuse
+## 1. Runtime Split: Postgres vs. `LlmProvider` vs. Langfuse
 
 | System | Responsibility | Why |
 |---|---|---|
 | **AIOrg Postgres** (`agent_versions`, `agent_runs`, `usage_events`) | Source of truth for **Tenant Prompts**, DAG wiring, causal lineage (`version_sources`), run queue state, and the billing ledger (`usage_events`). | Keeps time-travel, blame, RBAC, and tenant billing ACID-consistent inside Postgres under RLS. |
-| **AWS Bedrock** (`bedrock-runtime` Converse API) | Unified LLM execution engine backing the platform's curated `model` dropdown (plus native tool use for MCP connectors and `allow_internet_access`). | Single `boto3` Converse interface across model families with IAM auth and zero third-party LLM SDK sprawl. |
+| **`LlmProvider` (`services/api/code/aiorg/llm.py`)** | Polymorphic LLM execution seam: `list_models()` advertises the platform-curated catalog; `invoke(request)` runs generation for worker nodelets and co-edit drafts. Selected by `LLM_BACKEND`. | One interface for local direct APIs, production Bedrock, and deterministic tests without branching executor logic on environment. |
 | **Langfuse** | Observability/trace sink (`agent_runs.langfuse_trace_id` tagged with `tenant_id`, `agent_id`, `agent_version_id`) and versioned store for platform **System Prompts**. | Deep prompt/generation telemetry and platform prompt tuning without duplicating tenant `agent_versions` or `usage_events`. |
+
+### A. Polymorphic `LlmProvider` (`LLM_BACKEND`)
+
+`get_llm_provider()` resolves the active backend. **`APP_ENV=prod` rejects any `LLM_BACKEND` other than `bedrock`** (fail closed).
+
+| `LLM_BACKEND` | Implementation | Use |
+|---|---|---|
+| **`direct`** | `DirectApiRouterProvider` composes **`AnthropicProvider`** (`claude-sonnet-4-6`, `claude-opus-4-6` via `httpx` + `ANTHROPIC_API_KEY`) and **`GeminiProvider`** (`gemini-2.5-pro`, `gemini-2.5-flash` via `httpx` + `GEMINI_API_KEY`). Each sub-provider is enabled only when its key is present (Dashlane references such as `dl://…`, resolved in memory by `devops/resolve_secrets.sh` locally). Routes `invoke()` to the provider that owns the requested model. | Local development against vendor APIs with the same canonical model IDs as production. |
+| **`bedrock`** | **`BedrockConverseProvider`**: `boto3` `bedrock-runtime` **Converse** API; maps canonical IDs (`claude-sonnet-4-6`, `claude-opus-4-6`, etc.) to Bedrock model / inference-profile IDs. | Production LLM execution (IAM auth, no third-party LLM SDK sprawl). |
+| **`local_deterministic`** | **`LocalDeterministicProvider`**: fixed, offline responses for fast unit tests. **Forbidden when `APP_ENV=prod`.** | CI and offline tests without network calls. |
+
+**Curated catalog (4 models):** `claude-sonnet-4-6`, `claude-opus-4-6`, `gemini-2.5-pro`, `gemini-2.5-flash`. `GET /v1/models` returns whatever subset `list_models()` exposes for the active backend and configured keys.
+
+**Manual runs:** `POST /v1/agents/{agent_id}/run` (requires `edit`) enqueues an immediate `pending` `agent_run` with `trigger_reason = manual` so operators can execute an enabled `llm` agent without waiting for upstream commits.
 
 ---
 
@@ -25,7 +39,7 @@ AIOrg strictly separates platform-owned **System Prompts** from customer-owned *
    - **System Agents:** Prompts driving platform-managed agents with no user-editable prompt surface — specifically **`Agent Supervisor`** (which inspects prompts, runs, and meetings to author Red Flags and template suggestions) and the **Global Chat Co-Editor** (which helps users draft and refine node configurations).
    - **Execution Harness:** The platform system instructions wrapped around a Tenant Prompt at runtime (enforcing the universal `Properties + Markdown Body` output contract, structured `version_citations`, and boundary rules).
 
-At execution time on Bedrock Converse:
+At execution time via `LlmProvider.invoke()` (Bedrock Converse in prod, direct APIs locally):
 - `system` = Platform Execution Harness (System Prompt) + Node Role/Schema Contract
 - `messages` = Tenant Prompt (`agent_versions.prompt`) + resolved upstream Context payloads (`Properties + Markdown Body`).
 

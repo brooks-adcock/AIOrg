@@ -3,7 +3,9 @@ from __future__ import annotations
 from uuid import UUID
 
 from aiorg import db
+from aiorg.nodes import get_agent_detail
 from aiorg.seed import seed_dogfood
+from aiorg.uuid7 import uuid7
 from handlers.graph import (
     EdgeRouteUpdate,
     EdgeRoutesUpdate,
@@ -361,7 +363,7 @@ def test_graph_seed_and_positions_persist() -> None:
                 (seed["tenant_id"], "product-researcher"),
             )
             row = cur.fetchone()
-    assert row["is_enabled"] is False
+    assert row["is_enabled"] is True
 
 
 def test_starter_graph_uses_push_pull_naming() -> None:
@@ -567,4 +569,126 @@ def test_graph_edges_relational_without_canvas_config_hacks() -> None:
     seed_dogfood()
     graph_after = get_graph(_auth(seed["tenant_id"]))
     assert len(graph_after["edges"]) >= 60
+
+
+def test_graph_reflects_live_agent_run_status() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+    auth = _auth(seed["tenant_id"])
+    slug = "product-researcher"
+    run_ids: list[UUID] = []
+    original_enabled: bool | None = None
+    agent_id: UUID | None = None
+    agent_version_id: UUID | None = None
+
+    def researcher_node() -> dict:
+        graph = get_graph(auth)
+        matches = [node for node in graph["nodes"] if node.get("slug") == slug]
+        assert len(matches) == 1
+        return matches[0]
+
+    try:
+        idle = researcher_node()
+        assert idle["is_enabled"] is True
+        assert idle["status"] == "succeeded"
+        assert idle["status"] != "running"
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select id, is_enabled, active_version_id
+                    from agents
+                    where tenant_id = %s and slug = %s
+                    """,
+                    (tenant_id, slug),
+                )
+                agent = cur.fetchone()
+                agent_id = agent["id"]
+                agent_version_id = agent["active_version_id"]
+                original_enabled = bool(agent["is_enabled"])
+                run_id = uuid7()
+                run_ids.append(run_id)
+                cur.execute(
+                    """
+                    insert into agent_runs (
+                      id, tenant_id, agent_id, agent_version_id, status,
+                      trigger_reason, has_direct_change
+                    ) values (
+                      %s, %s, %s, %s, 'running', 'upstream_wave', false
+                    )
+                    """,
+                    (run_id, tenant_id, agent_id, agent_version_id),
+                )
+
+        assert researcher_node()["status"] == "running"
+        assert agent_id is not None
+        with db.connect(tenant_id=tenant_id) as conn:
+            detail = get_agent_detail(conn, auth=auth, agent_id=agent_id)
+        assert detail["status"]["summary_status"] == "running"
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    update agent_runs
+                    set status = 'succeeded', finished_at = now()
+                    where id = %s
+                    """,
+                    (run_id,),
+                )
+
+        assert researcher_node()["status"] == "succeeded"
+
+        skipped_run_id = uuid7()
+        run_ids.append(skipped_run_id)
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    insert into agent_runs (
+                      id, tenant_id, agent_id, agent_version_id, status,
+                      trigger_reason, has_direct_change, finished_at
+                    ) values (
+                      %s, %s, %s, %s, 'skipped_noop', 'upstream_wave', false, now()
+                    )
+                    """,
+                    (skipped_run_id, tenant_id, agent_id, agent_version_id),
+                )
+
+        assert researcher_node()["status"] == "skipped"
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    update agents
+                    set is_enabled = false
+                    where tenant_id = %s and id = %s
+                    """,
+                    (tenant_id, agent_id),
+                )
+
+        assert researcher_node()["status"] == "off"
+        with db.connect(tenant_id=tenant_id) as conn:
+            detail = get_agent_detail(conn, auth=auth, agent_id=agent_id)
+        assert detail["status"]["summary_status"] == "off"
+
+    finally:
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                for run_id in run_ids:
+                    cur.execute(
+                        "delete from agent_runs where tenant_id = %s and id = %s",
+                        (tenant_id, run_id),
+                    )
+                if original_enabled is not None:
+                    cur.execute(
+                        """
+                        update agents
+                        set is_enabled = %s
+                        where tenant_id = %s and slug = %s
+                        """,
+                        (original_enabled, tenant_id, slug),
+                    )
 

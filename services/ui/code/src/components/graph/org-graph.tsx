@@ -16,7 +16,7 @@ import {
   type Connection,
   type OnNodeDrag,
 } from '@xyflow/react'
-import { BroomSparklesIcon, PlusIcon } from 'lucide-react'
+import { BroomSparklesIcon, ChevronDownIcon, EyeIcon, PlusIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import '@xyflow/react/dist/style.css'
 
@@ -43,6 +43,15 @@ import {
 } from '@/components/graph/routed-step-edge'
 import { Button } from '@/components/ui/button'
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -51,7 +60,12 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import {
+  GRAPH_DISPLAY_MODE_HINT,
+  GRAPH_DISPLAY_MODE_LABEL,
+  GRAPH_DISPLAY_MODE_SHORT_LABEL,
+  resolveStatusHighlightState,
   type CollectionMode,
+  type GraphDisplayMode,
   type NodeKind,
   type PermissionLevel,
   type RunStatus,
@@ -147,8 +161,28 @@ type GraphApiResponse = {
   edges: GraphApiEdge[]
 }
 
+let seedDogfoodPromise: Promise<void> | null = null
+
+async function ensureDogfoodSeeded(): Promise<void> {
+  if (seedDogfoodPromise) {
+    await seedDogfoodPromise
+    return
+  }
+  seedDogfoodPromise = fetch(`${apiBase}/v1/seed/dogfood`, { method: 'POST' }).then((res) => {
+    if (!res.ok) {
+      throw new Error(`Seed failed: HTTP ${res.status}`)
+    }
+  })
+  try {
+    await seedDogfoodPromise
+  } catch (error) {
+    seedDogfoodPromise = null
+    throw error
+  }
+}
+
 async function loadGraph(): Promise<GraphApiResponse> {
-  await fetch(`${apiBase}/v1/seed/dogfood`, { method: 'POST' })
+  await ensureDogfoodSeeded()
   const res = await fetch(`${apiBase}/v1/graph`)
   const data = (await res.json()) as GraphApiResponse & { detail?: string }
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
@@ -202,6 +236,25 @@ function toFlowEdges(
 }
 
 const LANE_EXTRA_STORAGE_KEY = 'aiorg:lane-extra:default'
+const DISPLAY_MODE_STORAGE_KEY = 'aiorg:graph-display-mode'
+
+function loadDisplayMode(): GraphDisplayMode {
+  try {
+    const raw = window.sessionStorage.getItem(DISPLAY_MODE_STORAGE_KEY)
+    if (raw === 'node_type' || raw === 'status') return raw
+  } catch {
+    // Ignore storage errors (private browsing / quota).
+  }
+  return 'node_type'
+}
+
+function saveDisplayMode(mode: GraphDisplayMode) {
+  try {
+    window.sessionStorage.setItem(DISPLAY_MODE_STORAGE_KEY, mode)
+  } catch {
+    // Ignore storage errors (private browsing / quota).
+  }
+}
 
 function loadLaneExtra(): LaneExtra {
   try {
@@ -346,7 +399,12 @@ function computeBoundaryDrag(
  */
 function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
   const queryClient = useQueryClient()
-  const graphQuery = useQuery({ queryKey: ['graph'], queryFn: loadGraph })
+  const [displayMode, setDisplayMode] = useState<GraphDisplayMode>(() => loadDisplayMode())
+  const graphQuery = useQuery({
+    queryKey: ['graph'],
+    queryFn: loadGraph,
+    refetchInterval: displayMode === 'status' ? 2000 : false,
+  })
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<RoutedStepFlowEdge>([])
   const [laneExtra, setLaneExtra] = useState<LaneExtra>(() => loadLaneExtra())
@@ -710,14 +768,76 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
     })
   }, [edges, nodes])
 
+  const displayNodes = useMemo(
+    () => nodes.map((node) => ({ ...node, data: { ...node.data, displayMode } })),
+    [displayMode, nodes],
+  )
+
   const displayEdges = useMemo(() => {
-    if (!hoveredNodeId) return edgesWithSlots
+    if (displayMode === 'node_type') {
+      if (!hoveredNodeId) return edgesWithSlots
+      return edgesWithSlots.map((edge) => {
+        const highlighted = edge.source === hoveredNodeId || edge.target === hoveredNodeId
+        if (!highlighted) return edge
+        return { ...edge, data: { ...edge.data, highlighted: true } }
+      })
+    }
+
+    const nodeById = new Map(nodes.map((node) => [node.id, node]))
     return edgesWithSlots.map((edge) => {
-      const highlighted = edge.source === hoveredNodeId || edge.target === hoveredNodeId
-      if (!highlighted) return edge
-      return { ...edge, data: { ...edge.data, highlighted: true } }
+      const highlighted =
+        hoveredNodeId != null && (edge.source === hoveredNodeId || edge.target === hoveredNodeId)
+      const sourceNode = nodeById.get(edge.source)
+      const sourceState = sourceNode ? resolveStatusHighlightState(sourceNode.data) : 'neutral'
+
+      switch (sourceState) {
+        case 'active':
+          return {
+            ...edge,
+            animated: true,
+            style: { stroke: 'var(--status-running)', strokeWidth: 2.5 },
+            data: {
+              ...edge.data,
+              highlighted: highlighted || undefined,
+              markerColor: 'var(--status-running)',
+            },
+          }
+        case 'on':
+          return {
+            ...edge,
+            animated: false,
+            style: { stroke: 'var(--status-succeeded)', strokeWidth: 2 },
+            data: {
+              ...edge.data,
+              highlighted: highlighted || undefined,
+              markerColor: 'var(--status-succeeded)',
+            },
+          }
+        case 'off':
+          return {
+            ...edge,
+            animated: false,
+            style: { stroke: 'var(--status-off)', strokeWidth: 1.75, opacity: 0.45 },
+            data: {
+              ...edge.data,
+              highlighted: highlighted || undefined,
+              markerColor: 'var(--status-off)',
+            },
+          }
+        default:
+          return {
+            ...edge,
+            animated: false,
+            style: { stroke: 'var(--muted-foreground)', strokeWidth: 1.75 },
+            data: {
+              ...edge.data,
+              highlighted: highlighted || undefined,
+              markerColor: undefined,
+            },
+          }
+      }
     })
-  }, [edgesWithSlots, hoveredNodeId])
+  }, [displayMode, edgesWithSlots, hoveredNodeId, nodes])
 
   if (graphQuery.isLoading) {
     return <p className="p-4 text-sm text-muted-foreground">Loading graph…</p>
@@ -738,7 +858,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
   return (
     <>
     <ReactFlow
-      nodes={nodes}
+      nodes={displayNodes}
       edges={displayEdges}
       nodeTypes={nodeTypes}
       edgeTypes={edgeTypes}
@@ -767,6 +887,48 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
         onBoundaryDrag={onBoundaryDrag}
         onBoundaryDragEnd={onBoundaryDragEnd}
       />
+      <Panel position="top-left" className="mt-3 ml-3">
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label="Display Mode"
+              data-display-mode={displayMode}
+              className="h-8 gap-1.5 bg-card/95 px-2.5 text-xs font-medium shadow-sm backdrop-blur-xs hover:bg-accent"
+            >
+              <EyeIcon className="size-3.5 text-muted-foreground" />
+              <span className="text-muted-foreground">Display:</span>
+              <span>{GRAPH_DISPLAY_MODE_SHORT_LABEL[displayMode]}</span>
+              <ChevronDownIcon className="size-3.5 text-muted-foreground" />
+            </Button>
+          </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-64">
+          <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+            Display Mode
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuRadioGroup
+            value={displayMode}
+            onValueChange={(value) => {
+              if (value !== 'node_type' && value !== 'status') return
+              setDisplayMode(value)
+              saveDisplayMode(value)
+            }}
+          >
+            {(Object.keys(GRAPH_DISPLAY_MODE_LABEL) as GraphDisplayMode[]).map((mode) => (
+              <DropdownMenuRadioItem key={mode} value={mode} className="justify-between gap-4">
+                <span className="whitespace-nowrap">{GRAPH_DISPLAY_MODE_LABEL[mode]}</span>
+                <span className="whitespace-nowrap text-xs text-muted-foreground">
+                  {GRAPH_DISPLAY_MODE_HINT[mode]}
+                </span>
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+        </DropdownMenu>
+      </Panel>
       <Panel position="top-right" className="pointer-events-none mt-3 mr-3 select-none">
         <p className="text-xs text-muted-foreground">Right-click for options</p>
       </Panel>

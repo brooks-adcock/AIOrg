@@ -12,6 +12,7 @@ from aiorg import db
 from aiorg.auth import AuthContext, get_auth_context
 from aiorg.nodes import (
     has_min_permission,
+    resolve_agent_display_status,
     resolve_all_node_permissions,
     resolve_connector_type_for_version,
     resolve_node_permission,
@@ -194,6 +195,29 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
             )
             agent_flag_counts = {row["agent_id"]: row["n"] for row in cur.fetchall()}
 
+            cur.execute(
+                """
+                select distinct agent_id
+                from agent_runs
+                where tenant_id = %s and status = 'running'
+                """,
+                (auth.tenant_id,),
+            )
+            running_agent_ids = {row["agent_id"] for row in cur.fetchall()}
+
+            cur.execute(
+                """
+                select distinct on (agent_id) agent_id, status
+                from agent_runs
+                where tenant_id = %s
+                order by agent_id, created_at desc, id desc
+                """,
+                (auth.tenant_id,),
+            )
+            latest_run_status = {
+                row["agent_id"]: row["status"] for row in cur.fetchall()
+            }
+
         context_perms, agent_perms = resolve_all_node_permissions(
             conn,
             auth=auth,
@@ -299,8 +323,13 @@ def get_graph(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
                 )
                 if connector_type:
                     node["connector_type"] = connector_type
-            status = config.get("canvas_status")
-            if status:
+            status = resolve_agent_display_status(
+                is_enabled=bool(row["is_enabled"]),
+                has_running_run=row["id"] in running_agent_ids,
+                latest_run_db_status=latest_run_status.get(row["id"]),
+                canvas_status=config.get("canvas_status"),
+            )
+            if status is not None:
                 node["status"] = status
             nodes.append(node)
 

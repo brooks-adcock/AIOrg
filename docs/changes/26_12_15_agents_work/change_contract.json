@@ -1,0 +1,75 @@
+{
+  "branch": "26_12_15_agents_work",
+  "created": "2026-12-15",
+  "goal": "Implement polymorphic LLM providers (AnthropicProvider, GeminiProvider, DirectApiRouterProvider for local; BedrockConverseProvider for prod; LocalDeterministicProvider for tests) with list_models() and invoke(), wire services/worker to execute LLM agent runs across document, collection, and CRM contexts, enable reactive percolation across the starter graph, add a manual agent run endpoint and UI button, and add the Graph Display Mode (Color by Node Type / Color by Status) monitoring view.",
+  "non_goals": [
+    "External SaaS MCP tool execution against live third-party sandboxes (Jira, Zendesk, Salesforce Push, Notion, Cursor, GitHub)",
+    "Database schema migrations (existing tables already support agent_runs, context_versions, version_sources, and usage_events)",
+    "Rewriting Tavus specialist webhook handling"
+  ],
+  "constraints": [
+    "APP_ENV=prod must reject non-bedrock LLM_BACKEND values",
+    "All secrets in devops/local/.env must use Dashlane dl:// references, never raw keys",
+    "services/api and services/worker must share execution logic in services/api/code/aiorg/ without duplication",
+    "UI uses design tokens only — npm run lint and npm run build must pass"
+  ],
+  "acceptance_checks": [
+    "get_llm_provider() resolves DirectApiRouterProvider (LLM_BACKEND=direct), BedrockConverseProvider (LLM_BACKEND=bedrock), and LocalDeterministicProvider (LLM_BACKEND=local_deterministic), failing closed in APP_ENV=prod",
+    "DirectApiRouterProvider.list_models() returns the union of models from configured local providers (Anthropic claude-sonnet-4-6, claude-opus-4-6; Gemini gemini-2.5-pro, gemini-2.5-flash), drops gpt-5.4, and routes invoke() to the matching provider",
+    "BedrockConverseProvider.invoke() dispatches boto3 bedrock-runtime converse calls with canonical-to-Bedrock model ID mapping and token usage extraction",
+    "executor.execute_agent_run() resolves upstream document/guidance/collection contexts, invokes LlmProvider, records usage_events, commits downstream context_versions with version_sources lineage, and marks the run succeeded",
+    "POST /v1/agents/{agent_id}/run enqueues an immediate pending run and NodeDrawer exposes a Run now button in the Status tab",
+    "Committing a new conversation child to Account & Prospect Conversations after seeding/resetting dogfood enqueues and percolates reactive runs across the downstream DAG without cycles",
+    "GET /v1/graph derives agent status from live agent_runs, and the UI canvas provides an upper-left Display Mode dropdown switching between Color by Node Type and Color by Status (Off, On, Active node and outbound edge treatments)"
+  ],
+  "touch_list": {
+    "modify": [
+      "devops/local/.env",
+      "docs/architecture/agent_runtime.md",
+      "docs/architecture/api_contract.md",
+      "services/api/code/aiorg/llm.py",
+      "services/api/code/aiorg/nodes.py",
+      "services/api/code/aiorg/seed.py",
+      "services/api/code/handlers/embed.py",
+      "services/api/code/handlers/graph.py",
+      "services/api/code/handlers/nodes.py",
+      "services/api/code/tests/test_graph.py",
+      "services/api/code/tests/test_nodes.py",
+      "services/api/code/tests/test_secrets.py",
+      "services/api/code/tests/test_seed.py",
+      "services/docker-compose.dev.yml",
+      "services/ui/code/src/components/graph/graph-node.stories.tsx",
+      "services/ui/code/src/components/graph/graph-node.tsx",
+      "services/ui/code/src/components/graph/node-drawer.tsx",
+      "services/ui/code/src/components/graph/org-graph.tsx",
+      "services/ui/code/src/components/graph/routed-step-edge.tsx",
+      "services/ui/code/src/components/graph/status-badge.stories.tsx",
+      "services/ui/code/src/index.css",
+      "services/ui/code/src/lib/graph-types.ts",
+      "services/worker/code/main.py",
+      "services/worker/requirements.txt"
+    ],
+    "create": [
+      "docs/changes/26_12_15_agents_work/approach.md",
+      "docs/changes/26_12_15_agents_work/change_contract.json",
+      "docs/changes/26_12_15_agents_work/decision_log.md",
+      "docs/changes/26_12_15_agents_work/distillation.md",
+      "docs/changes/26_12_15_agents_work/notes.md",
+      "docs/changes/26_12_15_agents_work/plan.md",
+      "docs/changes/26_12_15_agents_work/prd.md",
+      "docs/changes/26_12_15_agents_work/testing_plan.md",
+      "docs/changes/26_12_15_agents_work/highlighting.md",
+      "services/api/code/aiorg/executor.py",
+      "services/api/code/tests/test_llm_runtime.py",
+      "services/ui/code/e2e/highlighting.spec.ts"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Guidance contexts enforce inputs = [] and human-only edits",
+    "Document contexts enforce single-writer ownership",
+    "agent_dependencies remains acyclic across the starter graph and all connection mutations",
+    "Existing /v1/agents and /v1/contexts endpoints remain backward-compatible",
+    "UI uses design tokens only (npm run lint passes)"
+  ]
+}
