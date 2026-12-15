@@ -1089,24 +1089,24 @@ export function NodeWizardDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-screen overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
-            <span>New node</span>
-            <Badge variant="secondary" className="text-xs font-normal">
-              {stepLabel}
-            </Badge>
+          <div className="flex flex-wrap items-center gap-2 pr-6">
             {path && step > 1 ? (
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
-                className="ml-auto mr-6 h-8 gap-1 px-2"
+                size="icon-sm"
+                className="-ml-2"
                 onClick={goBack}
               >
                 <ArrowLeftIcon className="size-4" />
-                Back
+                <span className="sr-only">Back</span>
               </Button>
             ) : null}
-          </DialogTitle>
+            <DialogTitle>New node</DialogTitle>
+            <Badge variant="secondary" className="text-xs font-normal">
+              {stepLabel}
+            </Badge>
+          </div>
           <DialogDescription>
             {path === null
               ? 'Choose what you are adding to the org graph.'
