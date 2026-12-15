@@ -33,7 +33,7 @@ Every canvas node (Agents, Connectors, Specialists, and Contexts) shares a commo
   - **`document`**: A singleton living artifact with at most one upstream writer agent.
   - **`collection`**: A multi-writer container of child `Properties + Markdown Body` items declared with an item `schema_ref` and `collection_mode`:
     - `append_only` (immutable event/transcript streams: `Account & Prospect Conversations`, `Meeting Transcripts`, `Release Notes`, `Closed-Won Handoffs`).
-    - `keyed` (stateful work items and CRM entities updated in place by key/ID: `PRDs`, `Bugs`, `Stories`, `Customer Issues`, `Escalations`, `Account Actions`, `Accounts`, `Opportunities`).
+    - `keyed` (stateful work items, per-call notes, and CRM entities updated in place by key/ID: `CX Call Notes`, `Product Call Notes`, `Account Call Notes`, `PRDs`, `Bugs`, `Stories`, `Customer Issues`, `Escalations`, `Account Actions`, `Accounts`, `Opportunities`).
 
 Status tags: **Starter** = seeded in the starter org graph today; **Planned (Wave 2)** = next additions from `docs/prd/2026-12-10_node_gaps.md`.
 
@@ -82,14 +82,18 @@ External integration starter nodes use explicit **Pull** (inbound sync) and **Pu
 - **Responsibility:** Maintain talk tracks, competitive framing, and pricing context for human AEs.
 - **Inputs → Output:** `Product Documentation`, `Positioning & Tone`, `Battlecards`, `Objection Handling`, `Pricing & Packaging` → `AE Enablement`.
 
+### Account Ear (`llm` — Starter)
+- **Responsibility:** Read call transcripts through a strategic AE/Account Director lens to extract revenue, deal-stage, stakeholder, expansion, renewal risk, and commitment signals with verbatim supporting quotes.
+- **Inputs → Output:** `Account & Prospect Conversations` → `Account Call Notes`.
+
 ### Account Updater (`llm` — Starter)
-- **Responsibility:** Extract account-level relationship status, health score, next steps, and narrative summaries from calls and support issues so humans do not manually log notes (product usage signals fold in later via Customer metering).
-- **Inputs → Output:** `Account & Prospect Conversations`, `Customer Issues` (later: + Customer metering rollups) → `Accounts`.
+- **Responsibility:** Extract account-level relationship status, health score, next steps, and narrative summaries from account call notes and support issues so humans do not manually log notes (product usage signals fold in later via Customer metering).
+- **Inputs → Output:** `Account Call Notes`, `Customer Issues` (later: + Customer metering rollups) → `Accounts`.
 - **Boundary:** Updates operational fields only when Salesforce is connected; commercial fields remain Salesforce-authoritative.
 
 ### Opportunity Updater (`llm` — Starter)
-- **Responsibility:** Keep deal qualification state, blockers, and next steps current from call transcripts and account context.
-- **Inputs → Output:** `Account & Prospect Conversations`, `Accounts` → `Opportunities`.
+- **Responsibility:** Keep deal qualification state, blockers, and next steps current from account call notes and account context.
+- **Inputs → Output:** `Account Call Notes`, `Accounts` → `Opportunities`.
 - **Boundary:** Operational fields only when Salesforce is connected; stage, amount, close date, and closed/won status remain Salesforce-authoritative.
 
 ### Salesforce (`python_connector` — Starter)
@@ -109,13 +113,13 @@ External integration starter nodes use explicit **Pull** (inbound sync) and **Pu
 - **Inputs → Output:** `Opportunities` → `Salesforce`.
 
 ### Account Manager Assistant (`llm` — Starter)
-- **Responsibility:** Review account state, recent calls, and human-authored guidance to queue concrete follow-ups, outreach, and QBR actions.
-- **Inputs → Output:** `Accounts`, `Account & Prospect Conversations`, `Account Manager Guidance` → `Account Actions`.
+- **Responsibility:** Review account state, recent account call notes, and human-authored guidance to queue concrete follow-ups, outreach, and QBR actions.
+- **Inputs → Output:** `Accounts`, `Account Call Notes`, `Account Manager Guidance` → `Account Actions`.
 - **Boundary:** Queues recommended actions for human execution rather than running autonomous customer communications.
 
 ### Handoff Writer (`llm` — Starter)
-- **Responsibility:** Distill won opportunities, account history, and sales calls into structured sales-to-CS handoff briefs so CS starts with full context.
-- **Inputs → Output:** `Opportunities`, `Accounts`, `Account & Prospect Conversations` → `Closed-Won Handoffs`.
+- **Responsibility:** Distill won opportunities, account history, and account call notes into structured sales-to-CS handoff briefs so CS starts with full context.
+- **Inputs → Output:** `Opportunities`, `Accounts`, `Account Call Notes` → `Closed-Won Handoffs`.
 - **Boundary:** Replaces manual handoff doc writing; ongoing implementation/onboarding execution stays human-owned.
 
 ---
@@ -150,9 +154,13 @@ External integration starter nodes use explicit **Pull** (inbound sync) and **Pu
 - **Responsibility:** Answer customer questions directly inside the product using current documentation and record the conversation (same Tavus Conversation specialist shape as `Inbound SDR`, wired to `Product Documentation`).
 - **Inputs → Output:** `Product Documentation` → `Account & Prospect Conversations`.
 
+### CX Ear (`llm` — Starter)
+- **Responsibility:** Read call transcripts through a CX / Customer Success lens to extract client-specific and generalizable success factors, onboarding/adoption friction, and immediate CX risks with verbatim supporting quotes.
+- **Inputs → Output:** `Account & Prospect Conversations` → `CX Call Notes`.
+
 ### CX Evangelist (`llm` — Starter)
-- **Responsibility:** Synthesize customer calls and support tickets into a ranked view of recurring existing-customer pain points.
-- **Inputs → Output:** `Account & Prospect Conversations`, `Customer Issues` → `CX Pain Points`.
+- **Responsibility:** Synthesize CX call notes and support tickets into a ranked view of recurring existing-customer pain points.
+- **Inputs → Output:** `CX Call Notes`, `Customer Issues` → `CX Pain Points`.
 
 ### Support Agent (`llm` — Starter)
 - **Responsibility:** Draft suggested support replies and internal troubleshooting notes for incoming tickets using product docs so human agents start from a grounded draft.
@@ -171,9 +179,13 @@ External integration starter nodes use explicit **Pull** (inbound sync) and **Pu
 
 ## Product
 
+### Product Ear (`llm` — Starter)
+- **Responsibility:** Read call transcripts through a Principal PM lens to separate product gaps, confirmed bugs/defects, and strategic opportunities with verbatim supporting quotes.
+- **Inputs → Output:** `Account & Prospect Conversations` → `Product Call Notes`.
+
 ### Product Researcher (`llm` — Starter)
-- **Responsibility:** Identify product gaps and win/loss drivers from calls and link them to affected accounts and open opportunities for deterministic revenue-impact tracking.
-- **Inputs → Output:** `Account & Prospect Conversations`, `Accounts`, `Opportunities` → `Product Gaps`.
+- **Responsibility:** Identify product gaps and win/loss drivers from product call notes and link them to affected accounts and open opportunities for deterministic revenue-impact tracking.
+- **Inputs → Output:** `Product Call Notes`, `Accounts`, `Opportunities` → `Product Gaps`.
 
 ### Product Manager (`llm` — Starter)
 - **Responsibility:** Draft prioritized `PRDs` grounded in customer pain points, revenue-linked product gaps, competitive context, and human-authored strategy. `PRDs` serve directly as proposed work—their priority and status gate readiness for engineering.
@@ -197,8 +209,8 @@ External integration starter nodes use explicit **Pull** (inbound sync) and **Pu
 ## Engineering
 
 ### Bug Triage (`llm` — Starter)
-- **Responsibility:** Deduplicate and prioritize confirmed customer-reported product defects from `Escalations` and `Customer Issues`, linking affected `Accounts` for revenue impact.
-- **Inputs → Output:** `Escalations`, `Customer Issues`, `Accounts` → `Bugs`.
+- **Responsibility:** Deduplicate and prioritize confirmed customer-reported product defects from `Escalations`, `Customer Issues`, and `Product Call Notes`, linking affected `Accounts` for revenue impact.
+- **Inputs → Output:** `Escalations`, `Customer Issues`, `Product Call Notes`, `Accounts` → `Bugs`.
 - **Boundary:** Handles customer-reported defects only; internal dev/QA bug loops remain inside external coding/QA tools.
 
 ### Engineering Planning (`llm` — Starter)

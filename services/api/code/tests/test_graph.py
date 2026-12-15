@@ -155,6 +155,13 @@ def test_graph_seed_and_positions_persist() -> None:
         node for node in graph["nodes"] if node["title"] == "Account & Prospect Conversations"
     )
     assert conversations_node["collection_mode"] == "append_only"
+    for notes_title in ("CX Call Notes", "Product Call Notes", "Account Call Notes"):
+        notes_node = next(node for node in graph["nodes"] if node["title"] == notes_title)
+        assert notes_node["kind"] == "collection"
+        assert notes_node["collection_mode"] == "keyed"
+    for ear_title in ("CX Ear", "Product Ear", "Account Ear"):
+        ear_node = next(node for node in graph["nodes"] if node["title"] == ear_title)
+        assert ear_node["kind"] == "agent-llm"
     assert accounts_node["collection_mode"] == "keyed"
     assert opportunities_node["collection_mode"] == "keyed"
     for node in graph["nodes"]:
@@ -175,6 +182,8 @@ def test_graph_seed_and_positions_persist() -> None:
         ("Inbound SDR", None): "sales",
         ("Gong Pull", None): "sales",
         ("Account & Prospect Conversations", None): "sales",
+        ("Account Ear", None): "sales",
+        ("Account Call Notes", None): "sales",
         ("SDR Enablement", "document"): "sales",
         ("SDR Enablement", "agent-llm"): "sales",
         ("Accounts", None): "sales",
@@ -185,11 +194,15 @@ def test_graph_seed_and_positions_persist() -> None:
         ("Objection Handling", None): "marketing",
         ("Battlecards", None): "marketing",
         ("Positioning & Tone", None): "marketing",
+        ("Product Ear", None): "product",
+        ("Product Call Notes", None): "product",
         ("Product Researcher", None): "product",
         ("Product Gaps", None): "product",
         ("PRDs", None): "product",
         ("Product Documentation", None): "product",
         ("Product Strategy", None): "product",
+        ("CX Ear", None): "cx",
+        ("CX Call Notes", None): "cx",
         ("CX Evangelist", None): "cx",
         ("CX Pain Points", None): "cx",
         ("Customer Issues", None): "cx",
@@ -226,21 +239,31 @@ def test_graph_seed_and_positions_persist() -> None:
         assert len(matches) == 1
         return matches[0]["id"]
 
-    assert (
-        node_id("Account & Prospect Conversations"),
-        node_id("Account Updater"),
-    ) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("CX Ear")) in edges
+    assert (node_id("CX Ear"), node_id("CX Call Notes")) in edges
+    assert (node_id("CX Call Notes"), node_id("CX Evangelist")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("CX Evangelist")) not in edges
+
+    assert (node_id("Account & Prospect Conversations"), node_id("Product Ear")) in edges
+    assert (node_id("Product Ear"), node_id("Product Call Notes")) in edges
+    assert (node_id("Product Call Notes"), node_id("Product Researcher")) in edges
+    assert (node_id("Product Call Notes"), node_id("Bug Triage")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Product Researcher")) not in edges
+
+    assert (node_id("Account & Prospect Conversations"), node_id("Account Ear")) in edges
+    assert (node_id("Account Ear"), node_id("Account Call Notes")) in edges
+    assert (node_id("Account Call Notes"), node_id("Account Updater")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Account Updater")) not in edges
     assert (node_id("Account Updater"), node_id("Accounts")) in edges
-    assert (
-        node_id("Account & Prospect Conversations"),
-        node_id("Opportunity Updater"),
-    ) in edges
+    assert (node_id("Account Call Notes"), node_id("Opportunity Updater")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Opportunity Updater")) not in edges
     assert (node_id("Accounts"), node_id("Opportunity Updater")) in edges
     assert (node_id("Opportunity Updater"), node_id("Opportunities")) in edges
     assert (node_id("Accounts"), node_id("Product Researcher")) in edges
     assert (node_id("Opportunities"), node_id("Product Researcher")) in edges
     assert (node_id("Accounts"), node_id("Account Manager Assistant")) in edges
-    assert (node_id("Account & Prospect Conversations"), node_id("Account Manager Assistant")) in edges
+    assert (node_id("Account Call Notes"), node_id("Account Manager Assistant")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Account Manager Assistant")) not in edges
     assert (node_id("Account Manager Guidance"), node_id("Account Manager Assistant")) in edges
     assert not any(edge["target"] == node_id("Account Manager Guidance") for edge in graph["edges"])
     assert (node_id("Account Manager Assistant"), node_id("Account Actions")) in edges
@@ -252,7 +275,8 @@ def test_graph_seed_and_positions_persist() -> None:
     assert (node_id("AE Enablement", "agent-llm"), node_id("AE Enablement", "document")) in edges
     assert (node_id("Opportunities"), node_id("Handoff Writer")) in edges
     assert (node_id("Accounts"), node_id("Handoff Writer")) in edges
-    assert (node_id("Account & Prospect Conversations"), node_id("Handoff Writer")) in edges
+    assert (node_id("Account Call Notes"), node_id("Handoff Writer")) in edges
+    assert (node_id("Account & Prospect Conversations"), node_id("Handoff Writer")) not in edges
     assert (node_id("Handoff Writer"), node_id("Closed-Won Handoffs")) in edges
     assert (node_id("Product Gaps"), node_id("Objection Analyst")) in edges
     assert (node_id("Positioning & Tone"), node_id("Objection Analyst")) in edges

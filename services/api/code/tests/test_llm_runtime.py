@@ -34,10 +34,14 @@ _EXPECTED_CATALOG = {
 }
 
 _REQUIRED_DAG_AGENTS = {
+    "cx-ear",
+    "product-ear",
+    "account-ear",
     "product-researcher",
     "cx-evangelist",
     "account-updater",
     "opportunity-updater",
+    "bug-triage",
     "product-manager",
     "objection-analyst",
     "battlecard-writer",
@@ -51,7 +55,11 @@ _DOCUMENT_OUTPUT_PATHS = (
 )
 
 _KEYED_COLLECTION_PATHS = (
+    "cx/call-notes",
+    "product/call-notes",
+    "sales/call-notes",
     "product/prds",
+    "engineering/bugs",
     "engineering/stories",
 )
 

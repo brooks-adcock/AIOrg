@@ -469,12 +469,12 @@ def test_agent_and_context_connections_direction() -> None:
             )
             comp_id = str(cur.fetchone()["id"])
 
-    # Account & Prospect Conversations: inputs = writers (Inbound SDR, In-App AI Support, Gong Pull), outputs = readers (Account Updater)
+    # Account & Prospect Conversations: inputs = writers (Inbound SDR, In-App AI Support, Gong Pull), outputs = readers (CX Ear, Product Ear, Account Ear)
     calls_detail = client.get(f"/v1/contexts/{calls_id}", headers=headers).json()
     writer_titles = {item["title"] for item in calls_detail["connections"]["inputs"]}
     reader_titles = {item["title"] for item in calls_detail["connections"]["outputs"]}
     assert {"Inbound SDR", "In-App AI Support", "Gong Pull"} <= writer_titles
-    assert "Account Updater" in reader_titles
+    assert {"CX Ear", "Product Ear", "Account Ear"} <= reader_titles
 
     # Guidance context: inputs == [], outputs has Engineering Planning
     arch_detail = client.get(f"/v1/contexts/{arch_id}", headers=headers).json()

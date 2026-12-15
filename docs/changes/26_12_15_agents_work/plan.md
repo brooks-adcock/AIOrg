@@ -63,3 +63,16 @@
 **Test criteria:** `pytest` verifies `GET /v1/graph` reflects live `running` and terminal `agent_runs` statuses; `npm run lint` (`check-tokens.mjs` + `oxlint`) and `npm run build` pass; switching `Display Mode` between `Color by Node Type` and `Color by Status` switches nodes and outbound edges between construction and Off/On/Active monitoring treatments.
 **Depends on:** Step 3
 **Status:** ✅
+
+## Step 5 — Persona Ear Agents & Keyed Call Notes Collections
+**What:** Insert three reactive `llm` Ear agents (`CX Ear`, `Product Ear`, `Account Ear`) and three `keyed` Call Notes collections (`CX Call Notes`, `Product Call Notes`, `Account Call Notes`) between `Account & Prospect Conversations` and its downstream readers, rewire all six existing readers (`CX Evangelist`, `Product Researcher`, `Account Updater`, `Opportunity Updater`, `Account Manager Assistant`, `Handoff Writer`) onto their respective Call Notes collections, and wire `Product Call Notes` into `Bug Triage`.
+**Why:** Separates persona-specific call observation (with verbatim supporting quotes) from downstream synthesis and CRM updates ahead of the first live Zoom percolation test.
+**Files:**
+- `services/api/code/aiorg/seed.py` (modify)
+- `services/api/code/tests/test_graph.py` (modify)
+- `services/api/code/tests/test_nodes.py` (modify)
+- `services/api/code/tests/test_llm_runtime.py` (modify)
+- `docs/prd/nodes.md` (modify)
+**Test criteria:** Backend `pytest` verifies the new nodes, departments, `keyed` collection mode, rewired edges (old direct edges from `Account & Prospect Conversations` removed), acyclic `agent_dependencies`, clean `reset=True` wipe, and end-to-end percolation through all three Ears and Call Notes collections into downstream nodes including `Bug Triage`.
+**Depends on:** Step 4
+**Status:** ✅

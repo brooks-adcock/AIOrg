@@ -27,6 +27,7 @@
       "devops/local/.env",
       "docs/architecture/agent_runtime.md",
       "docs/architecture/api_contract.md",
+      "docs/prd/nodes.md",
       "services/api/code/aiorg/llm.py",
       "services/api/code/aiorg/nodes.py",
       "services/api/code/aiorg/seed.py",
@@ -50,6 +51,7 @@
       "services/worker/requirements.txt"
     ],
     "create": [
+      "scripts/clear_dogfood.py",
       "docs/changes/26_12_15_agents_work/approach.md",
       "docs/changes/26_12_15_agents_work/change_contract.json",
       "docs/changes/26_12_15_agents_work/decision_log.md",

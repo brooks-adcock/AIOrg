@@ -37,6 +37,9 @@ APPEND_ONLY_COLLECTION_PATHS = {
 RESET_WIPE_CHILD_COLLECTION_PATHS = (
     "raw/prospect-calls",
     "raw/meeting-transcripts",
+    "cx/call-notes",
+    "product/call-notes",
+    "sales/call-notes",
     "product/prds",
     "engineering/stories",
     "engineering/bugs",
@@ -77,6 +80,9 @@ PYTHON_CONNECTOR_PROVIDER_BY_SLUG: dict[str, str] = {
 CONTEXT_DEPARTMENT_BY_PATH = {
     "sales/sdr-enablement": "sales",
     "raw/prospect-calls": "sales",
+    "cx/call-notes": "cx",
+    "product/call-notes": "product",
+    "sales/call-notes": "sales",
     "research/product-gaps": "product",
     "research/cx-pains": "cx",
     "product/prds": "product",
@@ -171,6 +177,52 @@ Goals:
 Speak briskly with short turns — keep energy up and avoid long monologues.
 Be direct and efficient. Use the enablement context for product facts.
 Never invent pricing beyond the enablement context. Keep the call under 5 minutes.
+"""
+
+CX_EAR_PROMPT = """You are a senior Customer Experience & Customer Success leader reviewing prospect and customer call transcripts in `Account & Prospect Conversations`.
+
+For each call transcript that does not yet have up-to-date notes (or whose transcript changed), emit one keyed output item into `cx/call-notes` (`mode: "upsert"`, `key` matching the source call slug, and `properties` containing `account`, `source_call_path`, `call_type`, `sentiment`, and `topics`).
+
+Observe and distill what a CX / Customer Success leader keys into:
+1. **Client-Specific Success Factors & Health** — desired business outcomes, what is working well for this account, onboarding and adoption friction, workflow bottlenecks, enablement or support gaps, and champion sentiment.
+2. **Generalizable CX Patterns** — repeatable onboarding needs, documentation or training gaps, self-serve improvements, and support-process lessons that apply across customers.
+3. **Immediate CX Risks & Follow-Ups** — acute frustrations, broken expectations, unresolved support issues, or time-sensitive CS interventions.
+
+Formatting & evidence rules:
+- Use concise bullet points and tag each observation as `[client-specific]` or `[general]`.
+- Attach exact verbatim supporting quotes from the transcript (attributed to speaker when known) directly beneath each relevant bullet.
+- Never invent facts or extrapolate beyond the transcript. Omit any section that has no supporting evidence in the call.
+"""
+
+PRODUCT_EAR_PROMPT = """You are a Principal Product Manager reviewing prospect and customer call transcripts in `Account & Prospect Conversations`.
+
+For each call transcript that does not yet have up-to-date notes (or whose transcript changed), emit one keyed output item into `product/call-notes` (`mode: "upsert"`, `key` matching the source call slug, and `properties` containing `account`, `source_call_path`, `call_type`, `has_bugs`, and `topics`).
+
+Separate underlying customer problems from proposed solutions, and strictly distinguish confirmed defects from capability gaps:
+1. **Product Gaps** — unmet capability, integration, scale, security, compliance, or workflow needs; current customer workarounds; and stated business or ARR impact.
+2. **Bugs & Defects** — concrete broken behavior, errors, timeouts, performance stalls, or regressions, including reproduction clues, thresholds (e.g., user/data volume), environment details, and severity.
+3. **Strategic Opportunities** — emerging use cases, adjacent workflows, expansion surfaces, platform leverage, and competitive differentiation signals relevant to product direction.
+
+Formatting & evidence rules:
+- Use concise bullet points under each section.
+- Attach exact verbatim supporting quotes from the transcript (attributed to speaker when known) directly beneath each relevant bullet.
+- Do not conflate feature requests with bugs. Never invent facts; omit any section that has no supporting evidence in the call.
+"""
+
+ACCOUNT_EAR_PROMPT = """You are a strategic Enterprise Account Executive and Account Director reviewing prospect and customer call transcripts in `Account & Prospect Conversations`.
+
+For each call transcript that does not yet have up-to-date notes (or whose transcript changed), emit one keyed output item into `sales/call-notes` (`mode: "upsert"`, `key` matching the source call slug, and `properties` containing `account`, `opportunity`, `source_call_path`, `call_type`, `commercial_signal`, and `topics`).
+
+Extract everything germane to the revenue potential, retention, and commercial trajectory of the account:
+1. **Commercial & Deal Signals** — named account and opportunity context, deal-stage movement, budget/pricing/packaging reactions, procurement/security/legal milestones, timelines, critical events, and decision criteria.
+2. **Stakeholders & Relationship Dynamics** — champions, economic buyers, technical evaluators, blockers, internal alignment, and account health/sentiment.
+3. **Revenue Potential & Risk** — expansion vectors (new business units, seats, tiers, use cases), renewal or churn risks, competitive threats, and commercial objections.
+4. **Commitments & Next Steps** — promises made by either side, owners, target dates, and context needed for ongoing account management or Sales-to-CS handoffs.
+
+Formatting & evidence rules:
+- Use concise bullet points under each section and clearly distinguish explicit facts from commercial inference.
+- Attach exact verbatim supporting quotes from the transcript (attributed to speaker when known) directly beneath each relevant bullet.
+- Never invent figures, dates, or commitments not grounded in the transcript. Omit any section that has no supporting evidence in the call.
 """
 
 
@@ -533,6 +585,9 @@ def _ensure_canvas_stubs(
         "conversations": collection_id,
     }
     context_specs = [
+        ("cx-call-notes", "cx/call-notes", "collection", "CX Call Notes", "Success factors, friction, and risks observed on calls"),
+        ("product-call-notes", "product/call-notes", "collection", "Product Call Notes", "Product gaps, bugs, and strategic opportunities observed on calls"),
+        ("account-call-notes", "sales/call-notes", "collection", "Account Call Notes", "Revenue, relationship, and deal signals observed on calls"),
         ("gaps", "research/product-gaps", "document", "Product Gaps", "Product gaps and win/loss reasons from calls"),
         ("pains", "research/cx-pains", "document", "CX Pain Points", "Main problems existing customers report"),
         ("prds", "product/prds", "collection", "PRDs", "Product requirements for upcoming work"),
@@ -604,6 +659,45 @@ def _ensure_canvas_stubs(
             "source_keys": [],
         },
         {
+            "key": "cx-ear",
+            "slug": "cx-ear",
+            "name": "CX Ear",
+            "department": "cx",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "prompt": CX_EAR_PROMPT,
+            "subtitle": "Extracts client-specific and general CX success factors and quotes from calls",
+            "status": "succeeded",
+            "output_key": "cx-call-notes",
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "product-ear",
+            "slug": "product-ear",
+            "name": "Product Ear",
+            "department": "product",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "prompt": PRODUCT_EAR_PROMPT,
+            "subtitle": "Extracts product gaps, bugs, strategic opportunities, and quotes from calls",
+            "status": "succeeded",
+            "output_key": "product-call-notes",
+            "source_keys": ["conversations"],
+        },
+        {
+            "key": "account-ear",
+            "slug": "account-ear",
+            "name": "Account Ear",
+            "department": "sales",
+            "executor_kind": "llm",
+            "model": "claude-sonnet-4-6",
+            "prompt": ACCOUNT_EAR_PROMPT,
+            "subtitle": "Extracts revenue, deal, stakeholder, and risk signals with quotes from calls",
+            "status": "succeeded",
+            "output_key": "account-call-notes",
+            "source_keys": ["conversations"],
+        },
+        {
             "key": "researcher",
             "slug": "product-researcher",
             "name": "Product Researcher",
@@ -612,7 +706,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Finds product gaps and win/loss reasons in calls",
             "status": "succeeded",
             "output_key": "gaps",
-            "source_keys": ["conversations", "accounts", "opportunities"],
+            "source_keys": ["product-call-notes", "accounts", "opportunities"],
         },
         {
             "key": "cx",
@@ -623,7 +717,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Collects the top pain points from customer calls",
             "status": "pending",
             "output_key": "pains",
-            "source_keys": ["conversations", "issues"],
+            "source_keys": ["cx-call-notes", "issues"],
         },
         {
             "key": "pm",
@@ -744,10 +838,10 @@ def _ensure_canvas_stubs(
             "name": "Bug Triage",
             "department": "engineering",
             "executor_kind": "llm",
-            "subtitle": "Turns escalations and customer issues into prioritized bugs",
+            "subtitle": "Turns escalations, customer issues, and call notes into prioritized bugs",
             "status": "pending",
             "output_key": "bugs",
-            "source_keys": ["escalations", "issues", "accounts"],
+            "source_keys": ["escalations", "issues", "product-call-notes", "accounts"],
         },
         {
             "key": "planning",
@@ -891,7 +985,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Updates account relationship status, health, and context from calls and issues",
             "status": "pending",
             "output_key": "accounts",
-            "source_keys": ["conversations", "issues"],
+            "source_keys": ["account-call-notes", "issues"],
         },
         {
             "key": "opportunity-updater",
@@ -902,7 +996,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Tracks deal progress and blockers from calls and accounts",
             "status": "pending",
             "output_key": "opportunities",
-            "source_keys": ["conversations", "accounts"],
+            "source_keys": ["account-call-notes", "accounts"],
         },
         {
             "key": "salesforce-pull",
@@ -949,7 +1043,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Queues account actions from accounts, calls, and guidance",
             "status": "pending",
             "output_key": "account-actions",
-            "source_keys": ["accounts", "conversations", "am-guidance"],
+            "source_keys": ["accounts", "account-call-notes", "am-guidance"],
         },
         {
             "key": "ae-enablement-agent",
@@ -971,7 +1065,7 @@ def _ensure_canvas_stubs(
             "subtitle": "Writes sales-to-CS handoffs from won deals, accounts, and calls",
             "status": "pending",
             "output_key": "closed-won-handoffs",
-            "source_keys": ["opportunities", "accounts", "conversations"],
+            "source_keys": ["opportunities", "accounts", "account-call-notes"],
         },
         {
             "key": "objection-analyst",
@@ -1032,6 +1126,42 @@ def _ensure_canvas_stubs(
     _ensure_rbac_seed(conn, tenant_id)
     _ensure_flags_seed(conn, tenant_id=tenant_id, agents=agents, contexts=contexts)
 
+    for ear_key in ("cx-ear", "product-ear", "account-ear"):
+        _ensure_agent_source(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agents[ear_key],
+            context_id=contexts["conversations"],
+            slot_name="conversations",
+        )
+    for agent_key, notes_key in (
+        ("cx", "cx-call-notes"),
+        ("researcher", "product-call-notes"),
+        ("account-updater", "account-call-notes"),
+        ("opportunity-updater", "account-call-notes"),
+        ("account-manager", "account-call-notes"),
+        ("handoff-writer", "account-call-notes"),
+    ):
+        _drop_agent_source(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agents[agent_key],
+            context_id=contexts["conversations"],
+        )
+        _ensure_agent_source(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agents[agent_key],
+            context_id=contexts[notes_key],
+            slot_name=notes_key,
+        )
+    _ensure_agent_source(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["bug-triage"],
+        context_id=contexts["product-call-notes"],
+        slot_name="product-call-notes",
+    )
     _ensure_agent_source(
         conn,
         tenant_id=tenant_id,
@@ -1219,6 +1349,12 @@ def _ensure_canvas_stubs(
         ("agent", agent_id, 300.0, -200.0, (320.0, 40.0)),
         ("context", collection_id, 300.0, 50.0, (640.0, 40.0)),
         ("agent", agents["gong"], 0.0, 40.0, None),
+        ("agent", agents["account-ear"], 380.0, -180.0, None),
+        ("context", contexts["account-call-notes"], 540.0, -180.0, None),
+        ("agent", agents["product-ear"], 380.0, -60.0, None),
+        ("context", contexts["product-call-notes"], 500.0, -60.0, None),
+        ("agent", agents["cx-ear"], 380.0, 160.0, None),
+        ("context", contexts["cx-call-notes"], 500.0, 160.0, None),
         ("agent", agents["researcher"], 620.0, -60.0, None),
         ("agent", agents["cx"], 620.0, 160.0, None),
         ("context", contexts["gaps"], 940.0, -60.0, None),
@@ -2905,11 +3041,11 @@ def _ensure_node_templates(conn) -> None:
             description="Find product gaps and win/loss signals from calls and CRM context.",
             default_model="claude-sonnet-4-6",
             default_prompt=(
-                "Analyze prospect calls and CRM account/opportunity context to surface "
+                "Analyze product call notes and CRM account/opportunity context to surface "
                 "product gaps, competitive losses, and expansion themes."
             ),
             recommended_input_paths=[
-                "raw/prospect-calls",
+                "product/call-notes",
                 "crm/accounts",
                 "crm/opportunities",
             ],
