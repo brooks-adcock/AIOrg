@@ -1538,6 +1538,32 @@ def _connection_endpoints(
     return {"inputs": inputs, "outputs": outputs}
 
 
+def _run_status_message(row: dict[str, Any]) -> str | None:
+    status = row.get("status")
+    if status == "running":
+        return str(row.get("error_message") or "Running agent")
+    if status == "succeeded":
+        summary = row.get("change_summary")
+        return str(summary) if summary else "Completed (no output changes)"
+    if status == "skipped_noop":
+        return "Skipped (no upstream changes)"
+    if status == "pending" and not row.get("error_message"):
+        return "Queued to run"
+    return None
+
+
+def _run_error_message(row: dict[str, Any]) -> str | None:
+    status = row.get("status")
+    err = row.get("error_message")
+    if status == "failed":
+        return str(err or "Agent execution failed")
+    if status == "pending" and err:
+        return str(err)
+    if status == "blocked_upstream":
+        return str(err or "Blocked by a failed upstream agent run")
+    return None
+
+
 def get_agent_detail(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
@@ -1584,12 +1610,23 @@ def get_agent_detail(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, An
 
         cur.execute(
             """
-            select id, status, trigger_reason, model, input_tokens, output_tokens,
-                   cost_usd, langfuse_trace_id, nodelet_count, completed_nodelet_count,
-                   started_at, finished_at, created_at
-            from agent_runs
-            where tenant_id = %s and agent_id = %s
-            order by created_at desc
+            select r.id, r.status, r.trigger_reason, r.attempt_count, r.model,
+                   r.input_tokens, r.output_tokens, r.cost_usd, r.error_message,
+                   r.langfuse_trace_id, r.nodelet_count, r.completed_nodelet_count,
+                   r.started_at, r.finished_at, r.created_at,
+                   (
+                     select cv.change_summary
+                     from context_versions cv
+                     where cv.tenant_id = r.tenant_id
+                       and cv.run_id = r.id
+                       and cv.change_summary is not null
+                       and cv.change_summary <> ''
+                     order by cv.created_at desc
+                     limit 1
+                   ) as change_summary
+            from agent_runs r
+            where r.tenant_id = %s and r.agent_id = %s
+            order by r.created_at desc
             limit 20
             """,
             (auth.tenant_id, agent_id),
@@ -1680,10 +1717,13 @@ def get_agent_detail(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, An
                     "id": str(r["id"]),
                     "status": r["status"],
                     "trigger_reason": r["trigger_reason"],
+                    "attempt_count": int(r.get("attempt_count") or 0),
                     "model": r.get("model"),
                     "input_tokens": int(r["input_tokens"]),
                     "output_tokens": int(r["output_tokens"]),
                     "cost_usd": str(r["cost_usd"]),
+                    "status_message": _run_status_message(r),
+                    "error_message": _run_error_message(r),
                     "langfuse_trace_id": r.get("langfuse_trace_id"),
                     "nodelet_count": int(r["nodelet_count"]),
                     "completed_nodelet_count": int(r["completed_nodelet_count"]),

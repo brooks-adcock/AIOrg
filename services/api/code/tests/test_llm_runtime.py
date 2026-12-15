@@ -19,6 +19,7 @@ from aiorg.llm import (
     GeminiProvider,
     LocalDeterministicProvider,
     LlmRequest,
+    LlmResponse,
     assert_llm_config,
     get_llm_provider,
 )
@@ -115,7 +116,7 @@ def test_llm_request_and_response_shapes() -> None:
     assert req.messages == _sample_messages()
     assert req.allow_internet_access is False
     assert req.temperature is None
-    assert req.max_tokens == 4096
+    assert req.max_tokens is None
     assert req.output_schema is None
     assert hasattr(req, "metadata")
 
@@ -139,6 +140,16 @@ def test_anthropic_provider_list_models_and_invoke() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "claude-sonnet-4-6", "max_tokens": 128000},
+                        {"id": "claude-opus-4-6", "max_tokens": 128000},
+                    ]
+                },
+            )
         return httpx.Response(
             200,
             json={
@@ -182,6 +193,20 @@ def test_anthropic_provider_list_models_and_invoke() -> None:
         "web" in json.dumps(tool).lower() or "search" in json.dumps(tool).lower()
         for tool in tools
     )
+
+    # When max_tokens is omitted, AnthropicProvider interrogates /v1/models and uses the model ceiling.
+    captured.clear()
+    default_resp = provider.invoke(
+        LlmRequest(
+            model="claude-sonnet-4-6",
+            system="System prompt",
+            messages=_sample_messages(),
+        )
+    )
+    assert default_resp.text == "Anthropic summary."
+    assert [req.url.path for req in captured] == ["/v1/models", "/v1/messages"]
+    default_body = json.loads(captured[1].content.decode())
+    assert default_body["max_tokens"] == 128000
 
 
 def test_gemini_provider_list_models_and_invoke() -> None:
@@ -249,6 +274,11 @@ def test_direct_api_router_env_and_routing(
     gemini_calls: list[httpx.Request] = []
 
     def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "claude-opus-4-6", "max_tokens": 128000}]},
+            )
         anthropic_calls.append(request)
         return httpx.Response(
             200,
@@ -650,3 +680,118 @@ def test_execute_agent_run_skips_noop() -> None:
             cur.execute("select status from agent_runs where id = %s", (run_id,))
             row = cur.fetchone()
     assert row["status"] == "skipped_noop"
+
+
+def test_execute_agent_run_retries_and_reports_human_status_and_error() -> None:
+    from decimal import Decimal
+
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = _admin_headers()
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select id, active_version_id
+                from agents
+                where tenant_id = %s and slug = 'product-ear'
+                """,
+                (tenant_id,),
+            )
+            agent = cur.fetchone()
+            cur.execute(
+                """
+                delete from agent_runs
+                where tenant_id = %s and agent_id = %s and status in ('pending', 'running')
+                """,
+                (tenant_id, agent["id"]),
+            )
+            run_id = uuid7()
+            cur.execute(
+                """
+                insert into agent_runs (
+                  id, tenant_id, agent_id, agent_version_id, status,
+                  trigger_reason, has_direct_change, attempt_count
+                ) values (
+                  %s, %s, %s, %s, 'running', 'commit', true, 1
+                )
+                """,
+                (run_id, tenant_id, agent["id"], agent["active_version_id"]),
+            )
+            cur.execute("select * from agent_runs where id = %s", (run_id,))
+            run = dict(cur.fetchone())
+
+    observed_running_status: list[str | None] = []
+
+    class TruncatingThenFailingProvider:
+        def list_models(self) -> list[dict[str, str]]:
+            return list(MODEL_CATALOG)
+
+        def invoke(self, request: LlmRequest) -> LlmResponse:
+            with db.connect(tenant_id=tenant_id) as check_conn:
+                with check_conn.cursor() as check_cur:
+                    check_cur.execute(
+                        "select error_message from agent_runs where id = %s",
+                        (run_id,),
+                    )
+                    observed_running_status.append(check_cur.fetchone()["error_message"])
+            return LlmResponse(
+                text='{"change_summary": "cut off',
+                model=request.model,
+                provider="anthropic",
+                input_tokens=100,
+                output_tokens=200,
+                cost_usd=Decimal("0.003300"),
+                raw={"stop_reason": "max_tokens"},
+            )
+
+    provider = TruncatingThenFailingProvider()
+
+    # Attempt 1 -> transitions back to pending with retry message
+    res1 = execute_agent_run(run, provider=provider)
+    assert res1["status"] == "retrying"
+    assert res1["error"] == "LLM call failure (token limit exceeded)"
+    assert observed_running_status and observed_running_status[0]
+
+    detail_retry = client.get(f"/v1/agents/{agent['id']}", headers=headers).json()
+    retry_row = next(r for r in detail_retry["status"]["runs"] if r["id"] == str(run_id))
+    assert retry_row["status"] == "pending"
+    assert retry_row["error_message"] == (
+        "Retrying (attempt 1/3): LLM call failure (token limit exceeded)"
+    )
+    assert retry_row["input_tokens"] == 100
+    assert retry_row["output_tokens"] == 200
+
+    # Simulate worker claiming attempt 3 (final attempt) -> marks failed
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                update agent_runs
+                set status = 'running', attempt_count = 3
+                where id = %s
+                returning *
+                """,
+                (run_id,),
+            )
+            run_attempt_3 = dict(cur.fetchone())
+
+    res3 = execute_agent_run(run_attempt_3, provider=provider)
+    assert res3["status"] == "failed"
+    assert res3["error"] == "LLM call failure (token limit exceeded)"
+
+    detail_failed = client.get(f"/v1/agents/{agent['id']}", headers=headers).json()
+    failed_row = next(r for r in detail_failed["status"]["runs"] if r["id"] == str(run_id))
+    assert failed_row["status"] == "failed"
+    assert failed_row["attempt_count"] == 3
+    assert failed_row["error_message"] == "LLM call failure (token limit exceeded)"
+    assert failed_row["input_tokens"] == 200
+    assert failed_row["output_tokens"] == 400
+
+    # Clean up test run row
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute("delete from usage_events where source_id = %s", (run_id,))
+            cur.execute("delete from agent_runs where id = %s", (run_id,))

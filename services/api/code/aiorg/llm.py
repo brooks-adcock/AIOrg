@@ -56,7 +56,7 @@ class LlmRequest:
     messages: list[dict[str, str]]
     allow_internet_access: bool = False
     temperature: float | None = None
-    max_tokens: int = 4096
+    max_tokens: int | None = None
     output_schema: dict[str, Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -190,6 +190,12 @@ def _gemini_api_key() -> str | None:
     return value
 
 
+_ANTHROPIC_DEFAULT_MAX_TOKENS: dict[str, int] = {
+    "claude-sonnet-4-6": 128000,
+    "claude-opus-4-6": 128000,
+}
+
+
 class AnthropicProvider:
     def __init__(
         self,
@@ -201,11 +207,38 @@ class AnthropicProvider:
         self._api_key = (api_key or _anthropic_api_key() or "").strip()
         self._base_url = base_url.rstrip("/")
         self._client = client
+        self._model_max_tokens: dict[str, int] = {}
+        self._models_interrogated = False
 
     def _get_client(self) -> httpx.Client:
         if self._client is None:
             self._client = httpx.Client(timeout=120.0)
         return self._client
+
+    def _resolve_max_tokens(self, model: str, explicit: int | None) -> int:
+        if explicit is not None:
+            return explicit
+        if model not in self._model_max_tokens and not self._models_interrogated:
+            self._models_interrogated = True
+            try:
+                resp = self._get_client().get(
+                    f"{self._base_url}/v1/models",
+                    headers={
+                        "x-api-key": self._api_key,
+                        "anthropic-version": "2023-06-01",
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json().get("data") or []
+                    for item in data:
+                        if isinstance(item, dict) and item.get("id") and item.get("max_tokens"):
+                            self._model_max_tokens[str(item["id"])] = int(item["max_tokens"])
+            except Exception:
+                pass
+        return (
+            self._model_max_tokens.get(model)
+            or _ANTHROPIC_DEFAULT_MAX_TOKENS.get(model, 64000)
+        )
 
     def list_models(self) -> list[dict[str, str]]:
         return [
@@ -217,9 +250,10 @@ class AnthropicProvider:
     def invoke(self, request: LlmRequest) -> LlmResponse:
         if not self._api_key:
             raise RuntimeError("ANTHROPIC_API_KEY is not configured")
+        max_tokens = self._resolve_max_tokens(request.model, request.max_tokens)
         body: dict[str, Any] = {
             "model": request.model,
-            "max_tokens": request.max_tokens,
+            "max_tokens": max_tokens,
             "system": request.system,
             "messages": request.messages,
         }
@@ -311,9 +345,9 @@ class GeminiProvider:
                     "parts": [{"text": message.get("content", "")}],
                 },
             )
-        generation_config: dict[str, Any] = {
-            "maxOutputTokens": request.max_tokens,
-        }
+        generation_config: dict[str, Any] = {}
+        if request.max_tokens is not None:
+            generation_config["maxOutputTokens"] = request.max_tokens
         if request.temperature is not None:
             generation_config["temperature"] = request.temperature
         if request.output_schema is not None and not request.allow_internet_access:
@@ -440,7 +474,12 @@ class BedrockConverseProvider:
 
     def invoke(self, request: LlmRequest) -> LlmResponse:
         mapped_id = _map_bedrock_model(request.model)
-        inference_config: dict[str, Any] = {"maxTokens": request.max_tokens}
+        max_tokens = (
+            request.max_tokens
+            if request.max_tokens is not None
+            else _ANTHROPIC_DEFAULT_MAX_TOKENS.get(request.model, 64000)
+        )
+        inference_config: dict[str, Any] = {"maxTokens": max_tokens}
         if request.temperature is not None:
             inference_config["temperature"] = request.temperature
         messages = [

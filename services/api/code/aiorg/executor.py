@@ -5,17 +5,22 @@ from __future__ import annotations
 import json
 import logging
 import re
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+import httpx
+import psycopg
+
 from aiorg import blobs, commit, crm, db
-from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, get_llm_provider
+from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, _model_spec, get_llm_provider
 from aiorg.metering import UsageEvent, usage_meter
 from aiorg.uuid7 import uuid7
 
 log = logging.getLogger("aiorg.executor")
 
 MAX_USER_CHARS = 60_000
+MAX_RUN_ATTEMPTS = 3
 
 OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -97,10 +102,31 @@ def _strip_json_fences(text: str) -> str:
     return stripped.strip()
 
 
+def _extract_stop_reason(resp: LlmResponse | None) -> str | None:
+    if resp is None or not isinstance(resp.raw, dict):
+        return None
+    raw = resp.raw
+    if raw.get("stop_reason"):
+        return str(raw["stop_reason"])
+    if raw.get("stopReason"):
+        return str(raw["stopReason"])
+    candidates = raw.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        finish_reason = candidates[0].get("finishReason")
+        if finish_reason:
+            return str(finish_reason)
+    return None
+
+
 def _parse_llm_payload(
     resp: LlmResponse,
     document_targets: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    stop_reason = (_extract_stop_reason(resp) or "").lower()
+    if stop_reason == "max_tokens":
+        raise ValueError("LLM call failure (token limit exceeded)")
+    if stop_reason in ("refusal", "safety", "content_filtered", "recitation"):
+        raise ValueError("LLM call failure (blocked by model safety filter)")
     if isinstance(resp.structured_output, dict):
         return resp.structured_output
     text = _strip_json_fences(resp.text)
@@ -110,9 +136,9 @@ def _parse_llm_payload(
             return parsed
     except json.JSONDecodeError:
         pass
-    if len(document_targets) == 1:
+    if len(document_targets) == 1 and resp.text.strip():
         return {
-            "change_summary": "Agent output",
+            "change_summary": "Updated document",
             "outputs": [
                 {
                     "target_path": document_targets[0]["path"],
@@ -121,7 +147,70 @@ def _parse_llm_payload(
                 }
             ],
         }
-    raise ValueError("LLM response is not valid JSON and cannot be mapped to a single document target")
+    raise ValueError("LLM call failure (invalid structured output)")
+
+
+def _format_running_status(
+    source_titles: list[str],
+    child_titles: list[str],
+) -> str:
+    clean_children = [t.strip() for t in child_titles if t and t.strip()]
+    if clean_children:
+        first = clean_children[0]
+        extra = len(clean_children) - 1
+        return f'Scanning "{first}" (+{extra} more)' if extra > 0 else f'Scanning "{first}"'
+    clean_sources = [t.strip() for t in source_titles if t and t.strip()]
+    if clean_sources:
+        shown = ", ".join(clean_sources[:2])
+        extra = len(clean_sources) - 2
+        return f"Reading {shown} (+{extra} more)" if extra > 0 else f"Reading {shown}"
+    return "Running agent"
+
+
+def _classify_run_failure(
+    exc: Exception,
+    resp: LlmResponse | None,
+) -> tuple[str, bool]:
+    stop_reason = (_extract_stop_reason(resp) or "").lower()
+    if stop_reason == "max_tokens":
+        return ("LLM call failure (token limit exceeded)", True)
+    if stop_reason in ("refusal", "safety", "content_filtered", "recitation"):
+        return ("LLM call failure (blocked by model safety filter)", False)
+
+    msg = str(exc)
+    if msg.startswith("LLM call failure ("):
+        return (msg, "safety filter" not in msg)
+
+    if isinstance(exc, httpx.TimeoutException):
+        return ("LLM call failure (provider request timed out)", True)
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code == 429:
+            return ("LLM provider error (rate limit exceeded, HTTP 429)", True)
+        if code in (401, 403):
+            return (f"LLM provider error (authentication failed, HTTP {code})", False)
+        if code == 400:
+            return ("LLM provider error (invalid request, HTTP 400)", False)
+        if code == 529:
+            return ("LLM provider error (provider overloaded, HTTP 529)", True)
+        if code >= 500:
+            return (f"LLM provider error (service unavailable, HTTP {code})", True)
+        return (f"LLM provider error (HTTP {code})", False)
+    if isinstance(exc, httpx.RequestError):
+        return ("LLM call failure (network connection error)", True)
+    if isinstance(exc, psycopg.errors.ForeignKeyViolation):
+        return ("Output save failure (upstream source changed during run)", True)
+    if isinstance(exc, psycopg.errors.UniqueViolation):
+        return ("Output save failure (conflicting version write)", True)
+    if isinstance(exc, psycopg.Error):
+        return ("Output save failure (database error)", False)
+    if isinstance(exc, RuntimeError) and (
+        "API_KEY" in msg or "not configured" in msg or "provider" in msg.lower()
+    ):
+        return ("Configuration error (missing LLM provider credentials)", False)
+    if isinstance(exc, ValueError) and "not found" in msg:
+        return (f"Configuration error ({msg})", False)
+    return (f"Agent execution failed ({type(exc).__name__})", True)
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -309,9 +398,12 @@ def execute_agent_run(
             "committed_version_ids": [],
         }
 
+    resp: LlmResponse | None = None
     try:
         source_version_ids: list[UUID] = []
         upstream_blocks: list[str] = []
+        source_titles: list[str] = []
+        child_titles: list[str] = []
         targets: list[dict[str, Any]] = []
         target_specs_for_metadata: list[dict[str, Any]] = []
         agent: dict[str, Any] = {}
@@ -380,6 +472,7 @@ def execute_agent_run(
                 if node_kind in ("document", "guidance"):
                     if not src.get("current_version_id"):
                         continue
+                    source_titles.append(str(src.get("title") or src["path"]))
                     props, body, vid = _load_version_blob(
                         conn,
                         tenant_id=tenant_id,
@@ -419,10 +512,12 @@ def execute_agent_run(
                             f"### Source collection [{slot}] {src['path']} (empty)\n"
                         )
                         continue
+                    source_titles.append(str(src.get("title") or src["path"]))
                     upstream_blocks.append(
                         f"### Source collection [{slot}] {src['path']}\n"
                     )
                     for child in children:
+                        child_titles.append(str(child.get("title") or child["path"]))
                         props, body, vid = _load_version_blob(
                             conn,
                             tenant_id=tenant_id,
@@ -438,6 +533,17 @@ def execute_agent_run(
                         if vid not in seen_versions:
                             seen_versions.add(vid)
                             source_version_ids.append(vid)
+
+            running_status = _format_running_status(source_titles, child_titles)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    update agent_runs
+                    set error_message = %s
+                    where id = %s and status = 'running'
+                    """,
+                    (running_status, run_id),
+                )
 
             with conn.cursor() as cur:
                 cur.execute(
@@ -553,14 +659,9 @@ def execute_agent_run(
             )
         )
 
-        parsed = _parse_llm_payload(resp, document_targets)
-        change_summary = str(parsed.get("change_summary") or "Agent run output")
-        raw_outputs = parsed.get("outputs") or []
-        if not isinstance(raw_outputs, list):
-            raw_outputs = []
-
-        committed_version_ids: list[UUID] = []
-
+        spec = _model_spec(resp.model)
+        in_unit_cost = Decimal(str(spec.input_cost_per_million)) / Decimal("1000000")
+        out_unit_cost = Decimal(str(spec.output_cost_per_million)) / Decimal("1000000")
         with db.connect(tenant_id=tenant_id) as conn:
             if resp.input_tokens > 0:
                 usage_meter.record(
@@ -575,6 +676,7 @@ def execute_agent_run(
                         source_id=run_id,
                         agent_id=agent_id,
                         agent_version_id=agent_version_id,
+                        unit_cost_usd=in_unit_cost,
                     ),
                 )
             if resp.output_tokens > 0:
@@ -590,9 +692,39 @@ def execute_agent_run(
                         source_id=run_id,
                         agent_id=agent_id,
                         agent_version_id=agent_version_id,
+                        unit_cost_usd=out_unit_cost,
+                    ),
+                )
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    update agent_runs
+                    set model = %s,
+                        input_tokens = input_tokens + %s,
+                        output_tokens = output_tokens + %s,
+                        cost_usd = cost_usd + %s,
+                        langfuse_trace_id = coalesce(%s, langfuse_trace_id)
+                    where id = %s
+                    """,
+                    (
+                        resp.model,
+                        resp.input_tokens,
+                        resp.output_tokens,
+                        resp.cost_usd,
+                        resp.langfuse_trace_id,
+                        run_id,
                     ),
                 )
 
+        parsed = _parse_llm_payload(resp, document_targets)
+        change_summary = str(parsed.get("change_summary") or "Agent run output")
+        raw_outputs = parsed.get("outputs") or []
+        if not isinstance(raw_outputs, list):
+            raw_outputs = []
+
+        committed_version_ids: list[UUID] = []
+
+        with db.connect(tenant_id=tenant_id) as conn:
             for out in raw_outputs:
                 if not isinstance(out, dict):
                     continue
@@ -825,26 +957,25 @@ def execute_agent_run(
                         committed_version_ids.append(vid)
 
             with conn.cursor() as cur:
+                if committed_version_ids:
+                    cur.execute(
+                        """
+                        update context_versions
+                        set run_id = %s
+                        where tenant_id = %s and id = any(%s) and run_id is null
+                        """,
+                        (run_id, tenant_id, committed_version_ids),
+                    )
                 cur.execute(
                     """
                     update agent_runs
                     set status = 'succeeded',
-                        model = %s,
-                        input_tokens = %s,
-                        output_tokens = %s,
-                        cost_usd = %s,
-                        langfuse_trace_id = %s,
                         completed_nodelet_count = %s,
                         finished_at = now(),
                         error_message = null
                     where id = %s
                     """,
                     (
-                        resp.model,
-                        resp.input_tokens,
-                        resp.output_tokens,
-                        resp.cost_usd,
-                        resp.langfuse_trace_id,
                         nodelet_count,
                         run_id,
                     ),
@@ -860,29 +991,82 @@ def execute_agent_run(
 
     except Exception as exc:
         log.exception("agent run %s failed", run_id)
+        human_error, is_retryable = _classify_run_failure(exc, resp)
+        attempt_count = max(int(run.get("attempt_count") or 1), 1)
+        retrying = False
         try:
             with db.connect(tenant_id=tenant_id) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """
-                        update agent_runs
-                        set status = 'failed',
-                            error_message = %s,
-                            finished_at = now()
-                        where id = %s
-                        """,
-                        (str(exc)[:2000], run_id),
+                        "select attempt_count from agent_runs where tenant_id = %s and id = %s",
+                        (tenant_id, run_id),
                     )
-                _block_downstream_pending(
-                    conn,
-                    tenant_id=tenant_id,
-                    agent_id=agent_id,
-                    run_id=run_id,
-                )
+                    row = cur.fetchone()
+                    if row and row.get("attempt_count"):
+                        attempt_count = max(int(row["attempt_count"]), attempt_count)
+
+                    has_other_pending = False
+                    if is_retryable and attempt_count < MAX_RUN_ATTEMPTS:
+                        cur.execute(
+                            """
+                            select 1 from agent_runs
+                            where tenant_id = %s
+                              and agent_id = %s
+                              and status = 'pending'
+                              and id <> %s
+                            limit 1
+                            """,
+                            (tenant_id, agent_id, run_id),
+                        )
+                        has_other_pending = cur.fetchone() is not None
+
+                    if is_retryable and attempt_count < MAX_RUN_ATTEMPTS and not has_other_pending:
+                        retrying = True
+                        backoff_secs = 0 if provider is not None else 5 * attempt_count
+                        retry_note = (
+                            f"Retrying (attempt {attempt_count}/{MAX_RUN_ATTEMPTS}): {human_error}"
+                        )
+                        cur.execute(
+                            """
+                            update agent_runs
+                            set status = 'pending',
+                                run_after = now() + make_interval(secs => %s),
+                                error_message = %s,
+                                finished_at = null
+                            where id = %s
+                            """,
+                            (backoff_secs, retry_note[:2000], run_id),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            update agent_runs
+                            set status = 'failed',
+                                error_message = %s,
+                                finished_at = now()
+                            where id = %s
+                            """,
+                            (human_error[:2000], run_id),
+                        )
+                        if not has_other_pending:
+                            _block_downstream_pending(
+                                conn,
+                                tenant_id=tenant_id,
+                                agent_id=agent_id,
+                                run_id=run_id,
+                            )
         except Exception:
-            log.exception("failed to mark run %s as failed", run_id)
+            log.exception("failed to mark run %s failure state", run_id)
+        if retrying:
+            return {
+                "status": "retrying",
+                "run_id": str(run_id),
+                "attempt_count": attempt_count,
+                "error": human_error,
+            }
         return {
             "status": "failed",
             "run_id": str(run_id),
-            "error": str(exc),
+            "attempt_count": attempt_count,
+            "error": human_error,
         }

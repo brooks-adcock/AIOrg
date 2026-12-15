@@ -34,6 +34,13 @@ def handle_run(run: dict) -> None:
         )
     elif status == "skipped_noop":
         log.info("skipped noop run %s", result.get("run_id"))
+    elif status == "retrying":
+        log.warning(
+            "run %s retrying (attempt %s): %s",
+            result.get("run_id"),
+            result.get("attempt_count"),
+            result.get("error"),
+        )
     else:
         log.warning("run %s %s: %s", result.get("run_id"), status, result.get("error"))
 

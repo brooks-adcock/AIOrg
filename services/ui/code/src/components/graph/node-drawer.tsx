@@ -159,10 +159,13 @@ type AgentDetail = {
       id: string
       status: RunStatus
       trigger_reason?: string | null
+      attempt_count?: number
       model?: string | null
       input_tokens: number
       output_tokens: number
       cost_usd: string
+      status_message?: string | null
+      error_message?: string | null
       langfuse_trace_id?: string | null
       nodelet_count: number
       completed_nodelet_count: number
@@ -1827,12 +1830,23 @@ function AgentStatusTab({
               <div className="flex flex-wrap items-center gap-2">
                 <StatusBadge status={run.status} />
                 <span>{run.trigger_reason || 'trigger'}</span>
+                {(run.attempt_count ?? 0) > 1 ? (
+                  <Badge variant="outline" className="text-xs">
+                    Attempt {run.attempt_count}
+                  </Badge>
+                ) : null}
                 {run.langfuse_trace_id ? (
                   <Badge variant="outline" className="font-mono text-xs">
                     {run.langfuse_trace_id}
                   </Badge>
                 ) : null}
               </div>
+              {run.status_message ? (
+                <p className="mt-1 text-foreground">{run.status_message}</p>
+              ) : null}
+              {run.error_message ? (
+                <p className="mt-1 text-status-failed">{run.error_message}</p>
+              ) : null}
               <p className="mt-1 text-muted-foreground">
                 Nodelets {run.completed_nodelet_count}/{run.nodelet_count} · tokens{' '}
                 {run.input_tokens + run.output_tokens} · ${run.cost_usd}
