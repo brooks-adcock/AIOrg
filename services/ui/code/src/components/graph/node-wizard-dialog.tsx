@@ -197,14 +197,6 @@ function TemplatePickGrid({
 }) {
   return (
     <div className="grid gap-3 sm:grid-cols-2">
-      <button
-        type="button"
-        onClick={onBlank}
-        className="flex flex-col gap-1 rounded-xl border-2 border-dashed border-border bg-muted/30 p-4 text-left transition-colors hover:bg-accent sm:col-span-2"
-      >
-        <span className="text-sm font-semibold">{blankTitle}</span>
-        <span className="text-sm text-muted-foreground">{blankLabel}</span>
-      </button>
       {templates.map((tpl) => (
         <button
           key={tpl.slug}
@@ -218,6 +210,14 @@ function TemplatePickGrid({
           ) : null}
         </button>
       ))}
+      <button
+        type="button"
+        onClick={onBlank}
+        className="flex flex-col gap-1 rounded-xl border border-dashed border-border bg-transparent p-4 text-left text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+      >
+        <span className="text-sm font-medium">{blankTitle}</span>
+        <span className="text-xs text-muted-foreground">{blankLabel}</span>
+      </button>
     </div>
   )
 }
@@ -1292,7 +1292,7 @@ export function NodeWizardDialog({
               kind="agent-specialist"
               onClick={() => {
                 setStep(3)
-                applyTavusPreset(null)
+                applyTavusPreset(specialistPresets[0] ?? null)
               }}
             />
           </div>
@@ -1857,14 +1857,6 @@ function WizardPresetButtons({
 }) {
   return (
     <div className="flex flex-wrap gap-2">
-      <Button
-        type="button"
-        size="sm"
-        variant={selectedSlug === null ? 'default' : 'outline'}
-        onClick={onBlank}
-      >
-        Blank
-      </Button>
       {presets.map((tpl) => (
         <Button
           key={tpl.slug}
@@ -1876,6 +1868,18 @@ function WizardPresetButtons({
           {tpl.name}
         </Button>
       ))}
+      <Button
+        type="button"
+        size="sm"
+        variant={selectedSlug === null ? 'secondary' : 'ghost'}
+        className={cn(
+          'border border-dashed border-border font-normal',
+          selectedSlug !== null && 'text-muted-foreground hover:text-foreground',
+        )}
+        onClick={onBlank}
+      >
+        Blank
+      </Button>
     </div>
   )
 }

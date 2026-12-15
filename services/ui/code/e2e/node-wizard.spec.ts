@@ -256,8 +256,19 @@ test.describe('Node Creation Wizard', () => {
     const fromTemplate = newE2EName('Basic Agent template')
     let dialog = await openNewNodeWizard(page)
     await dialog.getByRole('button', { name: /^basic agent\b/i }).click()
-    await expect(dialog.getByRole('button', { name: /^blank\b/i })).toBeVisible()
-    await clickFirstNonBlankTemplateCard(dialog)
+    const blankBtn = dialog.getByRole('button', { name: /^blank\b/i })
+    await expect(blankBtn).toBeVisible()
+    const firstTemplate = dialog
+      .getByRole('button')
+      .filter({ hasNotText: /^(back|close|blank)/i })
+      .first()
+    await expect(firstTemplate).toBeVisible()
+    const [tplBox, blankBox] = await Promise.all([
+      firstTemplate.boundingBox(),
+      blankBtn.boundingBox(),
+    ])
+    expect(tplBox && blankBox && tplBox.y <= blankBox.y).toBe(true)
+    await firstTemplate.click()
     await advanceUntilDepartmentVisible(dialog)
     await fillLabeledField(dialog, /^name$/i, fromTemplate)
     await clickWizardPrimaryCreate(dialog)
@@ -285,8 +296,16 @@ test.describe('Node Creation Wizard', () => {
     await expect(dialog.getByText('Agent Supervisor')).toHaveCount(0)
 
     await dialog.getByRole('button', { name: /^tavus conversation\b/i }).click()
-    await expect(dialog.getByRole('button', { name: /^blank\b/i })).toBeVisible()
-    await dialog.getByRole('button', { name: /^blank\b/i }).click()
+    const tavusBlank = dialog.getByRole('button', { name: /^blank\b/i })
+    await expect(tavusBlank).toBeVisible()
+    const firstPreset = dialog.getByRole('button', { name: /tavus/i }).first()
+    await expect(firstPreset).toBeVisible()
+    const [presetBox, blankBtnBox] = await Promise.all([
+      firstPreset.boundingBox(),
+      tavusBlank.boundingBox(),
+    ])
+    expect(presetBox && blankBtnBox && presetBox.x < blankBtnBox.x).toBe(true)
+    await tavusBlank.click()
 
     const tavusName = newE2EName('Tavus Specialist')
     await advanceUntilDepartmentVisible(dialog)
