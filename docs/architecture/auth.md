@@ -47,21 +47,72 @@ Groups (`rbac_groups`) can be assigned permissions at two scopes:
 
 - **Workspace views (top):**
   - `Operational Map`
-  - `Connection Secrets` *(tenant-admin gated)*
+  - `Connection Secrets` *(gated by `can_manage_secrets` or `is_tenant_admin`)*
   - `Red Flags`
   - `Accounts & Prospects`
   - `Reports`
 - **Admin & tenant settings (below divider):**
-  - `Users & Access` *(tenant-admin gated)*:
-    1. **Users:** List tenant members, invite user via email (Auth0 Org invite), deactivate/remove user, assign groups.
-    2. **Groups:** Create/rename groups (`Sales`, `Product`, `Engineering`, `Leadership`), set default swimlane permissions (`rbac_swimlane_permissions`), and optionally map an SSO IdP group claim (`idp_group_name`).
-    3. **SSO (Auth0):** Configure/test Enterprise SAML/OIDC connection for the tenant's Auth0 Organization and enforce SSO-only login.
+  - `Users & Access` *(tenant-admin gated for group CRUD; all authenticated users see identity + personal MCP/API tabs)* — three in-view tabs (`users-access-view.tsx`):
+    1. **Groups & Permissions:** Tenant admins manage `rbac_groups`, members, and `rbac_swimlane_permissions`; non-admins see read-only identity + resolved swimlane access.
+    2. **MCP Access:** MCP server URL, tenant `mcp_policy` ceiling (admin), personal OAuth grant list/revoke, org-wide grant audit (admin).
+    3. **API & Docs:** Tenant `api_policy` ceiling (admin), Personal API Key create/revoke, org-wide key audit (admin), and in-app OpenAPI explorer (`GET /openapi.json`).
+  - Auth0-backed **Users / SSO** flows (invite, Enterprise connections) remain planned on this surface; shipped UI focuses on Postgres RBAC + external access tokens.
   - `Usage & Billing`
 
 ---
 
 ## 4. Runtime Auth Seam (`services/api/code/aiorg/auth.py`)
 
-`get_auth_context` remains the single FastAPI dependency seam:
-- **`AUTH_MODE=dev_bypass` (local only; fail-closed in `APP_ENV=prod`):** Resolves the tenant from `X-Tenant-Slug` (default `dogfood`) and optionally accepts `X-Dev-User-Id` / `X-Dev-Group-Slug` headers so tests and local UI can exercise all 4 permission levels (`minimum | view | edit | admin`) and non-admin vs. admin views without calling Auth0.
-- **`AUTH_MODE=auth0` (production):** Verifies the Auth0 RS256 JWT via JWKS, resolves `tenants.id` from the token's `org_id` claim, extracts `sub` (`actor_id`), syncs any mapped `idp_group_name` claims into `rbac_group_members`, and sets `app.current_tenant_id` on the Postgres connection.
+### `AuthContext` (frozen dataclass)
+
+| Field | Default | Meaning |
+|---|---|---|
+| `tenant_id`, `actor_id`, `tenant_slug`, `mode` | — | Resolved tenant + principal |
+| `group_ids`, `group_slugs` | `()` | RBAC group membership |
+| `is_admin`, `can_manage_secrets` | `True` in dev bypass | From `rbac_groups` flags |
+| `token_scope` | `'read_write'` | Effective OAuth/PAT scope after tenant policy ceiling (`read_only \| read_write`) |
+| `auth_channel` | `'session'` | `'session'` (JWT/dev headers), `'mcp_oauth'`, or `'api_key'` |
+
+### Resolution order (`get_auth_context`)
+
+1. **`Authorization: Bearer …` with `aiorg_mcp_` or `aiorg_pat_` prefix:** `_resolve_aiorg_bearer` hashes the secret and calls `SECURITY DEFINER` resolvers (`resolve_mcp_oauth_grant_by_access_hash`, `resolve_api_key_by_hash`), applies `effective_scope(requested, tenant_policy)`, reloads RBAC membership for `user_id` (falling back to stored `group_slugs` on the grant/key row), and sets `auth_channel` to `mcp_oauth` or `api_key`. Revoked/expired tokens and `disabled` tenant policies fail closed (`401` / `403`).
+2. **Otherwise:** `get_identity_provider().resolve(...)`:
+   - **`AUTH_MODE=dev_bypass` (local only; fail-closed in `APP_ENV=prod`):** Tenant from `X-Tenant-Slug` (default `dogfood`), user from `X-Dev-User-Id`, optional `X-Dev-Group-Slug` override. Ignores non-AIOrg Bearer tokens.
+   - **`AUTH_MODE=auth0` (production):** Verifies Auth0 RS256 JWT via JWKS, resolves `tenants.id` from `org_id`, `sub` → `actor_id`, syncs mapped IdP groups into `rbac_group_members`.
+
+### Read-only token write guard (REST only)
+
+When `token_scope == 'read_only'`, `get_auth_context` rejects mutating HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) on paths under `/v1/*` with `403` — **except** `POST /mcp` (Streamable HTTP JSON-RPC), which remains available for read tools and blocked at the tool layer for `mode = write` tools.
+
+### Tier 2 — MCP OAuth 2.1 + PKCE (`S256`)
+
+Public metadata: `GET /.well-known/oauth-protected-resource` (`resource = {PUBLIC_API_BASE_URL}/mcp`) and `GET /.well-known/oauth-authorization-server` (authorization, token, registration endpoints).
+
+| Step | Behavior |
+|---|---|
+| **Dynamic registration** | `POST /v1/oauth/register` → `mcp_oauth_clients` row; `token_endpoint_auth_method: none` |
+| **Authorization** | `GET /v1/oauth/authorize` **302 redirects** to `{PUBLIC_UI_BASE_URL}/?oauth_authorize=1&…` (consent UI). User approves via `POST /v1/oauth/authorize` (session auth) → one-time `code` stored hashed in `mcp_oauth_codes` (5-minute TTL, PKCE challenge stored). |
+| **Token** | `POST /v1/oauth/token` with `grant_type=authorization_code` (`code`, `client_id`, `redirect_uri`, `code_verifier`) or `refresh_token` (`refresh_token`, optional `client_id`). Returns `access_token` (`aiorg_mcp_…`, 1h), `refresh_token` (`aiorg_mcpr_…`), `scope`, `grant_id`. |
+| **Consent metadata** | `GET /v1/oauth/authorize-info` (session auth) exposes `allowed_scopes` derived from `tenants.mcp_policy` (`disabled` → none; `read_only` → `read_only` only). |
+
+Tenant policy `effective_scope`: `disabled` raises `PermissionError`; `read_only` forces `read_only` regardless of requested scope; `read_write` honors requested `read_only` or `read_write`.
+
+At `/mcp`, if `mcp_policy == 'read_only'` and the grant requested `read_write`, the handler **downgrades** `auth_ctx.token_scope` to `read_only` (write tools still fail at execution). `mcp_policy == 'disabled'` → `403` before JSON-RPC dispatch.
+
+### Tier 2 — Personal API Keys (`aiorg_pat_…`)
+
+Issued per user via `POST /v1/access/api-keys` (plaintext returned once). Stored hashed in `api_keys`; bearer resolution mirrors MCP grants with `api_policy` ceiling. Revocation and org-wide audit mirror MCP grants (`scope=mine|all` query).
+
+### Tenant access policy administration
+
+Tenant admins `PATCH /v1/access/policies` with optional `mcp_policy` and/or `api_policy` (`disabled | read_only | read_write`). Persisted via `update_tenant_access_policies` under RLS.
+
+### CRM & Reports RBAC (collection swimlanes)
+
+REST CRM routes call `crm.require_crm_permission(conn, auth, collection=…, required=view|edit)`, resolving effective node permission on the top-level `Accounts`, `Opportunities`, or `Contacts` collection context (fallback: `sales` swimlane default).
+
+Reports call `reports.require_report_permission`: `pipeline-forecast` and `pricing-insights` require opportunities `view`; `upcoming-renewals` and `account-health` require accounts `view`; `revenue-impact` requires both accounts and opportunities `view`.
+
+### UI redirect target
+
+`PUBLIC_UI_BASE_URL` (default `http://localhost:3000`) is the base for OAuth authorization redirects and the mounted `OAuthConsentDialog` (`oauth_authorize=1` query params).

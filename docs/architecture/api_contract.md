@@ -10,10 +10,16 @@ Authoritative HTTP REST contract for `services/api` (FastAPI on `:8888` locally;
 - **Authenticated Control-Plane Routes (`/v1/*`):** Resolved through `get_auth_context` and executed on Postgres as `app_user` with `SET LOCAL app.current_tenant_id = '<tenant_uuid>'`.
   - **Production (`AUTH_MODE=auth0`):** Expects `Authorization: Bearer <jwt>` (Auth0 RS256 token carrying `org_id` and `sub`).
   - **Local Development (`AUTH_MODE=dev_bypass`, rejected if `APP_ENV=prod`):** Resolves tenant from `X-Tenant-Slug` (default `dogfood`), user from `X-Dev-User-Id` (default `dev-admin`), and optional group override from `X-Dev-Group-Slug`.
+  - **Tier-2 bearer tokens (any `AUTH_MODE`):** `Authorization: Bearer aiorg_mcp_…` (MCP OAuth access token) or `aiorg_pat_…` (Personal API Key). Resolves tenant + `actor_id` via `SECURITY DEFINER` hash lookups; populates `token_scope` and `auth_channel`. See [`auth.md`](./auth.md).
+  - **`read_only` token guard:** Mutating verbs on `/v1/*` return `403` except `POST /mcp` (JSON-RPC write tools still blocked per-tool).
 - **Public / Unauthenticated Routes:**
   - `/healthz`, `/v1/health`
+  - `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server`
+  - `POST /v1/oauth/register`, `GET /v1/oauth/authorize` (redirect to UI consent), `POST /v1/oauth/token`
   - `/v1/embed/sessions` and `/v1/embed/sessions/{session_id}/complete` (authenticated via `embed_key` + CORS `Origin` allowlist + per-IP token bucket)
   - `/v1/webhooks/tavus` (authenticated via HMAC-SHA256 `X-Tavus-Signature`)
+- **Session-authenticated OAuth consent (browser UI):** `GET /v1/oauth/authorize-info`, `POST /v1/oauth/authorize` require the same session/dev headers or JWT as other `/v1/*` routes.
+- **MCP JSON-RPC:** `POST /mcp` requires `Bearer` (`aiorg_mcp_…` or `aiorg_pat_…`). `401` responses include `WWW-Authenticate: Bearer resource_metadata="{PUBLIC_API_BASE_URL}/.well-known/oauth-protected-resource"`; CORS exposes `WWW-Authenticate` and `Mcp-Session-Id` (`services/api/code/app.py`).
 
 ### B. Resource Addressing (No Polymorphic `/v1/nodes` or `/items` Routes)
 Every canvas node is either an **`agent`** (`agents` table) or a **`context`** (`contexts` table):
@@ -110,12 +116,26 @@ Common status codes:
 | **Specialist Embeds** *(Provisional — High Probability of Revision)* | `POST /v1/embed/sessions` | Public (`embed_key`) | Start a live specialist session (e.g. Tavus Inbound SDR / In-App Support) |
 | | `POST /v1/embed/sessions/{session_id}/complete` | Public (`session_id`) | Poll/complete a session and commit its transcript to the output collection |
 | | `POST /v1/webhooks/tavus` | Public (HMAC) | Receive Tavus `application.transcription_ready` webhook |
-| **CRM & Reports** *(Unreviewed)* | `GET/POST /v1/crm/accounts`, `GET/PATCH /v1/crm/accounts/{context_id}` | `view` / `edit` | *(Unreviewed)* Typed CRM Account projections backed by `Accounts` collection child contexts |
-| | `GET/POST /v1/crm/opportunities`, `PATCH /v1/crm/opportunities/{context_id}` | `view` / `edit` | *(Unreviewed)* Typed CRM Opportunity projections backed by `Opportunities` collection child contexts |
-| | `GET/POST /v1/crm/contacts` | `view` / `edit` | *(Unreviewed)* Typed CRM Contact projections |
-| | `POST /v1/crm/links`, `GET /v1/crm/revenue-impact` | `edit` / `view` | *(Unreviewed)* Link operational contexts to CRM entities and compute ARR/pipeline impact |
-| | `POST /v1/crm/salesforce/sync` | Connector Secret | *(Unreviewed)* Batch inbound Salesforce commercial field sync |
-| | `GET /v1/reports/{report_slug}` | `view` | *(Unreviewed)* Deterministic SQL reports (`pipeline-forecast`, `upcoming-renewals`, `revenue-impact`, `account-health`, `pricing-insights`) |
+| **CRM & Reports** | `GET/POST /v1/crm/accounts`, `GET/PATCH /v1/crm/accounts/{context_id}` | CRM accounts `view` / `edit` | Typed projections; RBAC via Accounts collection swimlane |
+| | `GET/POST /v1/crm/opportunities`, `GET/PATCH /v1/crm/opportunities/{context_id}` | CRM opportunities `view` / `edit` | Includes `GET /v1/crm/opportunities/{context_id}` detail |
+| | `GET/POST /v1/crm/contacts` | CRM contacts `view` / `edit` | |
+| | `POST /v1/crm/links`, `GET /v1/crm/revenue-impact` | `edit` / `view` | Entity links + rollups |
+| | `POST /v1/crm/salesforce/sync` | Connector Secret | Batch inbound Salesforce sync |
+| | `GET /v1/reports/pipeline-forecast`, `…/upcoming-renewals`, `…/revenue-impact`, `…/account-health`, `…/pricing-insights` | Report-specific CRM `view` | See `reports.require_report_permission` |
+| **OAuth & Access** | `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server` | Public | MCP OAuth discovery |
+| | `POST /v1/oauth/register` | Public | Dynamic client registration (`201`) |
+| | `GET /v1/oauth/authorize` | Public | `302` → `{PUBLIC_UI_BASE_URL}/?oauth_authorize=1&…` |
+| | `GET /v1/oauth/authorize-info`, `POST /v1/oauth/authorize` | Session | Consent metadata + approval (`POST` issues auth code) |
+| | `POST /v1/oauth/token` | Public | `authorization_code` + `refresh_token` grants (OAuth error JSON) |
+| | `GET/PATCH /v1/access/policies` | Authenticated / Tenant Admin | Tenant `mcp_policy` + `api_policy` ceilings |
+| | `GET/DELETE /v1/access/mcp/grants` | Owner / Admin (`?scope=mine|all`) | MCP OAuth grant audit + revoke |
+| | `GET/POST/DELETE /v1/access/api-keys` | Owner / Admin (`?scope=mine|all`) | Personal API Keys (`POST` `201`, returns one-time `token`) |
+| **MCP (JSON-RPC 2.0)** | `POST /mcp` | Bearer (`mcp`/`pat`) | `initialize`, `ping`, `tools/list`, `tools/call` — see §3.8 |
+| | `GET /mcp` | — | `405` (`Allow: POST, DELETE`) |
+| | `DELETE /mcp` | — | `204` (stateless; no session teardown) |
+| **In-app Chat** | `GET/POST /v1/chat/threads`, `GET/DELETE /v1/chat/threads/{thread_id}` | Session | Per-user threads |
+| | `POST /v1/chat/threads/{thread_id}/messages` | Session | SSE (`stream=true`) or JSON (`stream=false`) |
+| | `POST /v1/chat/threads/{thread_id}/confirm-draft` | Session | SME `force` / `cancel` on assistant `ui_cards` |
 | **Usage & Billing** *(Unreviewed)* | `GET /v1/usage/summary` | Tenant Admin / `view` | *(Unreviewed)* Aggregate `usage_events` by provider, `meter_kind`, and `variant_key` |
 
 ---
@@ -129,6 +149,7 @@ Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and 
 - **Permission-scoped node payload:** When a caller's `effective_permission` on a node is `minimum`, the node entry returns only canvas card identity (`id`, `node_type`, `kind`, `title`, `department`, `is_enabled`, `effective_permission: "minimum"`, `x`, `y`), omitting internal operational fields (`description`, `subtitle`, `path`, `status`, `handler_ref`, `connector_type`, `schema_ref`, `open_flag_count`).
 - **Non-`minimum` context nodes** include canonical `path` (for wizard recommended-path matching and wiring).
 - **Non-`minimum` `python_connector` agent nodes** include resolved `connector_type` (for Connection Secrets dropdown filtering in the drawer/wizard).
+- **Live agent `status`:** Derived from `is_enabled` and `agent_runs`: `'off'` when `is_enabled = false`; otherwise `'running'` if any run is active, else the latest run's mapped status (`skipped_noop -> skipped`, `blocked_upstream -> blocked`, `pending`/`succeeded`/`failed` as-is), falling back to `config.canvas_status` (coercing stale static `'running'` to `'succeeded'`).
 
 **Response `200 OK`:**
 ```json
@@ -298,10 +319,13 @@ Returns the unified 5-tab drawer payload for an agent, connector, or specialist 
         "id": "01a25df0-...",
         "status": "succeeded",
         "trigger_reason": "commit",
+        "attempt_count": 1,
         "model": "claude-sonnet-4-6",
         "input_tokens": 1840,
         "output_tokens": 620,
         "cost_usd": "0.014820",
+        "status_message": "Updated Competitive Intelligence with Q4 positioning.",
+        "error_message": null,
         "langfuse_trace_id": "lf_trace_...",
         "nodelet_count": 1,
         "completed_nodelet_count": 1,
@@ -370,6 +394,8 @@ Returns the unified 5-tab drawer payload for an agent, connector, or specialist 
 
 #### `PATCH /v1/agents/{agent_id}`
 Updates the agent's shared node spine. Updating `is_enabled` requires `effective_permission == admin`; updating `name`, `description`, or `department` requires `effective_permission >= edit`.
+
+Setting `is_enabled: false` also cancels any `pending` or `running` `agent_runs` on the agent (`status = 'skipped_noop'`, `error_message = 'Stopped (node disabled)'`, `finished_at = now()`), and cooperative executor checks prevent stopped runs from committing outputs.
 
 Returns `400 Bad Request` (`NodeValidationError`) when the caller sets `is_enabled: true` on an agent whose active `agent_version` has `executor_kind = 'python_connector'` and `connection_id IS NULL` (connector must bind a Connection Secret before enabling).
 
@@ -987,7 +1013,7 @@ Dev-only (`AUTH_MODE=dev_bypass`). Idempotently creates or updates the `dogfood`
 { "reset": true }
 ```
 
-When `reset` is `true`, clears and re-seeds dogfood data (including reactive starter `llm` agents and recomputed `agent_dependencies`) before applying the standard idempotent seed pass.
+When `reset` is `true`, clears and re-seeds dogfood data (including reactive starter `llm` agents and recomputed `agent_dependencies`) before applying the standard idempotent seed pass. On normal refreshes (`reset` omitted or `false`), existing `is_enabled` toggles, cleared document content, and sample CRM/issue records are preserved so UI reloads do not clobber operator dogfood state.
 
 **Response `200 OK`:** Seed summary payload (tenant id/slug and created/updated counts).
 
@@ -1117,4 +1143,170 @@ Deletes the connection and its vault entry. Returns `409 Conflict` if any agent 
 ### 3.7 Specialist Embeds & Webhooks (`/v1/embed/*`, `/v1/webhooks/*`) *(Provisional — High Probability of Revision)*
 
 > **Note:** The current embed/webhook contract is shaped around external WebRTC rooms (`specialist.tavus_sdr`). Expect this surface to be revised as non-Tavus interactive specialists (e.g. in-app text chat, voice-only interviewers) are introduced — specifically to accept caller/visitor context on session start (`account_domain`, `user_email`, `page_url`), support turn-by-turn message exchange (`POST /v1/embed/sessions/{session_id}/messages`), and generalize provider webhooks to `/v1/webhooks/{provider}`.
+
+---
+
+### 3.8 OAuth, Access Policies & MCP (`/.well-known/*`, `/v1/oauth/*`, `/v1/access/*`, `POST /mcp`)
+
+Environment bases: `PUBLIC_API_BASE_URL` (default `http://localhost:8888`), `PUBLIC_UI_BASE_URL` (default `http://localhost:3000`).
+
+#### Discovery
+
+**`GET /.well-known/oauth-protected-resource`** — `200`
+```json
+{
+  "resource": "http://localhost:8888/mcp",
+  "authorization_servers": ["http://localhost:8888"],
+  "scopes_supported": ["read_only", "read_write"],
+  "bearer_methods_supported": ["header"]
+}
+```
+
+**`GET /.well-known/oauth-authorization-server`** — `200` with `issuer`, `authorization_endpoint` (`/v1/oauth/authorize`), `token_endpoint`, `registration_endpoint`, `response_types_supported: ["code"]`, `grant_types_supported: ["authorization_code", "refresh_token"]`, `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`.
+
+#### OAuth client & token exchange
+
+**`POST /v1/oauth/register`** — body `{ "client_name": string, "redirect_uris": string[] }`. **`201`** `{ client_id, client_name, redirect_uris, token_endpoint_auth_method, grant_types, response_types, created_at }`. **`400`** validation errors.
+
+**`GET /v1/oauth/authorize`** — query `client_id`, `redirect_uri`, `response_type=code`, `code_challenge`, `code_challenge_method=S256`, `scope` (`read_only|read_write`), optional `state`. **`302`** to UI consent URL with mirrored query params.
+
+**`GET /v1/oauth/authorize-info`** — session auth; query `client_id`, optional `redirect_uri`. **`200`** `{ client_id, client_name, redirect_uris, mcp_policy, actor_id, tenant_slug, is_admin, allowed_scopes[] }`. **`404`** unknown client; **`400`** redirect mismatch.
+
+**`POST /v1/oauth/authorize`** — session auth; body:
+```json
+{
+  "client_id": "mcp_client_…",
+  "redirect_uri": "cursor://…",
+  "code_challenge": "…",
+  "code_challenge_method": "S256",
+  "scope": "read_write",
+  "state": "optional",
+  "approved": true
+}
+```
+If `approved: false` → **`200`** `{ approved: false, redirect_url }` with `error=access_denied`. If approved → **`200`** `{ approved: true, code, scope, redirect_url, expires_in: 300 }`. **`400`** / **`403`** on policy or validation failures.
+
+**`POST /v1/oauth/token`** — `application/json` or `application/x-www-form-urlencoded`. OAuth error envelope `{ error, detail?, error_description? }` with appropriate status.
+
+| `grant_type` | Required fields | Success `200` |
+|---|---|---|
+| `authorization_code` | `code`, `client_id`, `redirect_uri`, `code_verifier` | `{ access_token, token_type: "Bearer", expires_in: 3600, refresh_token, scope, grant_id }` |
+| `refresh_token` | `refresh_token`; optional `client_id` | Same shape (rotates both tokens) |
+
+#### Tenant access policies & tokens
+
+**`GET /v1/access/policies`** — **`200`** `{ mcp_policy, api_policy, is_admin }`.
+
+**`PATCH /v1/access/policies`** — body `{ mcp_policy?, api_policy? }` (`disabled|read_only|read_write`). Tenant admin only. **`200`** updated policies. **`403`** non-admin.
+
+**`GET /v1/access/mcp/grants?scope=mine|all`** — **`200`** `{ grants: [...], mcp_policy }`. `scope=all` requires tenant admin. Grant objects include `id`, `client_id`, `client_name`, `user_id`, `group_slugs`, `scope`, `masked_hint`, `last_used_at`, `expires_at`, `revoked_at`, `created_at`, `is_active`.
+
+**`DELETE /v1/access/mcp/grants/{grant_id}`** — owner or admin. **`200`** updated grant; **`404`** / **`403`**.
+
+**`GET /v1/access/api-keys?scope=mine|all`** — **`200`** `{ api_keys: [...], api_policy }`.
+
+**`POST /v1/access/api-keys`** — body `{ name, scope?: "read_only", expires_in_days?: number }`. **`201`** key row plus one-time `token` field. **`403`** when `api_policy=disabled`.
+
+**`DELETE /v1/access/api-keys/{key_id}`** — same ownership rules as grants.
+
+#### `POST /mcp` — Streamable HTTP JSON-RPC 2.0
+
+Single JSON object per request. Authenticated `Bearer` required unless returning **`401`** JSON `{ error: "unauthorized", detail }` + `WWW-Authenticate` header.
+
+| Method | Result |
+|---|---|
+| `initialize` | `protocolVersion: "2025-03-26"`, `capabilities.tools.listChanged: false`, `serverInfo: { name: "aiorg-mcp", version: "0.1.0" }` |
+| `notifications/initialized` | **`202`** empty body when `id` omitted; else empty result |
+| `ping` | `{}` |
+| `tools/list` | `{ tools: [{ name, description, inputSchema }] }` — omits `mode=write` tools when `token_scope=read_only` |
+| `tools/call` | Params `{ name, arguments? }`. Success wraps tool JSON in `content: [{ type: "text", text }]`, `structuredContent`, `isError: false`. Domain failures (`LookupError`/`ValueError`) return `isError: true` with structured `{ error }`. Unknown tool → JSON-RPC `-32601`. Permission → HTTP **`403`** JSON-RPC `-32003`. Parse errors → **`-32700`** with HTTP `400` where applicable. |
+
+**12-tool catalog** (`aiorg/mcp_tools.py`):
+
+| Name | Mode |
+|---|---|
+| `get_org_graph` | read |
+| `search_contexts` | read |
+| `get_context` | read |
+| `get_agent` | read |
+| `query_crm` | read |
+| `get_report` | read |
+| `mutate_context` | write |
+| `mutate_agent` | write |
+| `mutate_crm` | write |
+| `manage_flags` | write |
+| `manage_access` | write |
+| `manage_secrets` | write |
+
+**SME assessment** (`mutate_context`, `mutate_agent`): when anti-practice heuristics yield `assessment` of `worried` or `terrified` and `arguments.force` is not `true`, the tool returns (without mutating):
+```json
+{
+  "applied": false,
+  "force_required": true,
+  "assessment": "worried",
+  "advice": "…",
+  "matched_templates": [],
+  "draft": { "tool": "mutate_agent", "arguments": { } }
+}
+```
+Levels rank `neutral < good < solid < worried < terrified`. Successful applies return `applied: true` with `result` and echo `assessment` / `advice` / `matched_templates`.
+
+---
+
+### 3.9 In-app Chat (`/v1/chat/*`)
+
+Session-authenticated; threads are private per `auth.actor_id` within the tenant.
+
+#### Thread CRUD
+
+**`GET /v1/chat/threads?limit=50`** — `limit` 1–100. **`200`** `{ threads: [...] }` with saturation fields `saturation_pct`, `recommend_new_chat`.
+
+**`POST /v1/chat/threads`** — **`201`** body optional `{ title?, model?, parent_thread_id? }`.
+
+**`GET /v1/chat/threads/{thread_id}`** — **`200`** thread + `messages[]`. **`404`** if not owned.
+
+**`DELETE /v1/chat/threads/{thread_id}`** — **`200`** `{ deleted: true, id }`.
+
+#### `POST /v1/chat/threads/{thread_id}/messages`
+
+Body:
+```json
+{
+  "message": "…",
+  "model": null,
+  "stream": true,
+  "ui_context": { "active_view": "map", "selected_node_id": null },
+  "referenced_thread_ids": [],
+  "deterministic": false,
+  "simulate_saturation": false
+}
+```
+
+Optional header `X-Chat-Deterministic: 1` (non-prod only) forces `LocalDeterministicProvider`.
+
+**Streaming (`stream: true`, default):** `Content-Type: text/event-stream`; each line `data: <json>\n\n`. Event `type` values:
+
+| `type` | Payload |
+|---|---|
+| `thinking_delta` | `{ text }` |
+| `tool_call_start` | tool metadata |
+| `tool_call_result` | tool output summary |
+| `ui_card` | `{ card }` interactive assistant card |
+| `text_delta` | `{ text }` |
+| `ui_effects` | `{ effects }` cache-invalidation hints for UI |
+| `usage_snapshot` | `{ usage }` turn metering |
+| `done` | `{ message, thread }` persisted assistant row |
+| `error` | `{ detail }` terminal failure |
+
+**Non-streaming (`stream: false`):** **`200`** `{ message, thread, events, ui_effects, usage }`.
+
+#### `POST /v1/chat/threads/{thread_id}/confirm-draft`
+
+Body `{ message_id, card_id, decision: "force" | "cancel" }`. **`200`** applies or dismisses an SME-blocked draft card from the assistant message. **`400`** / **`403`** / **`404`** on invalid card or ownership.
+
+---
+
+### 3.10 CRM opportunity detail (`GET /v1/crm/opportunities/{context_id}`)
+
+**`GET /v1/crm/opportunities/{context_id}`** — requires CRM opportunities collection `view`. **`200`** opportunity detail projection from `crm.get_opportunity_detail`. **`403`** insufficient RBAC; **`404`** not found.
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 from aiorg import db
 
@@ -22,6 +22,8 @@ class AuthContext:
     group_slugs: tuple[str, ...] = ()
     is_admin: bool = True
     can_manage_secrets: bool = True
+    token_scope: str = "read_write"
+    auth_channel: str = "session"
 
 
 class IdentityProvider(Protocol):
@@ -231,15 +233,110 @@ class Auth0IdentityProvider:
         )
 
 
+def _dev_admin_bearer_groups(
+    conn: Any,
+    *,
+    tenant_id: UUID,
+) -> tuple[tuple[UUID, ...], tuple[str, ...], bool, bool]:
+    if _rbac_groups_empty(conn, tenant_id=tenant_id):
+        return (), (), True, True
+    admin_rows = _admins_group_rows(conn, tenant_id=tenant_id)
+    if admin_rows:
+        group_ids, group_slugs = _rows_to_groups(admin_rows)
+        is_admin, can_manage_secrets = _permissions_from_group_rows(admin_rows)
+        return group_ids, group_slugs, is_admin, can_manage_secrets
+    return (), (), True, True
+
+
+def _resolve_aiorg_bearer(authorization: str | None) -> AuthContext | None:
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    raw_token = authorization[7:].strip()
+    if not (
+        raw_token.startswith("aiorg_mcp_")
+        or raw_token.startswith("aiorg_pat_")
+    ):
+        return None
+
+    from aiorg import access_tokens
+
+    info = access_tokens.resolve_bearer_token(raw_token)
+    if info is None:
+        return None
+
+    tenant_id = info["tenant_id"]
+    user_id = info["user_id"]
+
+    group_ids: tuple[UUID, ...] = ()
+    group_slugs: tuple[str, ...] = ()
+    is_admin = False
+    can_manage_secrets = False
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        rows = _membership_group_rows(conn, tenant_id=tenant_id, user_id=user_id)
+        if not rows and info["group_slugs"]:
+            slug_list = list(info["group_slugs"])
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select id, slug, is_tenant_admin, can_manage_secrets
+                    from rbac_groups
+                    where tenant_id = %s and slug = any(%s)
+                    order by slug
+                    """,
+                    (tenant_id, slug_list),
+                )
+                rows = cur.fetchall()
+        if rows:
+            group_ids, group_slugs = _rows_to_groups(rows)
+            is_admin, can_manage_secrets = _permissions_from_group_rows(rows)
+        elif user_id == "dev-admin":
+            group_ids, group_slugs, is_admin, can_manage_secrets = _dev_admin_bearer_groups(
+                conn,
+                tenant_id=tenant_id,
+            )
+
+    return AuthContext(
+        tenant_id=tenant_id,
+        actor_id=user_id,
+        tenant_slug=info["tenant_slug"],
+        mode=info["channel"],
+        group_ids=group_ids,
+        group_slugs=group_slugs,
+        is_admin=is_admin,
+        can_manage_secrets=can_manage_secrets,
+        token_scope=info["token_scope"],
+        auth_channel=info["channel"],
+    )
+
+
 def get_auth_context(
+    request: Request,
     x_tenant_slug: str | None = Header(default=None, alias="X-Tenant-Slug"),
     x_dev_user_id: str | None = Header(default=None, alias="X-Dev-User-Id"),
     x_dev_group_slug: str | None = Header(default=None, alias="X-Dev-Group-Slug"),
     authorization: str | None = Header(default=None),
 ) -> AuthContext:
-    return get_identity_provider().resolve(
-        tenant_slug=x_tenant_slug,
-        authorization=authorization,
-        dev_user_id=x_dev_user_id,
-        dev_group_slug=x_dev_group_slug,
-    )
+    auth = _resolve_aiorg_bearer(authorization)
+    if auth is None:
+        auth = get_identity_provider().resolve(
+            tenant_slug=x_tenant_slug,
+            authorization=authorization,
+            dev_user_id=x_dev_user_id,
+            dev_group_slug=x_dev_group_slug,
+        )
+
+    if auth.token_scope == "read_only" and request.method.upper() in {
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+    }:
+        path = request.url.path
+        if path != "/mcp" and not path.startswith("/mcp/"):
+            raise HTTPException(
+                status_code=403,
+                detail="Token scope is read_only; mutating REST requests are not permitted",
+            )
+
+    return auth

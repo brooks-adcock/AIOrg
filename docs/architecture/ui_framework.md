@@ -51,9 +51,15 @@ map it under `@theme inline`), not a literal in a component.
   `contexts.node_kind` / `executor_kind` (specialist agents use
   `agent-specialist` and label "Specialist Agent"). Use via `NODE_KIND_CLASS` in
   `src/lib/graph-types.ts`.
-- **Domain — run statuses:** `--status-pending|running|succeeded|skipped|failed|blocked`.
-  Mirror `agent_runs.status`. Use via `STATUS_DOT` / `StatusBadge`.
-- **Canvas:** `--canvas`, `--canvas-grid` for the graph surface.
+- **Domain — run statuses:** `--status-pending|running|succeeded|skipped|failed|blocked|off`.
+  Mirror `agent_runs.status` plus unified `'off'` when `is_enabled === false`.
+  Use via `STATUS_DOT` / `StatusBadge` and `STATUS_HIGHLIGHT_CLASS` in
+  `src/lib/graph-types.ts`.
+- **Canvas & swimlanes:** `--canvas`, `--canvas-grid` for the graph surface, and
+  `--lane-band-a`, `--lane-band-b`, `--lane-border` for department swimlanes.
+- **Chat sidebar width:** `--chat-sidebar-width: 24rem` in `:root` / `.dark` —
+  fixed width for the docked right rail (`ChatSidebar`) and for offsetting
+  overlays (`NodeDrawer` uses `right-[var(--chat-sidebar-width)]` when chat is open).
 - **Charts:** `--chart-1..5` (follow the `dataviz` skill when building charts).
 
 Keep these token sets in sync with the data model
@@ -73,24 +79,76 @@ Keep these token sets in sync with the data model
 
 ## Canonical patterns (copy these)
 
-- **App layout:** `src/components/app-shell.tsx` — top bar + left rail + `<main>`.
+- **App layout:** `src/components/app-shell.tsx` — top bar + left rail (`Operational Map`, `Connection Secrets` [gated by `can_manage_secrets`], `Red Flags`, `Accounts & Prospects`, `Reports`, divider, `Users & Access` [visible to all users; role-scoped inside by `is_admin`], `Usage & Billing`) + `<main>` + optional `rightSidebar` slot. Header **Chat** toggle (`data-testid="chat-toggle-btn"`, `⌘J` kbd hint) calls `onToggleChat`; when open, `App.tsx` passes `<ChatSidebar open … />` as `rightSidebar` so chat docks beside the work area without covering the left nav. (`ThemeToggle` in `src/components/theme-toggle.tsx` and the `next-themes` provider remain intact, though the icon is currently omitted from the top header.)
+- **Chat sidebar:** `src/components/chat/chat-sidebar.tsx` — full-height column `w-[var(--chat-sidebar-width)]`, `border-l`, `bg-sidebar`; returns `null` when `open={false}`. Streams `POST /v1/chat/threads/{id}/messages` SSE events, renders auto-collapsing `ThinkingDisclosure` (provider reasoning steps, intermediate tool-loop narration, and tool badges with `summary` text), thread history dropdown, `@` referenced-thread picker, ≥ 80% context saturation warning with `Start New Chat` carryover, and inline `QuickActionCard` items (`sme_draft_review` wired to `confirm-draft`, `entity_link` with **Open in Drawer**), and applies `ui_effects` from the assistant (graph/CRM/nav invalidation). Sends `ui_context` (`active_view`, selected node id/type) on each turn.
 - **Graph canvas:** `src/components/graph/org-graph.tsx` — `ReactFlow` with
-  `Background`/`Controls`/`MiniMap`, token-colored edges with `ArrowClosed`
-  markers, `fitView`. Because each node exposes a single source/target handle,
-  `org-graph` assigns every edge a per-side slot (grouping by shared source and
-  shared target, ordered by the opposite end's height) so connectors fan out
-  along a node's side instead of stacking on one point; the slot is recomputed
-  from live positions, so it holds during manual dragging.
+  department swimlanes (`department-lanes.tsx`), custom four-phase auto-layout
+  (`layout-graph.ts`), `Background`/`Controls`/`MiniMap`, token-colored edges
+  with `ArrowClosed` markers, and `fitView`. Accepts `focusNodeRequest` (`{ id, nonce }`)
+  from `App.tsx` so clicking **Open in Drawer** from chat switches to `Operational Map`,
+  selects the node, and smoothly pans via `setCenter` offset rightward by
+  `drawerEl.offsetWidth / (2 * targetZoom)` so the node centers in the visible strip
+  to the left of `NodeDrawer` (measuring `offsetWidth` rather than animated `left`).
+  Right-clicking the canvas opens the
+  context menu (New node at click position, auto-layout, route reset). An
+  upper-left **Display Mode** dropdown (`aiorg:graph-display-mode` in
+  `sessionStorage`) switches between `Color by Node Type` (construction) and
+  `Color by Status` (monitoring — Off/On/Active card and outbound-edge
+  treatments, polling `GET /v1/graph` every 2s). Because each node exposes a
+  single source/target handle, `org-graph` assigns every edge a per-side slot
+  (grouping by shared source and shared target, ordered by the opposite end's
+  height) so connectors fan out along a node's side instead of stacking on one
+  point; the slot is recomputed from live positions, so it holds during manual
+  dragging.
 - **Custom edge:** `src/components/graph/routed-step-edge.tsx` — orthogonal
   rounded step router with draggable segments; offsets its endpoints by the slot
-  above (`slotOffset`) to render the fan-out.
+  above (`slotOffset`) to render the fan-out, honors `prefers-reduced-motion`
+  for animated edges, and reflects Display Mode status strokes.
 - **Custom node:** `src/components/graph/graph-node.tsx` — one registered
-  `nodeType`, color accent from `NODE_KIND_CLASS`, left target + right source
-  handles, optional `StatusBadge`. Copy this shape for new node types.
+  `nodeType`, color accent from `NODE_KIND_CLASS` (Node Type mode) or
+  `STATUS_HIGHLIGHT_CLASS` (Status mode), left target + right source handles,
+  top header bar with icon + `NODE_KIND_LABEL`, and a wrapping bottom pill row
+  for red flags, collection mode, structured/restricted badges, and consolidated
+  `StatusBadge` (including `'off'`). Copy this shape for new node types.
 - **Status pill:** `src/components/graph/status-badge.tsx`.
+- **Node drawer:** `src/components/graph/node-drawer.tsx` — unified right-hand
+  `Sheet` with pinned header (`name`, `description`, `type`, `on/off` toggle)
+  and five shared top tabs (`Configure | Status | Connections | Flags | Access`),
+  including `Run now` / `Stop` actions, live `status_message` / `error_message` /
+  `attempt_count`, and unbound-connector warnings. **`modal={false}`** and
+  **`showOverlay={false}`** so the canvas stays interactive; `className` pins
+  `top-14` / `h-[calc(100dvh-3.5rem)]` under the app header. When
+  `chatOpen`, shifts with `right-[var(--chat-sidebar-width)]`. Outside-click
+  handlers ignore `header` and `[data-testid="chat-sidebar"]` (and prevent
+  dismiss while chat is open) so toggling chat does not close the drawer.
+- **Context expand modal:** `src/components/graph/context-expand-dialog.tsx` —
+  near-full-viewport `Dialog` (~90vw × 88vh) for `document`/`guidance` and
+  `collection` (left item navigator + full-height scrolling markdown editor/view).
+- **Node Creation Wizard:** `src/components/graph/node-wizard-dialog.tsx` —
+  3-section multi-step wizard (`Agent`, `Context`, `Connector`) backed by
+  `src/lib/connector-catalog.ts` (8 providers), top-left Back button, and
+  trailing dashed Blank tile.
+- **Admin & domain views:** `src/components/secrets/connection-secrets-view.tsx`
+  (`Connection Secrets`), `src/components/access/users-access-view.tsx`
+  (`Users & Access`), `src/components/crm/accounts-view.tsx`, and
+  `src/components/reports/reports-view.tsx`.
+- **Users & Access (3-tab):** `users-access-view.tsx` — shadcn `Tabs`:
+  **Groups & Permissions** (admin group CRUD + swimlane matrix; non-admin
+  identity/`MyAccessCard`), **MCP Access** (server URL card, tenant `mcp_policy`,
+  grant revoke lists), **API & Docs** (tenant `api_policy`, Personal API Keys,
+  admin org-wide audit, **Interactive OpenAPI explorer** — collapsible route
+  list from `GET {VITE_API_BASE_URL}/openapi.json` with filter + optional
+  in-browser GET try; links to Swagger UI and raw JSON).
+- **MCP OAuth consent:** `src/components/access/oauth-consent-dialog.tsx` —
+  mounted once in `App.tsx`. When `?oauth_authorize=1` is present, opens a shadcn
+  `Dialog`, loads `GET /v1/oauth/authorize-info`, lets the user pick an allowed
+  scope, and `POST /v1/oauth/authorize` (then redirects to `redirect_url` unless
+  `no_redirect=1`). Clears OAuth query params via `history.replaceState` after
+  completion.
 
 ## Verify before claiming done
 
 `npm run lint` (oxlint + token lint) and `npm run build` (tsgo + vite) must both
-pass. For UI changes, also check the flow in the browser, including empty/error
-states, per the `design` skill.
+pass. Playwright E2E suites live in `services/ui/code/e2e/` (`node-wizard.spec.ts`,
+`highlighting.spec.ts`, `mcp-and-chat.spec.ts`). For UI changes, also check the flow in the browser,
+including empty/error states, per the `design` skill.

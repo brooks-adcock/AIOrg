@@ -74,6 +74,8 @@ export type NodeDrawerProps = {
   selectedNode: SelectedGraphNode | null
   onExpandContext: (contextId: string) => void
   onSelectNodeById?: (node: SelectedGraphNode) => void
+  chatOpen?: boolean
+  refreshNonce?: number
 }
 
 type EffectivePermission = PermissionLevel
@@ -306,6 +308,8 @@ export function NodeDrawer({
   selectedNode,
   onExpandContext,
   onSelectNodeById,
+  chatOpen = false,
+  refreshNonce = 0,
 }: NodeDrawerProps) {
   const queryClient = useQueryClient()
   const [mainTab, setMainTab] = useState('configure')
@@ -451,6 +455,11 @@ export function NodeDrawer({
     setMainTab('configure')
     void reloadDetail()
   }, [open, selectedNode, reloadDetail])
+
+  useEffect(() => {
+    if (!open || !selectedNode || refreshNonce === 0) return
+    void reloadDetail()
+  }, [refreshNonce, open, selectedNode, reloadDetail])
 
   useEffect(() => {
     if (!open || !detail || detail.node_type !== 'agent' || detail.configure.executor_kind !== 'llm') {
@@ -910,9 +919,29 @@ export function NodeDrawer({
       ? detail.collection_mode
       : null
 
+  const preserveOnOutsideEvent = (e: Event) => {
+    if (chatOpen) {
+      e.preventDefault()
+      return
+    }
+    const target = e.target
+    if (target instanceof Element && target.closest('header, [data-testid="chat-sidebar"]')) {
+      e.preventDefault()
+    }
+  }
+
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
+    <Sheet open={open} onOpenChange={onOpenChange} modal={false}>
+      <SheetContent
+        data-testid="node-drawer-content"
+        showOverlay={false}
+        onInteractOutside={preserveOnOutsideEvent}
+        onPointerDownOutside={preserveOnOutsideEvent}
+        className={cn(
+          'top-14 flex h-[calc(100dvh-3.5rem)] w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-xl',
+          chatOpen && 'right-[var(--chat-sidebar-width)]',
+        )}
+      >
         <SheetHeader className="sr-only">
           <SheetTitle>{selectedNode?.title ?? 'Node'}</SheetTitle>
           <SheetDescription>Configure and inspect the selected graph node.</SheetDescription>
