@@ -217,6 +217,10 @@ export default function App() {
               open={expandOpen}
               onOpenChange={setExpandOpen}
               contextId={expandContextId}
+              onSaved={() => {
+                void queryClient.invalidateQueries({ queryKey: ['graph'] })
+                setDrawerRefreshNonce((n) => n + 1)
+              }}
             />
           </>
         )
