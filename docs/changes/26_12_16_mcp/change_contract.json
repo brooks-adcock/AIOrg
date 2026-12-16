@@ -45,6 +45,7 @@
       "services/ui/code/src/components/access/users-access-view.tsx",
       "services/ui/code/src/components/ui/sheet.tsx",
       "services/ui/code/src/components/graph/node-drawer.tsx",
+      "services/ui/code/src/components/graph/org-graph.tsx",
       "scripts/AGENTS.md",
       "docs/prd/mcp.md",
       "docs/prd/prd.md",

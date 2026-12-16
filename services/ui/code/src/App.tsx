@@ -50,6 +50,9 @@ export default function App() {
   const [activeView, setActiveView] = useState<AppView>('map')
   const [chatOpen, setChatOpen] = useState(false)
   const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0)
+  const [focusNodeRequest, setFocusNodeRequest] = useState<{ id: string; nonce: number } | null>(
+    null,
+  )
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [selectedNode, setSelectedNode] = useState<SelectedGraphNode | null>(null)
   const [expandOpen, setExpandOpen] = useState(false)
@@ -135,6 +138,7 @@ export default function App() {
       title: node.title || 'Node',
     })
     setDrawerOpen(true)
+    setFocusNodeRequest((prev) => ({ id: node.id, nonce: (prev?.nonce ?? 0) + 1 }))
   }
 
   function onSelectNode(node: GraphFlowNode) {
@@ -157,7 +161,11 @@ export default function App() {
       case 'map':
         return (
           <>
-            <OrgGraph onSelectNode={onSelectNode} onNodeCreated={onNodeCreated} />
+            <OrgGraph
+              onSelectNode={onSelectNode}
+              onNodeCreated={onNodeCreated}
+              focusNodeRequest={focusNodeRequest}
+            />
             <NodeDrawer
               open={drawerOpen}
               onOpenChange={setDrawerOpen}

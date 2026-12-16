@@ -1,22 +1,21 @@
 # Notes — `26_12_16_mcp`
 
 ## What's done
-- Initialized branch `26_12_16_mcp` and `docs/changes/26_12_16_mcp/`.
-- Distilled `./docs` and `services/api/code/` into `distillation.md`.
-- Locked in all 7 core architectural and UX decisions in `decision_log.md`:
-  1. **In-Process Shared-Domain MCP in `services/api` (`/mcp`):** Stateless Streamable HTTP calling `aiorg/*.py` directly; shared with in-app chatbot.
-  2. **12-Tool Composable Catalog:**
-     - Read/Query (6): `get_org_graph`, `search_contexts`, `get_context`, `get_agent`, `query_crm`, `get_report`
-     - Write/Governance (6): `mutate_context`, `mutate_agent`, `mutate_crm`, `manage_flags`, `manage_access`, `manage_secrets`
-  3. **Template-Backed SME Guidance & Anti-Practice Gate:** `mutate_agent` and `mutate_context` consult `node_templates` and SME rules, returning `advice: str` and `assessment: "solid" | "good" | "neutral" | "worried" | "terrified"`, holding `"worried"`/`"terrified"` changes as drafts unless `force: true`.
-  4. **UI-Coupled Chat Choreography (Base Design):** Chat requests include current user UI state (`activeView`, selected `nodeId`); responses return tool mutation metadata + entity references to invalidate TanStack Query caches in the current browser session and deep-link to nodes/drawers/views.
-  5. **Persistent Docked Right Sidebar in `AppShell`:** Collapsible right-hand flex column in `AppShell` (header toggle + `⌘J`) across all views; `NodeDrawer` sits immediately to the left of the chat column when both are open so neither covers the other.
-  6. **Shadcn-Native Typed-Block Chat Stream:** Built directly on `shadcn/ui` + design tokens with typed backend stream events, ephemeral auto-collapsing thinking/tool disclosures, persisted `chat_threads`/`chat_messages` with `@`-historical-chat references, live context-window saturation meter + "start new chat" prompt, `usage_events` token billing, and inline quick-action `ui_cards`.
-  7. **Tier 2 OAuth 2.1 + PKCE Auto-Discovery & 3-Tab `Users & Access` Surface (`Groups & Permissions` | `MCP Access` | `API & Docs`):**
-     - `/.well-known/oauth-protected-resource` + `/.well-known/oauth-authorization-server` + dynamic client registration + PKCE flow for MCP.
-     - `Users & Access` in the left rail is visible to all users (role-scoped by `is_admin`) with three tabs: `Groups & Permissions`, `MCP Access`, and `API & Docs`.
-- Wrote `approach.md`, `plan.md` (6 phases, 13 discrete steps strictly separating `Impl Delegee` and spec-driven `Test Delegee` tasks), `testing_plan.md`, and synced `change_contract.json` (`acceptance_checks`, `invariants`, and `touch_list`).
-- Plan review tightened Step 1A (`services/db/Dockerfile.dev`, `PUBLIC_UI_BASE_URL`, `GET /v1/oauth/authorize` redirect, `refresh_token`, REST `read_only` write-blocking, CORS `WWW-Authenticate`), split Phase 3 into Step 3A (`aiorg/llm.py` multi-provider tool-calling) → Step 3B (chat backend + deterministic `confirm-draft`), and updated Phase 4–6 (`sheet.tsx` non-modal `NodeDrawer` coexistence, live `NodeDrawer` refresh, zero-dependency OpenAPI explorer & markdown, and Playwright non-admin/saturation verification).
+- **Phases 1–6 built, documented, and verified** (`dab323c`):
+  - Migration `010_mcp_api_access_and_chat.sql` (applied cleanly to `aiorg-db-1`), Tier 2 OAuth 2.1 + PKCE (`S256`, `authorization_code` + `refresh_token`), Personal API Keys (`aiorg_pat_...`), 3-way tenant `mcp_policy`/`api_policy`, and `read_only` REST write-blocking on `/v1/*`.
+  - Shared 12-tool MCP catalog (`aiorg/mcp_tools.py`) with template-backed 5-tier SME advisor gate (`solid`..`terrified`, draft hold unless `force: true`), CRM/reports 4-level RBAC + `GET /v1/crm/opportunities/{context_id}`, and stateless Streamable HTTP `POST /mcp`.
+  - Multi-provider tool-calling + `context_window_tokens` in `aiorg/llm.py` and persisted `/v1/chat/*` threads, SSE streaming, `@`-referenced thread injection, context saturation tracking, deterministic `confirm-draft`, and `usage_events` billing (`mcp_tool`, `chat_turn`).
+  - Role-scoped 3-tab `Users & Access` (`Groups & Permissions`, `MCP Access`, `API & Docs` with native shadcn OpenAPI explorer), `OAuthConsentDialog`, docked right-sidebar `ChatSidebar` (`⌘J`) beside non-modal `NodeDrawer` (`top-14`), and `<ThemeToggle />` removed from header (`app-shell.tsx`).
+  - Synced `docs/prd/{mcp,prd}.md`, `docs/architecture/{api_contract,auth,data_architecture,ui_framework}.md`, and `docs/decisions.md`.
+- **Post-build UX polish:**
+  - Enabled provider thinking (`thinking` on Anthropic/Bedrock with multi-turn signature replay, `thinkingConfig.includeThoughts` on Gemini 2.5), captured intermediate tool-loop preamble narration in `thinking_steps`, and rendered tool summaries in `ThinkingDisclosure` (`d3ab12d`).
+  - **Open in Drawer** (`App.tsx`, `org-graph.tsx`) switches to the Operational Map if needed, highlights the node, and pans React Flow via `setCenter` offset by `drawerEl.offsetWidth / (2 * targetZoom)` so the node centers in the visible strip to the left of `NodeDrawer` (verified in Chromium: `visibleStripCenterX === nodeCenterX === 440`).
+- **Verification:** API `pytest -q` (`81 passed`), `scripts/test_mcp_and_api_client.py` (`54 passed`), full Playwright E2E (`20 passed`), `npm --prefix services/ui/code run build` clean.
 
 ## What's next
-- Review `docs/changes/26_12_16_mcp/plan.md` and `approach.md`, then execute Phase 1 (`Step 1A` → `Step 1B`).
+- Optional follow-ups (not yet requested): add teardown to remaining `test_chat.py` threads (and purge historical `dev-admin` test threads from local `dogfood` DB); add relative timestamps and prevent right-edge trash-icon clipping in the **Recent chats** dropdown.
+
+## Gotchas
+- `services/api` container does not install `python-multipart`; `POST /v1/oauth/token` parses `application/x-www-form-urlencoded` with stdlib `urllib.parse.parse_qsl`.
+- `SheetContent` uses a `500ms` `slide-in-from-right` CSS transform animation — always measure `drawerEl.offsetWidth` (never `drawerRect.left`) when calculating pan offset on drawer open.
+- `test_chat.py` runs against `dogfood` as `dev-admin`, so test threads (`SSE graph`, `JSON tool loop`, `Child thread`, `Saturation`) appear in the local UI's **Recent chats** unless cleaned up.
