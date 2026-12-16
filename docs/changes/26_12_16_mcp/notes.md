@@ -14,10 +14,9 @@
   6. **Shadcn-Native Typed-Block Chat Stream:** Built directly on `shadcn/ui` + design tokens with typed backend stream events, ephemeral auto-collapsing thinking/tool disclosures, persisted `chat_threads`/`chat_messages` with `@`-historical-chat references, live context-window saturation meter + "start new chat" prompt, `usage_events` token billing, and inline quick-action `ui_cards`.
   7. **Tier 2 OAuth 2.1 + PKCE Auto-Discovery & 3-Tab `Users & Access` Surface (`Groups & Permissions` | `MCP Access` | `API & Docs`):**
      - `/.well-known/oauth-protected-resource` + `/.well-known/oauth-authorization-server` + dynamic client registration + PKCE flow for MCP.
-     - `Users & Access` in the left rail is visible to all users (role-scoped by `is_admin`) with three tabs:
-       1. **`Groups & Permissions`:** Group/swimlane management for admins; read-only effective access summary for non-admins.
-       2. **`MCP Access`:** **Connect Card** (Copy `/mcp` URL + 1-click **Connect in Cursor** deeplink) + personal OAuth grants with **Revoke** for all users; 3-way tenant MCP policy (`Disabled | Read-Only | Read & Write`) + org-wide OAuth grants table with admin **Revoke** for admins; paired with browser **OAuth Consent Screen** (`Read-Only` vs `Read & Write`).
-       3. **`API & Docs`:** Personal API Keys (`aiorg_pat_...` with `Read-Only` / `Read & Write` scope, expiry, revoke) + embedded OpenAPI explorer / `/docs` & `/openapi.json` launcher for all users; 3-way tenant API policy (`Disabled | Read-Only | Read & Write`) + org-wide API keys audit/revoke table for admins.
+     - `Users & Access` in the left rail is visible to all users (role-scoped by `is_admin`) with three tabs: `Groups & Permissions`, `MCP Access`, and `API & Docs`.
+- Wrote `approach.md`, `plan.md` (6 phases, 13 discrete steps strictly separating `Impl Delegee` and spec-driven `Test Delegee` tasks), `testing_plan.md`, and synced `change_contract.json` (`acceptance_checks`, `invariants`, and `touch_list`).
+- Plan review tightened Step 1A (`services/db/Dockerfile.dev`, `PUBLIC_UI_BASE_URL`, `GET /v1/oauth/authorize` redirect, `refresh_token`, REST `read_only` write-blocking, CORS `WWW-Authenticate`), split Phase 3 into Step 3A (`aiorg/llm.py` multi-provider tool-calling) → Step 3B (chat backend + deterministic `confirm-draft`), and updated Phase 4–6 (`sheet.tsx` non-modal `NodeDrawer` coexistence, live `NodeDrawer` refresh, zero-dependency OpenAPI explorer & markdown, and Playwright non-admin/saturation verification).
 
 ## What's next
-- Ready to write PRD / groom / implementation plan as directed.
+- Review `docs/changes/26_12_16_mcp/plan.md` and `approach.md`, then execute Phase 1 (`Step 1A` → `Step 1B`).
