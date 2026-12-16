@@ -7,8 +7,23 @@ from datetime import date, timedelta
 from typing import Any
 from uuid import UUID
 
-from aiorg import blobs
+from aiorg import blobs, crm
+from aiorg.auth import AuthContext
 from aiorg.jsonutil import jsonable
+
+
+def require_report_permission(conn, *, auth: AuthContext, report_slug: str) -> None:
+    if report_slug in {"pipeline-forecast", "pricing-insights"}:
+        crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="view")
+        return
+    if report_slug in {"upcoming-renewals", "account-health"}:
+        crm.require_crm_permission(conn, auth=auth, collection="accounts", required="view")
+        return
+    if report_slug == "revenue-impact":
+        crm.require_crm_permission(conn, auth=auth, collection="accounts", required="view")
+        crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="view")
+        return
+    raise ValueError(f"unknown report slug: {report_slug}")
 
 
 def _weighted_pipeline_cents(amount_cents: int, probability_pct: int) -> int:

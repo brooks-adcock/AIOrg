@@ -57,6 +57,9 @@ map it under `@theme inline`), not a literal in a component.
   `src/lib/graph-types.ts`.
 - **Canvas & swimlanes:** `--canvas`, `--canvas-grid` for the graph surface, and
   `--lane-band-a`, `--lane-band-b`, `--lane-border` for department swimlanes.
+- **Chat sidebar width:** `--chat-sidebar-width: 24rem` in `:root` / `.dark` —
+  fixed width for the docked right rail (`ChatSidebar`) and for offsetting
+  overlays (`NodeDrawer` uses `right-[var(--chat-sidebar-width)]` when chat is open).
 - **Charts:** `--chart-1..5` (follow the `dataviz` skill when building charts).
 
 Keep these token sets in sync with the data model
@@ -76,7 +79,8 @@ Keep these token sets in sync with the data model
 
 ## Canonical patterns (copy these)
 
-- **App layout:** `src/components/app-shell.tsx` — top bar + left rail (`Operational Map`, `Connection Secrets` [gated by `can_manage_secrets`], `Red Flags`, `Accounts & Prospects`, `Reports`, divider, `Users & Access` [gated by `is_admin`], `Usage & Billing`) + `<main>`.
+- **App layout:** `src/components/app-shell.tsx` — top bar + left rail (`Operational Map`, `Connection Secrets` [gated by `can_manage_secrets`], `Red Flags`, `Accounts & Prospects`, `Reports`, divider, `Users & Access` [gated by `is_admin`], `Usage & Billing`) + `<main>` + optional `rightSidebar` slot. Header **Chat** toggle (`data-testid="chat-toggle-btn"`, `⌘J` kbd hint) calls `onToggleChat`; when open, `App.tsx` passes `<ChatSidebar open … />` as `rightSidebar` so chat docks beside the work area without covering the left nav.
+- **Chat sidebar:** `src/components/chat/chat-sidebar.tsx` — full-height column `w-[var(--chat-sidebar-width)]`, `border-l`, `bg-sidebar`; returns `null` when `open={false}`. Streams `POST /v1/chat/threads/{id}/messages` SSE events, thread history dropdown, `@` referenced-thread picker, and applies `ui_effects` from the assistant (graph/CRM/nav invalidation). Sends `ui_context` (`active_view`, selected node id/type) on each turn.
 - **Graph canvas:** `src/components/graph/org-graph.tsx` — `ReactFlow` with
   department swimlanes (`department-lanes.tsx`), custom four-phase auto-layout
   (`layout-graph.ts`), `Background`/`Controls`/`MiniMap`, token-colored edges
@@ -106,7 +110,12 @@ Keep these token sets in sync with the data model
   `Sheet` with pinned header (`name`, `description`, `type`, `on/off` toggle)
   and five shared top tabs (`Configure | Status | Connections | Flags | Access`),
   including `Run now` / `Stop` actions, live `status_message` / `error_message` /
-  `attempt_count`, and unbound-connector warnings.
+  `attempt_count`, and unbound-connector warnings. **`modal={false}`** and
+  **`showOverlay={false}`** so the canvas stays interactive; `className` pins
+  `top-14` / `h-[calc(100dvh-3.5rem)]` under the app header. When
+  `chatOpen`, shifts with `right-[var(--chat-sidebar-width)]`. Outside-click
+  handlers ignore `header` and `[data-testid="chat-sidebar"]` (and prevent
+  dismiss while chat is open) so toggling chat does not close the drawer.
 - **Context expand modal:** `src/components/graph/context-expand-dialog.tsx` —
   near-full-viewport `Dialog` (~90vw × 88vh) for `document`/`guidance` and
   `collection` (left item navigator + full-height scrolling markdown editor/view).
@@ -118,6 +127,19 @@ Keep these token sets in sync with the data model
   (`Connection Secrets`), `src/components/access/users-access-view.tsx`
   (`Users & Access`), `src/components/crm/accounts-view.tsx`, and
   `src/components/reports/reports-view.tsx`.
+- **Users & Access (3-tab):** `users-access-view.tsx` — shadcn `Tabs`:
+  **Groups & Permissions** (admin group CRUD + swimlane matrix; non-admin
+  identity/`MyAccessCard`), **MCP Access** (server URL card, tenant `mcp_policy`,
+  grant revoke lists), **API & Docs** (tenant `api_policy`, Personal API Keys,
+  admin org-wide audit, **Interactive OpenAPI explorer** — collapsible route
+  list from `GET {VITE_API_BASE_URL}/openapi.json` with filter + optional
+  in-browser GET try; links to Swagger UI and raw JSON).
+- **MCP OAuth consent:** `src/components/access/oauth-consent-dialog.tsx` —
+  mounted once in `App.tsx`. When `?oauth_authorize=1` is present, opens a shadcn
+  `Dialog`, loads `GET /v1/oauth/authorize-info`, lets the user pick an allowed
+  scope, and `POST /v1/oauth/authorize` (then redirects to `redirect_url` unless
+  `no_redirect=1`). Clears OAuth query params via `history.replaceState` after
+  completion.
 
 ## Verify before claiming done
 

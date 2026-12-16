@@ -6,7 +6,8 @@ import json
 from typing import Any
 from uuid import UUID
 
-from aiorg import blobs, commit, db
+from aiorg import blobs, commit, db, nodes
+from aiorg.auth import AuthContext
 from aiorg.jsonutil import jsonable
 from aiorg.uuid7 import uuid7
 
@@ -1147,6 +1148,51 @@ def _account_row_with_metrics(
     return out
 
 
+_CRM_COLLECTION_PATHS: dict[str, str] = {
+    "accounts": ACCOUNTS_PATH,
+    "opportunities": OPPORTUNITIES_PATH,
+    "contacts": CONTACTS_PATH,
+}
+
+
+def require_crm_permission(
+    conn,
+    *,
+    auth: AuthContext,
+    collection: str = "accounts",
+    required: str = "view",
+) -> None:
+    path = _CRM_COLLECTION_PATHS.get(collection)
+    if path is None:
+        raise ValueError(f"unknown CRM collection: {collection}")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, department
+            from contexts
+            where tenant_id = %s and path = %s and parent_context_id is null
+            """,
+            (auth.tenant_id, path),
+        )
+        row = cur.fetchone()
+
+    if row:
+        effective = nodes.resolve_node_permission(
+            conn,
+            auth=auth,
+            department=row["department"],
+            context_id=row["id"],
+        )
+    else:
+        swimlanes = nodes.resolve_swimlane_permissions(conn, auth=auth)
+        effective = swimlanes.get(
+            "sales",
+            "admin" if auth.is_admin else "minimum",
+        )
+    nodes.require_permission(effective, required)
+
+
 def list_accounts(conn, *, tenant_id: UUID) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
@@ -1281,6 +1327,60 @@ def get_account_detail(conn, *, tenant_id: UUID, context_id: UUID) -> dict[str, 
         "versions": versions,
         "revenue_links": revenue_links,
     }
+
+
+def get_opportunity_detail(conn, *, tenant_id: UUID, context_id: UUID) -> dict[str, Any] | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select
+              o.*,
+              a.name as account_name,
+              c.title,
+              c.path,
+              c.current_version_id,
+              c.updated_at
+            from crm_opportunities o
+            join crm_accounts a
+              on a.tenant_id = o.tenant_id
+             and a.context_id = o.account_context_id
+            join contexts c
+              on c.tenant_id = o.tenant_id
+             and c.id = o.context_id
+            where o.tenant_id = %s and o.context_id = %s
+            """,
+            (tenant_id, context_id),
+        )
+        opportunity_row = cur.fetchone()
+        if not opportunity_row:
+            return None
+
+        cur.execute(
+            """
+            select cel.*, c.title as source_title, c.path as source_path
+            from context_entity_links cel
+            join contexts c
+              on c.id = cel.source_context_id
+             and c.tenant_id = cel.tenant_id
+            where cel.tenant_id = %s
+              and cel.entity_kind = 'opportunity'
+              and cel.entity_context_id = %s
+            order by cel.created_at desc
+            """,
+            (tenant_id, context_id),
+        )
+        linked_contexts = [jsonable(dict(r)) for r in cur.fetchall()]
+
+    detail = _enrich_with_narrative(
+        conn,
+        tenant_id=tenant_id,
+        context_id=context_id,
+        schema_ref=OPPORTUNITY_SCHEMA_REF,
+        loader=_opportunity_from_projection,
+        row=dict(opportunity_row),
+    )
+    detail["linked_contexts"] = linked_contexts
+    return detail
 
 
 def list_opportunities(

@@ -22,7 +22,7 @@
 - `services/api/code/app.py` (modify)
 **Test criteria:** Migration `010` applies cleanly both on fresh DB boot and against an existing Postgres volume; `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` return valid RFC metadata; `GET /v1/oauth/authorize` redirects to `${PUBLIC_UI_BASE_URL}` with preserved query params; OAuth 2.1 PKCE `S256` flow issues `aiorg_mcp_...` access + refresh tokens and supports `grant_type=refresh_token`; `POST /v1/access/api-keys` issues `aiorg_pat_...` tokens; `get_auth_context` resolves both token types, enforces revocation, expiry, and `Disabled | Read-Only | Read & Write` tenant policies, and rejects mutating HTTP methods (`POST`/`PUT`/`PATCH`/`DELETE`) on `/v1/*` when `token_scope == "read_only"` while allowing `POST /mcp`; CORS exposes `WWW-Authenticate`. Do not write test files in this step.
 **Depends on:** —
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 1B (Test Delegee) — Spec-Driven Unit & Integration Tests for OAuth 2.1, API Keys & Policies
 **What:** Write `services/api/code/tests/test_mcp_and_api_auth.py` directly from the Phase 1 spec to verify OAuth 2.1 + PKCE discovery/registration/authorize redirect/consent/exchange/`refresh_token`, Personal API Key lifecycle, REST write-blocking for `read_only` PATs and `api_policy = 'read_only'`, RLS tenant isolation, role-scoped grant/key listing and revocation, CORS `WWW-Authenticate` header exposure, and 3-way tenant policy enforcement.
@@ -31,7 +31,7 @@
 - `services/api/code/tests/test_mcp_and_api_auth.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_mcp_and_api_auth.py` passes and covers PKCE `S256` mismatch rejection, `grant_type=refresh_token` rotation and revocation checks, `read_only` vs `read_write` REST write blocking on `/v1/*`, tenant `disabled`/`read_only` policy ceilings, non-admin vs admin revocation, and cross-tenant isolation.
 **Depends on:** Step 1A
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -50,7 +50,7 @@
 - `services/api/code/aiorg/mcp_tools.py` (create)
 **Test criteria:** All 6 read tools execute against shared `aiorg/*` functions under the caller's `AuthContext`, redact or block `minimum`-permission nodes, support batch IDs/paths and `include` slices (`lineage`, `children`, `entity_links`), and enforce node/swimlane `view` permissions on CRM and report queries. Do not write test files in this step.
 **Depends on:** Step 1A
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 2B (Impl Delegee) — MCP Write/Governance Tools (7–12), Template SME Gate & `/mcp` Endpoint
 **What:** Implement the 6 write/governance tools (`mutate_context`, `mutate_agent`, `mutate_crm`, `manage_flags`, `manage_access`, `manage_secrets`) in `services/api/code/aiorg/mcp_tools.py`—baking `node_templates` context and SME anti-practice evaluation (`advice: str`, `assessment: "solid" | "good" | "neutral" | "worried" | "terrified"`, holding `"worried"`/`"terrified"` changes as drafts unless `force: true`) into `mutate_agent` and `mutate_context`—and mount the stateless Streamable HTTP `/mcp` JSON-RPC 2.0 endpoint in `services/api/code/handlers/mcp.py` and `services/api/code/app.py`.
@@ -61,7 +61,7 @@
 - `services/api/code/app.py` (modify)
 **Test criteria:** `POST /mcp` supports `initialize`, `ping`, `tools/list`, and `tools/call` for all 12 tools; returns `401` with `WWW-Authenticate` discovery header when unauthenticated; blocks tools 7–12 when `token_scope == 'read_only'` or `mcp_policy == 'read_only'`; returns `assessment` + `advice` on `mutate_agent`/`mutate_context` and gates `worried`/`terrified` mutations until `force: true`; and logs `usage_events` (`source_type = 'mcp_tool'`). Do not write test files in this step.
 **Depends on:** Step 2A
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 2C (Test Delegee) — Spec-Driven Unit & Integration Tests for 12 MCP Tools, RBAC & SME Gate
 **What:** Write `services/api/code/tests/test_mcp_tools_and_server.py` directly from the Phase 2 spec to test all 12 tools, `/mcp` Streamable HTTP JSON-RPC protocol, CRM/reports RBAC enforcement, `read_only` vs `read_write` token scopes, and `mutate_agent`/`mutate_context` SME `assessment` (`solid`..`terrified`) + `force: true` override behavior.
@@ -70,7 +70,7 @@
 - `services/api/code/tests/test_mcp_tools_and_server.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_mcp_tools_and_server.py` passes and verifies every tool, RBAC level (`minimum | view | edit | admin`), Salesforce commercial field lock, human-only `guidance` invariant, SME `worried`/`terrified` draft hold vs `force: true` commit, and `usage_events` recording.
 **Depends on:** Step 2B
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -83,7 +83,7 @@
 - `services/api/code/aiorg/llm.py` (modify)
 **Test criteria:** Existing `test_llm_runtime.py` passes unchanged; `LlmProvider.invoke` supports tool definitions and multi-turn tool results across `direct` (Anthropic + Gemini), `bedrock`, and `local_deterministic`; every catalog model exposes `context_window_tokens`. Do not write test files in this step.
 **Depends on:** Step 2B
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 3B (Impl Delegee) — Chat Orchestrator, Multi-Turn Threads, Typed Event Stream & Deterministic Draft Confirm
 **What:** Create `services/api/code/aiorg/chat.py` and `services/api/code/handlers/chat.py` (mounted in `services/api/code/app.py`) implementing `GET/POST /v1/chat/threads`, `GET/DELETE /v1/chat/threads/{thread_id}`, `POST /v1/chat/threads/{thread_id}/messages` (SSE/NDJSON stream + JSON mode), and `POST /v1/chat/threads/{thread_id}/confirm-draft` (deterministic `force: true` commit or cancel of a staged `sme_draft_review` card directly against `call_mcp_tool` without LLM replay). Orchestrates `LlmProvider` over the 12 MCP tools in `aiorg/mcp_tools.py`, injects `ui_context` and `@`-referenced historical threads, emits ephemeral thinking/tool events, `ui_cards`, `ui_effects` (cache invalidation + navigation hints), and `usage_snapshot` (context window saturation % + new-chat recommendation), and records `usage_events` (`source_type = 'chat_turn'`).
@@ -94,7 +94,7 @@
 - `services/api/code/app.py` (modify)
 **Test criteria:** `/v1/chat/threads*` persists multi-turn conversations under RLS, executes MCP tools under the caller's `AuthContext`, emits typed stream events (`thinking_delta`, `tool_call_start`, `tool_call_result`, `ui_card`, `text_delta`, `ui_effects`, `usage_snapshot`), generates a `sme_draft_review` quick-action card when a mutation returns `worried`/`terrified`, deterministically commits or cancels staged drafts via `POST /v1/chat/threads/{thread_id}/confirm-draft`, tracks `saturation_pct` and `recommend_new_chat`, supports `referenced_thread_ids`, and records `usage_events`. Do not write test files in this step.
 **Depends on:** Step 3A
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 3C (Test Delegee) — Spec-Driven Unit & Integration Tests for Tool-Calling LLM Layer & Chat Backend
 **What:** Write `services/api/code/tests/test_chat.py` directly from the Phase 3 spec to verify `aiorg/llm.py` multi-provider tool-calling/context-window contracts, thread CRUD, multi-turn tool-loop execution, `@`-referenced thread context injection, SSE/JSON typed stream events, deterministic `confirm-draft` (`worried`/`terrified` force commit + cancel), context saturation threshold recommendation, and `usage_events` billing entries.
@@ -103,7 +103,7 @@
 - `services/api/code/tests/test_chat.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_chat.py` passes across both streaming and non-streaming modes, and `test_llm_runtime.py` passes with zero regressions.
 **Depends on:** Step 3B
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -119,7 +119,7 @@
 - `services/ui/code/src/App.tsx` (modify)
 **Test criteria:** `npm --prefix services/ui/code run lint` (`oxlint` + `check-tokens.mjs`) and `npm --prefix services/ui/code run build` pass; `Users & Access` renders all 3 tabs for admins and non-admins (gating `GET /v1/rbac/groups`, admin policy toggles, and org-wide tables to admins); `API & Docs` renders the native OpenAPI explorer from `/openapi.json`; OAuth consent dialog handles `?oauth_authorize=1&...`, allows selecting `Read-Only` or `Read & Write`, and approves/denies back to `redirect_uri`. Do not write test files in this step.
 **Depends on:** Step 1A, Step 2B
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -137,7 +137,7 @@
 - `services/ui/code/src/App.tsx` (modify)
 **Test criteria:** `npm --prefix services/ui/code run lint` (`oxlint` + `check-tokens.mjs`) and `npm --prefix services/ui/code run build` pass; opening both `ChatSidebar` and `NodeDrawer` displays them side-by-side without overlap and allows clicking/typing in both panels without Radix focus trapping; thinking steps auto-collapse when answer text arrives; `Commit Anyway (Force)` calls `confirm-draft` and updates both the canvas/view caches and an already-open `NodeDrawer` live. Do not write test files in this step.
 **Depends on:** Step 3B, Step 4A
-**Status:** 🔲
+**Status:** ✅
 
 ---
 
@@ -152,7 +152,7 @@
 - `services/api/code/tests/test_external_mcp_api_scripted.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_external_mcp_api_scripted.py` passes and `scripts/test_mcp_and_api_client.py` runs cleanly against the local stack.
 **Depends on:** Step 3C
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 6B (Test Delegee) — Playwright E2E Suite for 3-Tab `Users & Access`, Scripted External MCP/API & Docked Chat
 **What:** Write `services/ui/code/e2e/mcp-and-chat.spec.ts` from the spec to verify: (1) `Users & Access` 3-tab controls (`Groups & Permissions`, `MCP Access`, `API & Docs` including native OpenAPI explorer) for admin and non-admin roles (injecting `X-Dev-User-Id` / `X-Dev-Group-Slug` via `page.route` for non-admin coverage) plus the `?oauth_authorize=1` OAuth 2.1 consent flow and scripted external MCP/API client usage updating grant/key state; and (2) the docked right-sidebar chatbot (`⌘J`), non-overlapping and simultaneously interactive coexistence with non-modal `NodeDrawer`, ephemeral auto-collapsing thinking disclosures, inline `worried`/`terrified` SME quick-action card (`Commit Anyway (Force)` via `confirm-draft`), live TanStack Query + already-open `NodeDrawer` refresh on chat mutations, deterministic ≥ 80% context saturation warning + `New Chat` handoff, and `@`-referencing historical chats.
@@ -161,7 +161,7 @@
 - `services/ui/code/e2e/mcp-and-chat.spec.ts` (create)
 **Test criteria:** `npx --prefix services/ui/code playwright test e2e/mcp-and-chat.spec.ts` (and full `npm --prefix services/ui/code run test:e2e`) passes with zero regressions in `node-wizard.spec.ts` and `highlighting.spec.ts`.
 **Depends on:** Step 5A, Step 6A
-**Status:** 🔲
+**Status:** ✅
 
 ### Step 6C (Impl Delegee) — Architecture, PRD & Decisions Documentation Sync
 **What:** Update `docs/prd/mcp.md`, `docs/prd/prd.md`, `docs/architecture/api_contract.md`, `docs/architecture/auth.md`, `docs/architecture/data_architecture.md`, `docs/architecture/ui_framework.md`, and `docs/decisions.md` to record the shipped `/mcp`, OAuth 2.1, API keys, `/v1/chat/*`, and UI architecture.
@@ -176,4 +176,4 @@
 - `docs/decisions.md` (modify)
 **Test criteria:** Documentation matches all new tables, endpoints, MCP tools, and UI components.
 **Depends on:** Step 6B
-**Status:** 🔲
+**Status:** ✅

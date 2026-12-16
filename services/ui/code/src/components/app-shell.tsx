@@ -4,13 +4,13 @@ import {
   Building2Icon,
   FlagIcon,
   KeyRoundIcon,
+  MessageSquareIcon,
   ReceiptIcon,
   ShieldIcon,
   WorkflowIcon,
   type LucideIcon,
 } from 'lucide-react'
 
-import { ThemeToggle } from '@/components/theme-toggle'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
@@ -38,7 +38,7 @@ const NAV: NavEntry[] = [
   { icon: Building2Icon, label: 'Accounts & Prospects', view: 'crm' },
   { icon: BarChart3Icon, label: 'Reports', view: 'reports' },
   { divider: true },
-  { icon: ShieldIcon, label: 'Users & Access', view: 'access', gate: 'admin' },
+  { icon: ShieldIcon, label: 'Users & Access', view: 'access' },
   { icon: ReceiptIcon, label: 'Usage & Billing' },
 ]
 
@@ -57,12 +57,18 @@ export function AppShell({
   onSelectView,
   canManageSecrets = true,
   isAdmin = true,
+  chatOpen = false,
+  onToggleChat,
+  rightSidebar,
 }: {
   children: ReactNode
   activeView: AppView
   onSelectView: (view: AppView) => void
   canManageSecrets?: boolean
   isAdmin?: boolean
+  chatOpen?: boolean
+  onToggleChat?: () => void
+  rightSidebar?: ReactNode
 }) {
   const navItems = NAV.filter((item) => {
     if ('divider' in item) return true
@@ -83,7 +89,22 @@ export function AppShell({
         <Separator orientation="vertical" className="h-5" />
         <span className="text-sm text-muted-foreground">{SUBTITLE[activeView]}</span>
         <div className="ml-auto flex items-center gap-1">
-          <ThemeToggle />
+          {onToggleChat ? (
+            <Button
+              data-testid="chat-toggle-btn"
+              type="button"
+              size="sm"
+              variant={chatOpen ? 'secondary' : 'ghost'}
+              onClick={onToggleChat}
+              className="gap-1.5"
+            >
+              <MessageSquareIcon className="size-4" />
+              <span>Chat</span>
+              <kbd className="hidden rounded border border-border bg-muted px-1 font-mono text-xs text-muted-foreground sm:inline">
+                ⌘J
+              </kbd>
+            </Button>
+          ) : null}
         </div>
       </header>
 
@@ -113,6 +134,7 @@ export function AppShell({
         </nav>
 
         <main className="min-w-0 flex-1">{children}</main>
+        {rightSidebar}
       </div>
     </div>
   )

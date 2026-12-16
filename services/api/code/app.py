@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from specialist_agents.registry import load_builtin_handlers
-from handlers import crm, embed, graph, health, nodes, reports, secrets
+from handlers import access_tokens, chat, crm, embed, graph, health, mcp, nodes, reports, secrets
 
 
 class EmbedCorsPassThroughMiddleware(BaseHTTPMiddleware):
@@ -46,17 +46,21 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["WWW-Authenticate", "Mcp-Session-Id"],
     )
     # Outer middleware: short-circuit embed OPTIONS before CORSMiddleware.
     app.add_middleware(EmbedCorsPassThroughMiddleware)
 
     app.include_router(health.router)
+    app.include_router(chat.router)
     app.include_router(embed.router)
     app.include_router(graph.router)
     app.include_router(nodes.router)
     app.include_router(crm.router)
     app.include_router(reports.router)
     app.include_router(secrets.router)
+    app.include_router(access_tokens.router)
+    app.include_router(mcp.router)
 
     embed_dir = Path(__file__).resolve().parent / "static" / "embed"
     embed_dir.mkdir(parents=True, exist_ok=True)

@@ -15,11 +15,31 @@ import httpx
 def _app_env() -> str:
     return os.environ.get("APP_ENV", "local").strip().lower()
 
-MODEL_CATALOG: list[dict[str, str]] = [
-    {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "provider": "anthropic"},
-    {"id": "claude-opus-4-6", "label": "Claude Opus 4.6", "provider": "anthropic"},
-    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "provider": "google"},
-    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "provider": "google"},
+MODEL_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "claude-sonnet-4-6",
+        "label": "Claude Sonnet 4.6",
+        "provider": "anthropic",
+        "context_window_tokens": 200000,
+    },
+    {
+        "id": "claude-opus-4-6",
+        "label": "Claude Opus 4.6",
+        "provider": "anthropic",
+        "context_window_tokens": 200000,
+    },
+    {
+        "id": "gemini-2.5-pro",
+        "label": "Gemini 2.5 Pro",
+        "provider": "google",
+        "context_window_tokens": 1000000,
+    },
+    {
+        "id": "gemini-2.5-flash",
+        "label": "Gemini 2.5 Flash",
+        "provider": "google",
+        "context_window_tokens": 1000000,
+    },
 ]
 
 BEDROCK_MODEL_IDS: dict[str, str] = {
@@ -44,21 +64,35 @@ class ModelSpec:
     provider_model_id: str | None = None
     input_cost_per_million: float = 0.0
     output_cost_per_million: float = 0.0
+    context_window_tokens: int = 200000
 
-    def to_dict(self) -> dict[str, str]:
-        return {"id": self.id, "label": self.label, "provider": self.provider}
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "provider": self.provider,
+            "context_window_tokens": self.context_window_tokens,
+        }
+
+
+@dataclass(frozen=True)
+class LlmToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
 
 
 @dataclass(frozen=True)
 class LlmRequest:
     model: str
     system: str
-    messages: list[dict[str, str]]
+    messages: list[dict[str, Any]]
     allow_internet_access: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
     output_schema: dict[str, Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    tools: list[dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +106,9 @@ class LlmResponse:
     structured_output: dict[str, Any] | None = None
     langfuse_trace_id: str | None = None
     raw: dict[str, Any] | None = None
+    tool_calls: tuple[LlmToolCall, ...] = ()
+    thinking: str = ""
+    stop_reason: str | None = None
 
 
 class LlmProvider(Protocol):
@@ -138,6 +175,7 @@ def _model_spec(model_id: str) -> ModelSpec:
                 provider=entry["provider"],
                 input_cost_per_million=in_rate,
                 output_cost_per_million=out_rate,
+                context_window_tokens=int(entry.get("context_window_tokens", 200000)),
             )
     return ModelSpec(
         id=model_id,
@@ -146,6 +184,10 @@ def _model_spec(model_id: str) -> ModelSpec:
         input_cost_per_million=in_rate,
         output_cost_per_million=out_rate,
     )
+
+
+def model_context_window_tokens(model_id: str) -> int:
+    return _model_spec(model_id).context_window_tokens
 
 
 def _compute_cost(
@@ -194,6 +236,182 @@ _ANTHROPIC_DEFAULT_MAX_TOKENS: dict[str, int] = {
     "claude-sonnet-4-6": 128000,
     "claude-opus-4-6": 128000,
 }
+
+
+def _tool_input_schema(tool: dict[str, Any]) -> dict[str, Any]:
+    schema = tool.get("inputSchema") or tool.get("input_schema")
+    if schema:
+        return schema
+    return {"type": "object", "properties": {}}
+
+
+def _encode_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    encoded: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        role = message.get("role", "user")
+        if role == "tool":
+            tool_results: list[dict[str, Any]] = []
+            while index < len(messages) and messages[index].get("role") == "tool":
+                tool_message = messages[index]
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_message["tool_call_id"],
+                        "content": str(tool_message.get("content", "")),
+                    },
+                )
+                index += 1
+            encoded.append({"role": "user", "content": tool_results})
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            content_blocks: list[dict[str, Any]] = []
+            text_content = message.get("content", "")
+            if text_content:
+                content_blocks.append({"type": "text", "text": text_content})
+            for tool_call in message["tool_calls"]:
+                content_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tool_call["id"],
+                        "name": tool_call["name"],
+                        "input": tool_call["arguments"],
+                    },
+                )
+            encoded.append({"role": "assistant", "content": content_blocks})
+        else:
+            encoded.append({"role": role, "content": message.get("content", "")})
+        index += 1
+    return encoded
+
+
+def _build_anthropic_tools(request: LlmRequest) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    if request.tools:
+        for tool in request.tools:
+            tools.append(
+                {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "input_schema": _tool_input_schema(tool),
+                },
+            )
+    if request.allow_internet_access:
+        tools.append(
+            {
+                "type": "web_search_20250305",
+                "name": "web_search",
+                "max_uses": 3,
+            },
+        )
+    return tools
+
+
+def _sanitize_gemini_schema(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_gemini_schema(nested)
+            for key, nested in value.items()
+            if key != "additionalProperties"
+        }
+    if isinstance(value, list):
+        return [_sanitize_gemini_schema(item) for item in value]
+    return value
+
+
+def _encode_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role", "user")
+        if role == "assistant" and message.get("tool_calls"):
+            gemini_role = "model"
+            parts: list[dict[str, Any]] = []
+            text_content = message.get("content", "")
+            if text_content:
+                parts.append({"text": text_content})
+            for tool_call in message["tool_calls"]:
+                parts.append(
+                    {
+                        "functionCall": {
+                            "name": tool_call["name"],
+                            "args": tool_call["arguments"],
+                        },
+                    },
+                )
+            contents.append({"role": gemini_role, "parts": parts})
+            continue
+        if role == "tool":
+            contents.append(
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": message.get("name", "tool"),
+                                "response": {"result": message.get("content", "")},
+                            },
+                        },
+                    ],
+                },
+            )
+            continue
+        if role == "assistant":
+            role = "model"
+        elif role != "model":
+            role = "user"
+        contents.append(
+            {
+                "role": role,
+                "parts": [{"text": message.get("content", "")}],
+            },
+        )
+    return contents
+
+
+def _encode_bedrock_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    encoded: list[dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role", "user")
+        if role == "assistant" and message.get("tool_calls"):
+            content: list[dict[str, Any]] = []
+            text_content = message.get("content", "")
+            if text_content:
+                content.append({"text": text_content})
+            for tool_call in message["tool_calls"]:
+                content.append(
+                    {
+                        "toolUse": {
+                            "toolUseId": tool_call["id"],
+                            "name": tool_call["name"],
+                            "input": tool_call["arguments"],
+                        },
+                    },
+                )
+            encoded.append({"role": "assistant", "content": content})
+            continue
+        if role == "tool":
+            encoded.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "toolResult": {
+                                "toolUseId": message["tool_call_id"],
+                                "content": [{"text": str(message.get("content", ""))}],
+                            },
+                        },
+                    ],
+                },
+            )
+            continue
+        encoded.append(
+            {
+                "role": role,
+                "content": [{"text": message.get("content", "")}],
+            },
+        )
+    return encoded
 
 
 class AnthropicProvider:
@@ -255,18 +473,13 @@ class AnthropicProvider:
             "model": request.model,
             "max_tokens": max_tokens,
             "system": request.system,
-            "messages": request.messages,
+            "messages": _encode_anthropic_messages(request.messages),
         }
         if request.temperature is not None:
             body["temperature"] = request.temperature
-        if request.allow_internet_access:
-            body["tools"] = [
-                {
-                    "type": "web_search_20250305",
-                    "name": "web_search",
-                    "max_uses": 3,
-                },
-            ]
+        anthropic_tools = _build_anthropic_tools(request)
+        if anthropic_tools:
+            body["tools"] = anthropic_tools
         response = self._get_client().post(
             f"{self._base_url}/v1/messages",
             headers={
@@ -279,11 +492,25 @@ class AnthropicProvider:
         response.raise_for_status()
         payload = response.json()
         content_blocks = payload.get("content") or []
-        text_parts = [
-            block.get("text", "")
-            for block in content_blocks
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[LlmToolCall] = []
+        for block in content_blocks:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "text":
+                text_parts.append(block.get("text", ""))
+            elif block_type == "thinking":
+                thinking_parts.append(block.get("thinking", ""))
+            elif block_type == "tool_use":
+                tool_calls.append(
+                    LlmToolCall(
+                        id=str(block.get("id", "")),
+                        name=str(block.get("name", "")),
+                        arguments=dict(block.get("input") or {}),
+                    ),
+                )
         text = "".join(text_parts)
         usage = payload.get("usage") or {}
         input_tokens = int(usage.get("input_tokens") or 0)
@@ -302,6 +529,9 @@ class AnthropicProvider:
             ),
             structured_output=_try_parse_structured(text, request.output_schema),
             raw=payload,
+            tool_calls=tuple(tool_calls),
+            thinking="".join(thinking_parts),
+            stop_reason=payload.get("stop_reason"),
         )
 
 
@@ -332,19 +562,7 @@ class GeminiProvider:
     def invoke(self, request: LlmRequest) -> LlmResponse:
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured")
-        contents: list[dict[str, Any]] = []
-        for message in request.messages:
-            role = message.get("role", "user")
-            if role == "assistant":
-                role = "model"
-            elif role != "model":
-                role = "user"
-            contents.append(
-                {
-                    "role": role,
-                    "parts": [{"text": message.get("content", "")}],
-                },
-            )
+        contents = _encode_gemini_contents(request.messages)
         generation_config: dict[str, Any] = {}
         if request.max_tokens is not None:
             generation_config["maxOutputTokens"] = request.max_tokens
@@ -357,7 +575,17 @@ class GeminiProvider:
             "contents": contents,
             "generationConfig": generation_config,
         }
-        if request.allow_internet_access:
+        if request.tools:
+            declarations = [
+                {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "parameters": _sanitize_gemini_schema(_tool_input_schema(tool)),
+                }
+                for tool in request.tools
+            ]
+            body["tools"] = [{"functionDeclarations": declarations}]
+        elif request.allow_internet_access:
             body["tools"] = [{"google_search": {}}]
         response = self._get_client().post(
             f"{self._base_url}/models/{request.model}:generateContent",
@@ -367,14 +595,34 @@ class GeminiProvider:
         response.raise_for_status()
         payload = response.json()
         candidates = payload.get("candidates") or []
-        text = ""
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[LlmToolCall] = []
         if candidates:
             parts = (candidates[0].get("content") or {}).get("parts") or []
-            text = "".join(
-                part.get("text", "")
-                for part in parts
-                if isinstance(part, dict)
-            )
+            function_call_index = 0
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("thought") is True:
+                    thought_text = part.get("text", "")
+                    if thought_text:
+                        thinking_parts.append(thought_text)
+                    continue
+                if "functionCall" in part:
+                    function_call = part["functionCall"]
+                    tool_calls.append(
+                        LlmToolCall(
+                            id=f"gemini_call_{function_call_index}",
+                            name=str(function_call.get("name", "")),
+                            arguments=dict(function_call.get("args") or {}),
+                        ),
+                    )
+                    function_call_index += 1
+                    continue
+                if "text" in part:
+                    text_parts.append(part.get("text", ""))
+        text = "".join(text_parts)
         usage = payload.get("usageMetadata") or {}
         input_tokens = int(usage.get("promptTokenCount") or 0)
         output_tokens = int(usage.get("candidatesTokenCount") or 0)
@@ -392,6 +640,8 @@ class GeminiProvider:
             ),
             structured_output=_try_parse_structured(text, request.output_schema),
             raw=payload,
+            tool_calls=tuple(tool_calls),
+            thinking="".join(thinking_parts),
         )
 
 
@@ -449,6 +699,7 @@ class DirectApiRouterProvider:
                 max_tokens=request.max_tokens,
                 output_schema=request.output_schema,
                 metadata=request.metadata,
+                tools=request.tools,
             )
         return provider.invoke(request)
 
@@ -482,21 +733,51 @@ class BedrockConverseProvider:
         inference_config: dict[str, Any] = {"maxTokens": max_tokens}
         if request.temperature is not None:
             inference_config["temperature"] = request.temperature
-        messages = [
-            {
-                "role": message.get("role", "user"),
-                "content": [{"text": message.get("content", "")}],
+        messages = _encode_bedrock_messages(request.messages)
+        converse_kwargs: dict[str, Any] = {
+            "modelId": mapped_id,
+            "system": [{"text": request.system}],
+            "messages": messages,
+            "inferenceConfig": inference_config,
+        }
+        if request.tools:
+            converse_kwargs["toolConfig"] = {
+                "tools": [
+                    {
+                        "toolSpec": {
+                            "name": tool["name"],
+                            "description": tool.get("description", ""),
+                            "inputSchema": {"json": _tool_input_schema(tool)},
+                        },
+                    }
+                    for tool in request.tools
+                ],
             }
-            for message in request.messages
-        ]
-        payload = self._client.converse(
-            modelId=mapped_id,
-            system=[{"text": request.system}],
-            messages=messages,
-            inferenceConfig=inference_config,
-        )
+        payload = self._client.converse(**converse_kwargs)
         content = payload["output"]["message"]["content"]
-        text = content[0]["text"] if content else ""
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: list[LlmToolCall] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if "text" in block:
+                text_parts.append(block.get("text", ""))
+            reasoning = block.get("reasoningContent")
+            if isinstance(reasoning, dict):
+                reasoning_text = (reasoning.get("reasoningText") or {}).get("text", "")
+                if reasoning_text:
+                    thinking_parts.append(reasoning_text)
+            tool_use = block.get("toolUse")
+            if isinstance(tool_use, dict):
+                tool_calls.append(
+                    LlmToolCall(
+                        id=str(tool_use.get("toolUseId", "")),
+                        name=str(tool_use.get("name", "")),
+                        arguments=dict(tool_use.get("input") or {}),
+                    ),
+                )
+        text = "".join(text_parts)
         usage = payload.get("usage") or {}
         input_tokens = int(usage.get("inputTokens") or 0)
         output_tokens = int(usage.get("outputTokens") or 0)
@@ -520,6 +801,9 @@ class BedrockConverseProvider:
             structured_output=_try_parse_structured(text, request.output_schema),
             langfuse_trace_id=langfuse_trace_id,
             raw=payload,
+            tool_calls=tuple(tool_calls),
+            thinking="".join(thinking_parts),
+            stop_reason=payload.get("stopReason"),
         )
 
 
@@ -593,6 +877,123 @@ def _deterministic_structured_payload(request: LlmRequest) -> dict[str, Any]:
     }
 
 
+def _last_user_message_text(messages: list[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = message.get("content", "")
+            return content if isinstance(content, str) else str(content)
+    return ""
+
+
+def _local_deterministic_tool_choice(
+    last_user_lower: str,
+    available: set[str],
+) -> tuple[str, dict[str, Any]] | None:
+    if (
+        ("append_only" in last_user_lower or "customer accounts" in last_user_lower or "sme_context" in last_user_lower)
+        and "mutate_context" in available
+    ):
+        return (
+            "mutate_context",
+            {
+                "action": "create",
+                "title": "Customer Accounts",
+                "node_kind": "collection",
+                "collection_mode": "append_only",
+                "department": "sales",
+            },
+        )
+    if (
+        ("dashboard" in last_user_lower or "sme_agent" in last_user_lower or ("wire" in last_user_lower and "conversation" in last_user_lower))
+        and "mutate_agent" in available
+    ):
+        return (
+            "mutate_agent",
+            {
+                "action": "create",
+                "name": "Pipeline Dashboard Agent",
+                "executor_kind": "llm",
+                "model": "claude-sonnet-4-6",
+                "department": "sales",
+                "prompt": "Generate a daily pipeline forecast dashboard from CRM opportunities.",
+            },
+        )
+    if (
+        "flag" in last_user_lower
+        and ("create" in last_user_lower or "add" in last_user_lower or "raise" in last_user_lower)
+        and "manage_flags" in available
+    ):
+        return (
+            "manage_flags",
+            {"action": "create", "severity": "warning", "summary": "Flag raised from chat"},
+        )
+    if ("pipeline" in last_user_lower or "forecast" in last_user_lower) and "get_report" in available:
+        return ("get_report", {"report_slug": "pipeline-forecast"})
+    if "renewal" in last_user_lower and "get_report" in available:
+        return ("get_report", {"report_slug": "upcoming-renewals"})
+    if "revenue" in last_user_lower and "impact" in last_user_lower and "get_report" in available:
+        return ("get_report", {"report_slug": "revenue-impact"})
+    if "health" in last_user_lower and "get_report" in available:
+        return ("get_report", {"report_slug": "account-health"})
+    if "pricing" in last_user_lower and "get_report" in available:
+        return ("get_report", {"report_slug": "pricing-insights"})
+    if (
+        ("account" in last_user_lower or "crm" in last_user_lower or "opportunity" in last_user_lower)
+        and "query_crm" in available
+    ):
+        entity = "opportunities" if "opportunity" in last_user_lower else "accounts"
+        return ("query_crm", {"entity": entity})
+    if ("search" in last_user_lower or "find" in last_user_lower) and "search_contexts" in available:
+        return ("search_contexts", {"query": ""})
+    if (
+        ("graph" in last_user_lower or "map" in last_user_lower or "org" in last_user_lower or "node" in last_user_lower)
+        and "get_org_graph" in available
+    ):
+        return ("get_org_graph", {})
+    return None
+
+
+def _synthesize_local_tool_result(
+    *,
+    tool_message: dict[str, Any],
+    force_required: bool,
+) -> str:
+    raw_content = tool_message.get("content", "")
+    parsed: dict[str, Any] | None = None
+    if isinstance(raw_content, str) and raw_content.strip():
+        try:
+            candidate = json.loads(raw_content)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except json.JSONDecodeError:
+            parsed = None
+    if force_required and parsed:
+        assessment = parsed.get("assessment", "worried")
+        advice = parsed.get("advice", "Review the proposed change before confirming.")
+        return (
+            f"The change assessment is {assessment}. {advice} "
+            "The change is held as a draft awaiting your confirmation."
+        )
+    if parsed:
+        if "node_count" in parsed or "edge_count" in parsed:
+            nodes = parsed.get("node_count", parsed.get("nodes", 0))
+            edges = parsed.get("edge_count", parsed.get("edges", 0))
+            return f"Org graph summary: {nodes} nodes and {edges} edges."
+        if "total" in parsed:
+            return f"Report total: {parsed.get('total')}."
+        if "count" in parsed:
+            return f"Found {parsed.get('count')} record(s)."
+        if parsed.get("ok") or parsed.get("success"):
+            title = parsed.get("title") or parsed.get("name") or "resource"
+            return f"Successfully updated {title}."
+        if "summary" in parsed:
+            return str(parsed["summary"])
+    tool_name = tool_message.get("name", "tool")
+    if isinstance(raw_content, str) and raw_content.strip():
+        return f"Results from {tool_name}: {raw_content[:500]}"
+    return f"Completed {tool_name} successfully."
+
+
 class LocalDeterministicProvider:
     def list_models(self) -> list[dict[str, str]]:
         return list(MODEL_CATALOG)
@@ -607,17 +1008,87 @@ class LocalDeterministicProvider:
             spec=spec,
         ) or Decimal("0.0001")
 
+        if request.tools:
+            last_user = _last_user_message_text(request.messages)
+            last_user_lower = last_user.lower()
+            simulate_saturation = bool(request.metadata.get("simulate_saturation")) or (
+                "simulate saturation" in last_user_lower
+            )
+            if simulate_saturation:
+                input_tokens = int(spec.context_window_tokens * 0.85)
+                cost_usd = _compute_cost(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    spec=spec,
+                ) or Decimal("0.0001")
+
+            ends_with_tool = bool(request.messages) and request.messages[-1].get("role") == "tool"
+            if ends_with_tool:
+                force_required = bool(request.metadata.get("force_required"))
+                text = _synthesize_local_tool_result(
+                    tool_message=request.messages[-1],
+                    force_required=force_required,
+                )
+                output_tokens = max(64, len(text) // 4)
+                return LlmResponse(
+                    text=text,
+                    model=request.model,
+                    provider="local_deterministic",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                    thinking="Synthesized tool results into response.",
+                    stop_reason="end_turn",
+                )
+
+            available = {tool["name"] for tool in request.tools}
+            choice = _local_deterministic_tool_choice(last_user_lower, available)
+            if choice is None:
+                response_text = (
+                    f"Here is a direct answer for your message ({len(last_user)} chars). "
+                    f"System context: {len(request.system)} chars."
+                )
+                if request.metadata:
+                    refs = request.metadata.get("references") or request.metadata.get("context_refs")
+                    if refs:
+                        response_text += f" References: {refs}."
+                return LlmResponse(
+                    text=response_text,
+                    model=request.model,
+                    provider="local_deterministic",
+                    input_tokens=input_tokens,
+                    output_tokens=max(64, len(response_text) // 4),
+                    cost_usd=cost_usd,
+                    thinking="Answering directly without external tool calls.",
+                    stop_reason="end_turn",
+                )
+
+            tool_name, tool_args = choice
+            return LlmResponse(
+                text="",
+                model=request.model,
+                provider="local_deterministic",
+                input_tokens=input_tokens,
+                output_tokens=64,
+                cost_usd=cost_usd,
+                tool_calls=(
+                    LlmToolCall(
+                        id=f"call_{uuid.uuid4().hex[:12]}",
+                        name=tool_name,
+                        arguments=tool_args,
+                    ),
+                ),
+                thinking=f"Calling {tool_name} to answer the request.",
+                stop_reason="tool_use",
+            )
+
         structured: dict[str, Any] | None = None
         if request.output_schema is not None:
             structured = _deterministic_structured_payload(request)
             text = json.dumps(structured, indent=2)
             output_tokens = max(output_tokens, len(text) // 4)
         else:
-            last_user = ""
-            for message in reversed(request.messages):
-                if message.get("role") == "user":
-                    last_user = message.get("content", "")
-                    break
+            last_user = _last_user_message_text(request.messages)
             text = (
                 f"Deterministic local response ({request.model}).\n"
                 f"System length: {len(request.system)} chars.\n"

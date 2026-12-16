@@ -74,5 +74,37 @@ Decision: Add a canvas **Display Mode** toggle (`Color by Node Type` for constru
 Background/Problem: Operators testing and running live DAG percolation need to see which agents are Off, On, or actively Running at a glance, trigger or cancel runs safely without committing stale outputs, and execute independent DAG branches concurrently.
 Decision Reason: Reusing `--status-off`, `--status-succeeded`, and `--status-running` tokens suppresses the construction rainbow during monitoring; cooperative cancellation checks in `executor.py` and `PATCH /v1/agents/{id}` prevent stopped or disabled agents from committing partial work; a bounded worker pool lets independent branches run in parallel.
 
+Decision: Mount an in-process **AIOrg MCP Server** on stateless **Streamable HTTP** (`/mcp` in `services/api`) with MCP tools calling shared `aiorg/*.py` domain functions directly, and route in-app chat tool execution through the same dispatcher—not internal HTTP loopback to `/v1/*`.
+Background/Problem: External MCP clients and the SPA chatbot both need auth-scoped product reads/writes without duplicating RBAC, lineage, and commit rules across separate services or handler-only code paths.
+Decision Reason: One Python domain layer keeps REST (`/v1/*`) and MCP bitwise consistent; moving handler-only assembly (e.g. graph) into `aiorg/` avoids drift. Stateless Streamable HTTP matches remote MCP clients while staying compatible with API Gateway/Lambda deployment.
+
+Decision: Standardize MCP and chat on a **12-tool composable catalog**: six read/query tools (`get_org_graph`, `search_contexts`, `get_context`, `get_agent`, `query_crm`, `get_report`) and six write/governance tools (`mutate_context`, `mutate_agent`, `mutate_crm`, `manage_flags`, `manage_access`, `manage_secrets`).
+Background/Problem: Coarse one-off tools (e.g. per-report endpoints) explode schema surface area; overly generic CRUD leaks storage shape and bypasses SME/commit guardrails.
+Decision Reason: Twelve composable primitives cover multi-hop org questions and authorized product actions with stable names for OAuth clients, OpenAPI, and the in-app assistant; write tools map to existing versioned commit, flags, RBAC, and secrets flows.
+
+Decision: Bake **template-backed SME guidance** and a **5-tier anti-practice gate** into `mutate_agent` and `mutate_context`: every response returns `advice` and `assessment` (`solid` | `good` | `neutral` | `worried` | `terrified`); `worried`/`terrified` holds an uncommitted `draft` unless `force: true`.
+Background/Problem: Agent and context edits need human enablement without silently committing anti-patterns that downstream DAG nodes would amplify.
+Decision Reason: Reusing `node_templates` and AIOrg SME rules inside the tool layer gives consistent advisory text for MCP, REST-backed flows, and chat `ui_cards`; deterministic `POST /v1/chat/threads/{id}/confirm-draft` can replay the exact staged tool call with `force: true` without LLM reinterpretation.
+
+Decision: Expose **Tier 2 OAuth 2.1 + PKCE** auto-discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/v1/oauth/register`, `/v1/oauth/authorize`, `/v1/oauth/token` with `authorization_code` + `refresh_token`, PKCE `S256`) and **Personal API Keys** (`aiorg_pat_…`) for both `/v1/*` and `/mcp`, with tenant **`mcp_policy`** and **`api_policy`** each `disabled | read_only | read_write`.
+Background/Problem: External MCP hosts (Cursor, Claude Desktop, etc.) expect standards-based login—not manual secret paste—and orgs need org-wide disable/read-only ceilings plus first-party REST access for scripts and integrations.
+Decision Reason: OAuth grants (`aiorg_mcp_…`) and PATs share `AuthContext` (`auth_channel`, `token_scope`); tenant policy clamps or forbids access; `read_only` rejects mutating REST methods while `/mcp` enforces per-tool; CORS exposes `WWW-Authenticate` and `Mcp-Session-Id` for browser discovery.
+
+Decision: Reorganize **Users & Access** as a **3-tab surface visible to all users** (`Groups & Permissions` | `MCP Access` | `API & Docs`), role-scoped by `is_admin`, with MCP Connect Card + OAuth consent, PAT management, **native shadcn OpenAPI explorer** from `/openapi.json`, and admin org-wide grant/key audit.
+Background/Problem: MCP and API access were implicit or admin-only; users could not self-serve connection, and operators lacked tenant policy knobs in-product.
+Decision Reason: One left-nav home mirrors how customers govern people, external AI clients, and programmatic access; embedding OpenAPI in-tab avoids extra npm dependencies while keeping `/docs` available for power users.
+
+Decision: Render the in-app chatbot as a **persistent docked right sidebar** (`ChatSidebar` in `AppShell`, header toggle + `⌘J`) backed by **`chat_threads` / `chat_messages`**, a typed stream (`thinking_delta`, tool events, `ui_card`, `usage_snapshot`), auto-collapsing thinking/tool disclosures, **≥ 80% context saturation** handoff to **Start New Chat** with `@`-referenced thread carryover, and **`usage_events`** metering (`source_type = 'chat_turn'`).
+Background/Problem: Operators need a command surface beside the graph that executes the same authorized actions as MCP, reflects live UI selection, and bills like other LLM usage without modal overlap with node configuration.
+Decision Reason: Docking shrinks `<main>` instead of obscuring the canvas; persisting threads enables cross-session work; saturation and `@`-reference prevent unbounded context; ledger rows align chat with existing billing architecture.
+
+Decision: When **`NodeDrawer` and `ChatSidebar` are both open**, render the drawer **non-modally** (no sheet overlay, non-trapping focus) immediately left of the chat column; apply chat **`ui_effects`** (`invalidate_keys`, `navigate`) to TanStack Query and open drawers so tool mutations refresh live UI.
+Background/Problem: Modal drawers and a full-screen chat overlay force context switching between inspecting a node and running multi-step tool-assisted edits.
+Decision Reason: Side-by-side panels match Cursor-style workflows; `ui_effects` tie MCP/chat mutations back to the SPA without requiring the user to manually refresh or re-open entities.
+
+Decision: Record MCP tool invocations and chat turns in **`usage_events`** with `source_type = 'mcp_tool'` and `source_type = 'chat_turn'` respectively (alongside existing `agent_run`, `agent_session`, and `embedding` sources).
+Background/Problem: Product MCP and the in-app assistant consume LLM and retrieval capacity that must appear on the same tenant billing ledger as graph agent runs.
+Decision Reason: Extending the single append-only ledger keeps Usage & Billing one source of truth without a parallel metering pipeline.
+
 
 
