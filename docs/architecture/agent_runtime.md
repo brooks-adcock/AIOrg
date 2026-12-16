@@ -22,7 +22,9 @@ How AIOrg executes agent nodes through a polymorphic **`LlmProvider`** layer, tr
 | **`bedrock`** | **`BedrockConverseProvider`**: `boto3` `bedrock-runtime` **Converse** API; maps canonical IDs (`claude-sonnet-4-6`, `claude-opus-4-6`, etc.) to Bedrock model / inference-profile IDs. | Production LLM execution (IAM auth, no third-party LLM SDK sprawl). |
 | **`local_deterministic`** | **`LocalDeterministicProvider`**: fixed, offline responses for fast unit tests. **Forbidden when `APP_ENV=prod`.** | CI and offline tests without network calls. |
 
-**Curated catalog (4 models):** `claude-sonnet-4-6`, `claude-opus-4-6`, `gemini-2.5-pro`, `gemini-2.5-flash`. `GET /v1/models` returns whatever subset `list_models()` exposes for the active backend and configured keys.
+**Curated catalog (4 models):** `claude-sonnet-4-6` (200k context), `claude-opus-4-6` (200k context), `gemini-2.5-pro` (1M context), `gemini-2.5-flash` (1M context). Each `ModelSpec` exposes `context_window_tokens` (used for chat saturation tracking), and `GET /v1/models` returns whatever subset `list_models()` exposes for the active backend and configured keys.
+
+**Structured tool-calling & provider thinking:** `LlmRequest.tools` and multi-turn `tool_calls` / `tool` messages are encoded natively across `AnthropicProvider`, `GeminiProvider`, `BedrockConverseProvider`, and `LocalDeterministicProvider`, returning structured `LlmResponse.tool_calls`, `thinking`, and `stop_reason`. When tools or `metadata["include_thinking"]` are requested (without `output_schema`), Anthropic and Bedrock enable extended thinking (`thinking: {"type": "enabled", "budget_tokens": 4096}`, omitting `temperature` and replaying raw `thinking` / `reasoningContent` blocks across tool-use turns) and Gemini 2.5 sets `generationConfig.thinkingConfig: {"includeThoughts": True}`.
 
 ### B. Execution Lifecycle (`services/api/code/aiorg/executor.py` & `services/worker/code/main.py`)
 

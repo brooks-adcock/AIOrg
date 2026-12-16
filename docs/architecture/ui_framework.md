@@ -79,12 +79,17 @@ Keep these token sets in sync with the data model
 
 ## Canonical patterns (copy these)
 
-- **App layout:** `src/components/app-shell.tsx` — top bar + left rail (`Operational Map`, `Connection Secrets` [gated by `can_manage_secrets`], `Red Flags`, `Accounts & Prospects`, `Reports`, divider, `Users & Access` [gated by `is_admin`], `Usage & Billing`) + `<main>` + optional `rightSidebar` slot. Header **Chat** toggle (`data-testid="chat-toggle-btn"`, `⌘J` kbd hint) calls `onToggleChat`; when open, `App.tsx` passes `<ChatSidebar open … />` as `rightSidebar` so chat docks beside the work area without covering the left nav.
-- **Chat sidebar:** `src/components/chat/chat-sidebar.tsx` — full-height column `w-[var(--chat-sidebar-width)]`, `border-l`, `bg-sidebar`; returns `null` when `open={false}`. Streams `POST /v1/chat/threads/{id}/messages` SSE events, thread history dropdown, `@` referenced-thread picker, and applies `ui_effects` from the assistant (graph/CRM/nav invalidation). Sends `ui_context` (`active_view`, selected node id/type) on each turn.
+- **App layout:** `src/components/app-shell.tsx` — top bar + left rail (`Operational Map`, `Connection Secrets` [gated by `can_manage_secrets`], `Red Flags`, `Accounts & Prospects`, `Reports`, divider, `Users & Access` [visible to all users; role-scoped inside by `is_admin`], `Usage & Billing`) + `<main>` + optional `rightSidebar` slot. Header **Chat** toggle (`data-testid="chat-toggle-btn"`, `⌘J` kbd hint) calls `onToggleChat`; when open, `App.tsx` passes `<ChatSidebar open … />` as `rightSidebar` so chat docks beside the work area without covering the left nav. (`ThemeToggle` in `src/components/theme-toggle.tsx` and the `next-themes` provider remain intact, though the icon is currently omitted from the top header.)
+- **Chat sidebar:** `src/components/chat/chat-sidebar.tsx` — full-height column `w-[var(--chat-sidebar-width)]`, `border-l`, `bg-sidebar`; returns `null` when `open={false}`. Streams `POST /v1/chat/threads/{id}/messages` SSE events, renders auto-collapsing `ThinkingDisclosure` (provider reasoning steps, intermediate tool-loop narration, and tool badges with `summary` text), thread history dropdown, `@` referenced-thread picker, ≥ 80% context saturation warning with `Start New Chat` carryover, and inline `QuickActionCard` items (`sme_draft_review` wired to `confirm-draft`, `entity_link` with **Open in Drawer**), and applies `ui_effects` from the assistant (graph/CRM/nav invalidation). Sends `ui_context` (`active_view`, selected node id/type) on each turn.
 - **Graph canvas:** `src/components/graph/org-graph.tsx` — `ReactFlow` with
   department swimlanes (`department-lanes.tsx`), custom four-phase auto-layout
   (`layout-graph.ts`), `Background`/`Controls`/`MiniMap`, token-colored edges
-  with `ArrowClosed` markers, and `fitView`. Right-clicking the canvas opens the
+  with `ArrowClosed` markers, and `fitView`. Accepts `focusNodeRequest` (`{ id, nonce }`)
+  from `App.tsx` so clicking **Open in Drawer** from chat switches to `Operational Map`,
+  selects the node, and smoothly pans via `setCenter` offset rightward by
+  `drawerEl.offsetWidth / (2 * targetZoom)` so the node centers in the visible strip
+  to the left of `NodeDrawer` (measuring `offsetWidth` rather than animated `left`).
+  Right-clicking the canvas opens the
   context menu (New node at click position, auto-layout, route reset). An
   upper-left **Display Mode** dropdown (`aiorg:graph-display-mode` in
   `sessionStorage`) switches between `Color by Node Type` (construction) and
@@ -145,5 +150,5 @@ Keep these token sets in sync with the data model
 
 `npm run lint` (oxlint + token lint) and `npm run build` (tsgo + vite) must both
 pass. Playwright E2E suites live in `services/ui/code/e2e/` (`node-wizard.spec.ts`,
-`highlighting.spec.ts`). For UI changes, also check the flow in the browser,
+`highlighting.spec.ts`, `mcp-and-chat.spec.ts`). For UI changes, also check the flow in the browser,
 including empty/error states, per the `design` skill.
