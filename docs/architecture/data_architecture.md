@@ -578,7 +578,7 @@ create table usage_events (
   agent_version_id uuid references agent_versions(id) on delete set null,
   source_type text not null check (source_type in ('agent_run', 'agent_session', 'embedding')),
   source_id uuid,
-  provider text not null, -- e.g. 'gemini', 'tavus', 'openai'
+  provider text not null, -- e.g. 'anthropic', 'google', 'bedrock', 'tavus'
   meter_kind text not null, -- e.g. 'llm_input_tokens', 'llm_output_tokens', 'video_seconds'
   quantity numeric(20, 6) not null check (quantity >= 0),
   unit text not null, -- e.g. 'token', 'second'
@@ -1004,7 +1004,7 @@ limit 20;
 ## 7. Cycle Validation Invariant
 
 Whenever an agent activates a new `agent_version`:
-1. Recompute `agent_dependencies` for the tenant via an exact FK join over `agent_version_outputs` and `agent_version_sources`:
+1. Recompute `agent_dependencies` for the tenant via an exact FK join over `agent_version_outputs` and `agent_version_sources` (excluding `python_connector` MCP hub nodes from propagating reactive cycles back into the graph):
    - `upstream_output.target_context_id = downstream_source.source_context_id` (where `downstream_source.triggers_run = true`), or
    - `upstream_output.target_agent_id = downstream.id` (where both agents are enabled).
 2. Run a recursive cycle check over `agent_dependencies` inside the same transaction; reject the activation if any path reaches its starting `agent_id`.
@@ -1014,5 +1014,5 @@ Whenever an agent activates a new `agent_version`:
 ## 8. Open Implementation Details (Deferred to Build)
 
 - **Embedding model & vector dimension:** `vector(1536)` is a placeholder; lock dimension to the chosen embedding model before first migration.
-- **Dispatcher transport:** On AWS, a lightweight EventBridge Scheduler / SQS consumer triggers the Lambda worker running Query B; locally, a simple polling loop in `services/api` runs the exact same handler.
+- **Dispatcher transport:** On AWS, a lightweight EventBridge Scheduler / SQS consumer triggers the Lambda worker running Query B; locally, `services/worker` (`services/worker/code/main.py`) runs a concurrent `ThreadPoolExecutor` polling loop (`SKIP LOCKED`) invoking the shared `aiorg/executor.py` handler.
 - **Connection pooling:** Standard `pgbouncer` / RDS Proxy once Lambda concurrency grows; direct pooled connections suffice for POC.

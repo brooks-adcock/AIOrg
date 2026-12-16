@@ -129,6 +129,7 @@ Returns all non-archived top-level `contexts` (`parent_context_id IS NULL`) and 
 - **Permission-scoped node payload:** When a caller's `effective_permission` on a node is `minimum`, the node entry returns only canvas card identity (`id`, `node_type`, `kind`, `title`, `department`, `is_enabled`, `effective_permission: "minimum"`, `x`, `y`), omitting internal operational fields (`description`, `subtitle`, `path`, `status`, `handler_ref`, `connector_type`, `schema_ref`, `open_flag_count`).
 - **Non-`minimum` context nodes** include canonical `path` (for wizard recommended-path matching and wiring).
 - **Non-`minimum` `python_connector` agent nodes** include resolved `connector_type` (for Connection Secrets dropdown filtering in the drawer/wizard).
+- **Live agent `status`:** Derived from `is_enabled` and `agent_runs`: `'off'` when `is_enabled = false`; otherwise `'running'` if any run is active, else the latest run's mapped status (`skipped_noop -> skipped`, `blocked_upstream -> blocked`, `pending`/`succeeded`/`failed` as-is), falling back to `config.canvas_status` (coercing stale static `'running'` to `'succeeded'`).
 
 **Response `200 OK`:**
 ```json
@@ -298,10 +299,13 @@ Returns the unified 5-tab drawer payload for an agent, connector, or specialist 
         "id": "01a25df0-...",
         "status": "succeeded",
         "trigger_reason": "commit",
+        "attempt_count": 1,
         "model": "claude-sonnet-4-6",
         "input_tokens": 1840,
         "output_tokens": 620,
         "cost_usd": "0.014820",
+        "status_message": "Updated Competitive Intelligence with Q4 positioning.",
+        "error_message": null,
         "langfuse_trace_id": "lf_trace_...",
         "nodelet_count": 1,
         "completed_nodelet_count": 1,
@@ -370,6 +374,8 @@ Returns the unified 5-tab drawer payload for an agent, connector, or specialist 
 
 #### `PATCH /v1/agents/{agent_id}`
 Updates the agent's shared node spine. Updating `is_enabled` requires `effective_permission == admin`; updating `name`, `description`, or `department` requires `effective_permission >= edit`.
+
+Setting `is_enabled: false` also cancels any `pending` or `running` `agent_runs` on the agent (`status = 'skipped_noop'`, `error_message = 'Stopped (node disabled)'`, `finished_at = now()`), and cooperative executor checks prevent stopped runs from committing outputs.
 
 Returns `400 Bad Request` (`NodeValidationError`) when the caller sets `is_enabled: true` on an agent whose active `agent_version` has `executor_kind = 'python_connector'` and `connection_id IS NULL` (connector must bind a Connection Secret before enabling).
 
@@ -987,7 +993,7 @@ Dev-only (`AUTH_MODE=dev_bypass`). Idempotently creates or updates the `dogfood`
 { "reset": true }
 ```
 
-When `reset` is `true`, clears and re-seeds dogfood data (including reactive starter `llm` agents and recomputed `agent_dependencies`) before applying the standard idempotent seed pass.
+When `reset` is `true`, clears and re-seeds dogfood data (including reactive starter `llm` agents and recomputed `agent_dependencies`) before applying the standard idempotent seed pass. On normal refreshes (`reset` omitted or `false`), existing `is_enabled` toggles, cleared document content, and sample CRM/issue records are preserved so UI reloads do not clobber operator dogfood state.
 
 **Response `200 OK`:** Seed summary payload (tenant id/slug and created/updated counts).
 

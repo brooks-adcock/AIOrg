@@ -24,7 +24,17 @@ How AIOrg executes agent nodes through a polymorphic **`LlmProvider`** layer, tr
 
 **Curated catalog (4 models):** `claude-sonnet-4-6`, `claude-opus-4-6`, `gemini-2.5-pro`, `gemini-2.5-flash`. `GET /v1/models` returns whatever subset `list_models()` exposes for the active backend and configured keys.
 
-**Manual runs:** `POST /v1/agents/{agent_id}/run` (requires `edit`) enqueues an immediate `pending` `agent_run` with `trigger_reason = manual` so operators can execute an enabled `llm` agent without waiting for upstream commits.
+### B. Execution Lifecycle (`services/api/code/aiorg/executor.py` & `services/worker/code/main.py`)
+
+- **Model `max_tokens` Resolution:** When `LlmRequest.max_tokens` is omitted, `AnthropicProvider` interrogates and caches per-model `max_tokens` from Anthropic `GET /v1/models`, while `GeminiProvider` and `BedrockConverseProvider` rely on provider/model defaults.
+- **Immediate Usage Metering:** Token counts and cost (`usage_events`, including `unit_cost_usd`) are persisted immediately after `LlmProvider.invoke()` returns—before structured output parsing or downstream commits—so even failed parses accurately meter real spend.
+- **Retries & Diagnostics:** Transient/LLM errors retry up to `MAX_RUN_ATTEMPTS = 3` (re-enqueuing the run as `pending` with backoff when no newer pending run exists). `GET /v1/agents/{agent_id}` exposes `attempt_count`, human-readable `status_message` (running activity, completion summary, or stop reason), and `error_message` for the drawer's `Status` tab.
+- **Manual Run, Stop & Disable Cancellation:**
+  - `POST /v1/agents/{agent_id}/run` (requires `edit`) enqueues an immediate `pending` run (`trigger_reason = 'manual'`).
+  - `POST /v1/agents/{agent_id}/stop` (requires `edit`) cancels any `pending` or `running` runs on the agent (`status = 'skipped_noop'`, `error_message = 'Stopped by user'`).
+  - Disabling an agent (`PATCH /v1/agents/{agent_id}` with `is_enabled: false`, or `scripts/turn_on_some.py`) likewise cancels its `pending`/`running` runs (`Stopped (node disabled)`).
+  - Cooperative cancellation checks in `executor.py` before and after `LlmProvider.invoke()` ensure stopped or disabled runs never commit downstream outputs.
+- **Concurrent Local Worker:** `services/worker/code/main.py` polls Postgres (`claim_ready_agent_runs` with `SKIP LOCKED`) every `WORKER_POLL_INTERVAL_SECONDS` (default `2`) and executes claimed runs concurrently in a `ThreadPoolExecutor` bounded by `WORKER_MAX_CONCURRENCY` (default `5`).
 
 ---
 

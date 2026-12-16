@@ -331,7 +331,7 @@ Relational `Agent -> Context` and `Agent -> Agent` (e.g. MCP connector boundary)
 
 ### `agent_dependencies`
 
-Materialized directed agent-to-agent dependency edges derived from active `agent_version_outputs` joined to `agent_version_sources` (plus direct `target_agent_id` edges), cycle-checked on version activation and used for glitch-free wave scheduling.
+Materialized directed agent-to-agent dependency edges derived from active `agent_version_outputs` joined to `agent_version_sources` (plus direct `target_agent_id` edges, excluding `python_connector` MCP hub nodes from propagating reactive cycles), cycle-checked on version activation and used for glitch-free wave scheduling.
 
 - **RLS:** Tenant-isolated (`tenant_id`).
 
@@ -406,7 +406,7 @@ Glitch-free wave execution queue and immutable run audit log.
 | `langfuse_trace_id` | `text` | `NULL` | | Correlating trace ID in Langfuse observability. |
 | `nodelet_count` | `integer` | `NOT NULL DEFAULT 1` | `CHECK (nodelet_count > 0)` | Number of parallel internal sub-tasks (nodelets) spawned by this run. |
 | `completed_nodelet_count` | `integer` | `NOT NULL DEFAULT 0` | `CHECK (completed_nodelet_count >= 0)` | Number of nodelets completed so far. |
-| `error_message` | `text` | `NULL` | | Error diagnostic when `status = 'failed'`. |
+| `error_message` | `text` | `NULL` | | Error diagnostic when `status = 'failed'`, transient activity/retry detail while `running`/`pending`, or stop reason (`Stopped by user`, `Stopped (node disabled)`) when `skipped_noop`. |
 | `started_at` | `timestamptz` | `NULL` | | Timestamp when a worker transitioned the run to `running`. |
 | `finished_at` | `timestamptz` | `NULL` | | Timestamp when the run reached a terminal status. |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Row creation timestamp. |
@@ -465,7 +465,7 @@ Append-only usage and cost ledger across LLM runs, specialist sessions, and embe
 | `agent_version_id` | `uuid` | `NULL` | `FK -> agent_versions(id) ON DELETE SET NULL` | Associated agent version. |
 | `source_type` | `text` | `NOT NULL` | `CHECK (source_type IN ('agent_run', 'agent_session', 'embedding'))` | Subsystem that generated the usage event. |
 | `source_id` | `uuid` | `NULL` | | ID of the originating `agent_runs`, `agent_sessions`, or `context_versions` row. |
-| `provider` | `text` | `NOT NULL` | | Provider name (`anthropic`, `openai`, `gemini`, `tavus`). |
+| `provider` | `text` | `NOT NULL` | | Provider name (`anthropic`, `google`, `bedrock`, `local_deterministic`, `tavus`). |
 | `meter_kind` | `text` | `NOT NULL` | | Metered resource (`llm_input_tokens`, `llm_output_tokens`, `video_seconds`, `embedding_tokens`). |
 | `quantity` | `numeric(20,6)` | `NOT NULL` | `CHECK (quantity >= 0)` | Consumed quantity in `unit`. |
 | `unit` | `text` | `NOT NULL` | | Measurement unit (`token`, `second`). |

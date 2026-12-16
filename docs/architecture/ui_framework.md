@@ -51,9 +51,12 @@ map it under `@theme inline`), not a literal in a component.
   `contexts.node_kind` / `executor_kind` (specialist agents use
   `agent-specialist` and label "Specialist Agent"). Use via `NODE_KIND_CLASS` in
   `src/lib/graph-types.ts`.
-- **Domain — run statuses:** `--status-pending|running|succeeded|skipped|failed|blocked`.
-  Mirror `agent_runs.status`. Use via `STATUS_DOT` / `StatusBadge`.
-- **Canvas:** `--canvas`, `--canvas-grid` for the graph surface.
+- **Domain — run statuses:** `--status-pending|running|succeeded|skipped|failed|blocked|off`.
+  Mirror `agent_runs.status` plus unified `'off'` when `is_enabled === false`.
+  Use via `STATUS_DOT` / `StatusBadge` and `STATUS_HIGHLIGHT_CLASS` in
+  `src/lib/graph-types.ts`.
+- **Canvas & swimlanes:** `--canvas`, `--canvas-grid` for the graph surface, and
+  `--lane-band-a`, `--lane-band-b`, `--lane-border` for department swimlanes.
 - **Charts:** `--chart-1..5` (follow the `dataviz` skill when building charts).
 
 Keep these token sets in sync with the data model
@@ -73,24 +76,52 @@ Keep these token sets in sync with the data model
 
 ## Canonical patterns (copy these)
 
-- **App layout:** `src/components/app-shell.tsx` — top bar + left rail + `<main>`.
+- **App layout:** `src/components/app-shell.tsx` — top bar + left rail (`Operational Map`, `Connection Secrets` [gated by `can_manage_secrets`], `Red Flags`, `Accounts & Prospects`, `Reports`, divider, `Users & Access` [gated by `is_admin`], `Usage & Billing`) + `<main>`.
 - **Graph canvas:** `src/components/graph/org-graph.tsx` — `ReactFlow` with
-  `Background`/`Controls`/`MiniMap`, token-colored edges with `ArrowClosed`
-  markers, `fitView`. Because each node exposes a single source/target handle,
-  `org-graph` assigns every edge a per-side slot (grouping by shared source and
-  shared target, ordered by the opposite end's height) so connectors fan out
-  along a node's side instead of stacking on one point; the slot is recomputed
-  from live positions, so it holds during manual dragging.
+  department swimlanes (`department-lanes.tsx`), custom four-phase auto-layout
+  (`layout-graph.ts`), `Background`/`Controls`/`MiniMap`, token-colored edges
+  with `ArrowClosed` markers, and `fitView`. Right-clicking the canvas opens the
+  context menu (New node at click position, auto-layout, route reset). An
+  upper-left **Display Mode** dropdown (`aiorg:graph-display-mode` in
+  `sessionStorage`) switches between `Color by Node Type` (construction) and
+  `Color by Status` (monitoring — Off/On/Active card and outbound-edge
+  treatments, polling `GET /v1/graph` every 2s). Because each node exposes a
+  single source/target handle, `org-graph` assigns every edge a per-side slot
+  (grouping by shared source and shared target, ordered by the opposite end's
+  height) so connectors fan out along a node's side instead of stacking on one
+  point; the slot is recomputed from live positions, so it holds during manual
+  dragging.
 - **Custom edge:** `src/components/graph/routed-step-edge.tsx` — orthogonal
   rounded step router with draggable segments; offsets its endpoints by the slot
-  above (`slotOffset`) to render the fan-out.
+  above (`slotOffset`) to render the fan-out, honors `prefers-reduced-motion`
+  for animated edges, and reflects Display Mode status strokes.
 - **Custom node:** `src/components/graph/graph-node.tsx` — one registered
-  `nodeType`, color accent from `NODE_KIND_CLASS`, left target + right source
-  handles, optional `StatusBadge`. Copy this shape for new node types.
+  `nodeType`, color accent from `NODE_KIND_CLASS` (Node Type mode) or
+  `STATUS_HIGHLIGHT_CLASS` (Status mode), left target + right source handles,
+  top header bar with icon + `NODE_KIND_LABEL`, and a wrapping bottom pill row
+  for red flags, collection mode, structured/restricted badges, and consolidated
+  `StatusBadge` (including `'off'`). Copy this shape for new node types.
 - **Status pill:** `src/components/graph/status-badge.tsx`.
+- **Node drawer:** `src/components/graph/node-drawer.tsx` — unified right-hand
+  `Sheet` with pinned header (`name`, `description`, `type`, `on/off` toggle)
+  and five shared top tabs (`Configure | Status | Connections | Flags | Access`),
+  including `Run now` / `Stop` actions, live `status_message` / `error_message` /
+  `attempt_count`, and unbound-connector warnings.
+- **Context expand modal:** `src/components/graph/context-expand-dialog.tsx` —
+  near-full-viewport `Dialog` (~90vw × 88vh) for `document`/`guidance` and
+  `collection` (left item navigator + full-height scrolling markdown editor/view).
+- **Node Creation Wizard:** `src/components/graph/node-wizard-dialog.tsx` —
+  3-section multi-step wizard (`Agent`, `Context`, `Connector`) backed by
+  `src/lib/connector-catalog.ts` (8 providers), top-left Back button, and
+  trailing dashed Blank tile.
+- **Admin & domain views:** `src/components/secrets/connection-secrets-view.tsx`
+  (`Connection Secrets`), `src/components/access/users-access-view.tsx`
+  (`Users & Access`), `src/components/crm/accounts-view.tsx`, and
+  `src/components/reports/reports-view.tsx`.
 
 ## Verify before claiming done
 
 `npm run lint` (oxlint + token lint) and `npm run build` (tsgo + vite) must both
-pass. For UI changes, also check the flow in the browser, including empty/error
-states, per the `design` skill.
+pass. Playwright E2E suites live in `services/ui/code/e2e/` (`node-wizard.spec.ts`,
+`highlighting.spec.ts`). For UI changes, also check the flow in the browser,
+including empty/error states, per the `design` skill.

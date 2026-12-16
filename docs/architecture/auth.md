@@ -47,7 +47,7 @@ Groups (`rbac_groups`) can be assigned permissions at two scopes:
 
 - **Workspace views (top):**
   - `Operational Map`
-  - `Connection Secrets` *(tenant-admin gated)*
+  - `Connection Secrets` *(gated by `can_manage_secrets` or `is_tenant_admin`)*
   - `Red Flags`
   - `Accounts & Prospects`
   - `Reports`
