@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { PlusIcon, SearchIcon } from 'lucide-react'
+import {
+  CompassIcon,
+  FileTextIcon,
+  LayersIcon,
+  PencilIcon,
+  PlusIcon,
+  SearchIcon,
+  XIcon,
+  type LucideIcon,
+} from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogTitle,
@@ -13,10 +23,15 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Separator } from '@/components/ui/separator'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
-import { NODE_KIND_CLASS, NODE_KIND_LABEL, type NodeKind } from '@/lib/graph-types'
+import {
+  NODE_KIND_CLASS,
+  NODE_KIND_LABEL,
+  departmentLabel,
+  type CollectionMode,
+} from '@/lib/graph-types'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
@@ -61,12 +76,20 @@ type ContextDetail = {
   id: string
   parent_context_id: string | null
   node_kind: 'document' | 'guidance' | 'collection'
-  collection_mode: 'append_only' | 'keyed' | null
+  collection_mode: CollectionMode | null
   path: string
   title: string
+  description?: string
+  department?: string
+  is_enabled?: boolean
   effective_permission: EffectivePermission
   configure: ContextConfigure
   status?: { child_count?: number }
+}
+
+const COLLECTION_MODE_LABEL: Record<CollectionMode, string> = {
+  append_only: 'Append-only',
+  keyed: 'Keyed',
 }
 
 type VersionSnapshot = {
@@ -107,15 +130,35 @@ async function loadVersion(contextId: string, versionId: string): Promise<Versio
   return data
 }
 
-function contextKindLabel(kind: string): string {
-  if (kind === 'document' || kind === 'guidance' || kind === 'collection') {
-    return NODE_KIND_LABEL[kind as NodeKind]
-  }
-  return kind
+type ContextKind = 'document' | 'guidance' | 'collection'
+
+const CONTEXT_KIND_ICON: Record<ContextKind, LucideIcon> = {
+  document: FileTextIcon,
+  guidance: CompassIcon,
+  collection: LayersIcon,
+}
+
+function ContextTypeIdentity({ kind }: { kind: ContextKind }) {
+  const kindClass = NODE_KIND_CLASS[kind]
+  const Icon = CONTEXT_KIND_ICON[kind]
+  return (
+    <div className="flex min-w-0 items-center gap-2" data-testid="context-expand-type-header">
+      <span className={cn('grid size-6 shrink-0 place-items-center rounded-md bg-muted', kindClass.text)}>
+        <Icon className="size-3.5" />
+      </span>
+      <span className={cn('truncate text-xs font-semibold uppercase tracking-wide', kindClass.text)}>
+        {NODE_KIND_LABEL[kind]}
+      </span>
+    </div>
+  )
 }
 
 function canEditPermission(permission: EffectivePermission): boolean {
   return permission === 'edit' || permission === 'admin'
+}
+
+function canAdminPermission(permission: EffectivePermission): boolean {
+  return permission === 'admin'
 }
 
 function formatPropertyValue(value: unknown): string {
@@ -188,7 +231,12 @@ export function ContextExpandDialog({
   const [creatingChild, setCreatingChild] = useState(false)
   const [childSearch, setChildSearch] = useState('')
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('document')
+  const [editingProperties, setEditingProperties] = useState(false)
   const [propertiesMode, setPropertiesMode] = useState<PropertiesEditorMode>('fields')
+  const [headerTitle, setHeaderTitle] = useState('')
+  const [headerDescription, setHeaderDescription] = useState('')
+  const [savingHeader, setSavingHeader] = useState(false)
+  const [togglingEnabled, setTogglingEnabled] = useState(false)
   const [draftProperties, setDraftProperties] = useState<Record<string, unknown>>({})
   const [propertiesJson, setPropertiesJson] = useState('{}')
   const [draftMarkdown, setDraftMarkdown] = useState('')
@@ -204,6 +252,7 @@ export function ContextExpandDialog({
   const isCollection = root?.node_kind === 'collection'
   const collectionMode = root?.collection_mode ?? null
   const activeDocId = activeDoc?.id ?? null
+  const headerTarget = creatingChild ? null : (activeDoc ?? root)
 
   const versionsWithCurrent = useMemo(() => {
     if (!activeDoc) return []
@@ -225,6 +274,36 @@ export function ContextExpandDialog({
     canEditPermission(activeDoc?.effective_permission ?? root?.effective_permission ?? 'view') &&
     !appendOnlyChildFrozen
 
+  const canEditHeader = Boolean(headerTarget) && canEditPermission(headerTarget!.effective_permission)
+  const canAdminHeader = Boolean(headerTarget) && canAdminPermission(headerTarget!.effective_permission)
+
+  const savedHeaderTitle = headerTarget?.title ?? ''
+  const savedHeaderDescription = headerTarget?.description ?? ''
+  const isHeaderDirty =
+    Boolean(headerTarget) &&
+    !creatingChild &&
+    (headerTitle.trim() !== savedHeaderTitle.trim() || headerDescription !== savedHeaderDescription)
+
+  const savedMarkdown = activeDoc?.configure.markdown ?? ''
+  const savedPropertiesJson = useMemo(
+    () => JSON.stringify(activeDoc?.configure.properties ?? {}, null, 2),
+    [activeDoc],
+  )
+  const isMarkdownDirty = Boolean(activeDoc) && !creatingChild && draftMarkdown !== savedMarkdown
+  const isPropertiesDirty = useMemo(() => {
+    if (!activeDoc || creatingChild) return false
+    if (propertiesMode === 'json') {
+      return propertiesJson !== savedPropertiesJson
+    }
+    return JSON.stringify(draftProperties, null, 2) !== savedPropertiesJson
+  }, [activeDoc, creatingChild, draftProperties, propertiesJson, propertiesMode, savedPropertiesJson])
+  const isDocumentDirty = isMarkdownDirty || isPropertiesDirty
+
+  const syncHeaderFields = useCallback((target: ContextDetail | null) => {
+    setHeaderTitle(target?.title ?? '')
+    setHeaderDescription(target?.description ?? '')
+  }, [])
+
   const refreshRoot = useCallback(async () => {
     if (!contextId) return null
     const data = await loadContext(contextId)
@@ -238,12 +317,13 @@ export function ContextExpandDialog({
       try {
         const data = await loadContext(docId)
         setActiveDoc(data)
+        syncHeaderFields(data)
         return data
       } finally {
         setDocLoading(false)
       }
     },
-    [],
+    [syncHeaderFields],
   )
 
   useEffect(() => {
@@ -256,13 +336,17 @@ export function ContextExpandDialog({
       setActiveDoc(null)
       setSelectedChildId(null)
       setCreatingChild(false)
+      setEditingProperties(false)
+      setPropertiesMode('fields')
       setWorkspaceMode('document')
       setSelectedVersionId(null)
       setVersionSnapshot(null)
+      syncHeaderFields(null)
       try {
         const data = await loadContext(contextId)
         if (cancelled) return
         setRoot(data)
+        syncHeaderFields(data)
         if (data.node_kind !== 'collection') {
           setActiveDoc(data)
         }
@@ -277,12 +361,13 @@ export function ContextExpandDialog({
     return () => {
       cancelled = true
     }
-  }, [open, contextId])
+  }, [open, contextId, syncHeaderFields])
 
   useEffect(() => {
     if (!open) {
       setChildSearch('')
       setChangeSummary('')
+      setEditingProperties(false)
     }
   }, [open])
 
@@ -342,10 +427,84 @@ export function ContextExpandDialog({
     return draftProperties
   }
 
+  function resetHeaderDetails() {
+    setHeaderTitle(savedHeaderTitle)
+    setHeaderDescription(savedHeaderDescription)
+  }
+
+  function resetDocumentDraft() {
+    if (!activeDoc) return
+    const props = activeDoc.configure.properties ?? {}
+    setDraftProperties(props)
+    setPropertiesJson(JSON.stringify(props, null, 2))
+    setDraftMarkdown(activeDoc.configure.markdown ?? '')
+    setChangeSummary('')
+    setEditingProperties(false)
+    setPropertiesMode('fields')
+  }
+
+  async function saveHeaderDetails() {
+    if (!headerTarget || !canEditHeader || !headerTitle.trim()) return
+    setSavingHeader(true)
+    try {
+      const res = await fetch(`${apiBase}/v1/contexts/${headerTarget.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: headerTitle.trim(),
+          description: headerDescription,
+        }),
+      })
+      const data = (await res.json()) as { detail?: string }
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      toast.success('Saved')
+      const refreshedRoot = await refreshRoot()
+      if (activeDocId) {
+        await refreshActiveDoc(activeDocId)
+      } else if (refreshedRoot) {
+        syncHeaderFields(refreshedRoot)
+      }
+      onSaved?.()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not save details')
+    } finally {
+      setSavingHeader(false)
+    }
+  }
+
+  async function handleTurnOn() {
+    if (!headerTarget || !canAdminHeader) return
+    setTogglingEnabled(true)
+    try {
+      const res = await fetch(`${apiBase}/v1/contexts/${headerTarget.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_enabled: true }),
+      })
+      const data = (await res.json()) as { detail?: string }
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      toast.success('Turned on')
+      const refreshedRoot = await refreshRoot()
+      if (activeDocId) {
+        await refreshActiveDoc(activeDocId)
+      } else if (refreshedRoot) {
+        syncHeaderFields(refreshedRoot)
+      }
+      onSaved?.()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not turn on node')
+    } finally {
+      setTogglingEnabled(false)
+    }
+  }
+
   async function handleSelectChild(childId: string) {
     setCreatingChild(false)
     setSelectedChildId(childId)
     setWorkspaceMode('document')
+    setEditingProperties(false)
+    setPropertiesMode('fields')
+    setChangeSummary('')
     setSelectedVersionId(null)
     setVersionSnapshot(null)
     try {
@@ -360,6 +519,8 @@ export function ContextExpandDialog({
     setSelectedChildId(null)
     setActiveDoc(null)
     setWorkspaceMode('document')
+    setEditingProperties(false)
+    setPropertiesMode('fields')
     setSelectedVersionId(null)
     setVersionSnapshot(null)
     setNewItemKey('')
@@ -390,9 +551,12 @@ export function ContextExpandDialog({
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       toast.success('Item created')
       setCreatingChild(false)
+      setEditingProperties(false)
+      setPropertiesMode('fields')
       const refreshed = await refreshRoot()
       if (refreshed) setRoot(refreshed)
       setActiveDoc(data)
+      syncHeaderFields(data)
       setSelectedChildId(data.id)
       onSaved?.()
     } catch (err) {
@@ -420,6 +584,8 @@ export function ContextExpandDialog({
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       toast.success('New version committed')
       setChangeSummary('')
+      setEditingProperties(false)
+      setPropertiesMode('fields')
       if (contextId) await refreshRoot()
       await refreshActiveDoc(activeDocId)
       onSaved?.()
@@ -444,6 +610,8 @@ export function ContextExpandDialog({
       if (contextId) await refreshRoot()
       await refreshActiveDoc(activeDocId)
       setWorkspaceMode('document')
+      setEditingProperties(false)
+      setPropertiesMode('fields')
       setSelectedVersionId(null)
       setVersionSnapshot(null)
       onSaved?.()
@@ -454,66 +622,208 @@ export function ContextExpandDialog({
     }
   }
 
+  function renderCloseButton() {
+    return (
+      <DialogClose asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          data-testid="context-expand-close-btn"
+          className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+        >
+          <XIcon className="size-4" />
+          <span className="sr-only">Close</span>
+        </Button>
+      </DialogClose>
+    )
+  }
+
+  function collapsePropertiesEditor() {
+    if (propertiesMode === 'json') {
+      try {
+        const parsed = JSON.parse(propertiesJson) as unknown
+        if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') {
+          toast.error('Properties JSON must be an object')
+          return
+        }
+        setDraftProperties(parsed as Record<string, unknown>)
+      } catch {
+        toast.error('Fix JSON before closing properties editor')
+        return
+      }
+    }
+    setEditingProperties(false)
+  }
+
   function renderWorkspaceHeader() {
     const doc = creatingChild ? null : activeDoc
-    const title = creatingChild ? 'New collection item' : (doc?.title ?? root?.title ?? 'Context')
-    const path = doc?.path ?? (creatingChild ? root?.path : root?.path)
+    const title = creatingChild ? 'New collection item' : (headerTarget?.title ?? 'Context')
+    const path = doc?.path ?? root?.path
     const kind = doc?.node_kind ?? (creatingChild ? 'document' : root?.node_kind)
     const versionNum = doc?.configure.version_num
+    const isOff = Boolean(!creatingChild && headerTarget && headerTarget.is_enabled === false)
+    const headerBusy = saving || savingHeader || togglingEnabled
 
     return (
-      <div className="flex shrink-0 flex-col gap-2 border-b border-border px-4 py-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
+      <div className="flex shrink-0 flex-col gap-3 border-b border-border bg-card px-4 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {kind ? <ContextTypeIdentity kind={kind} /> : null}
+            {!creatingChild && headerTarget?.department ? (
+              <Badge
+                variant="outline"
+                data-testid="context-expand-department"
+                className="text-xs font-normal text-muted-foreground"
+              >
+                {departmentLabel(headerTarget.department)}
+              </Badge>
+            ) : null}
+            {!creatingChild && !activeDoc && collectionMode ? (
+              <Badge variant="secondary" className="text-xs font-normal">
+                {COLLECTION_MODE_LABEL[collectionMode]}
+              </Badge>
+            ) : null}
+            {versionNum != null ? (
+              <Badge variant="secondary" className="text-xs font-normal">
+                v{versionNum}
+              </Badge>
+            ) : null}
+          </div>
+          {renderCloseButton()}
+        </div>
+
+        {isOff ? (
+          <div
+            data-testid="context-expand-off-banner"
+            className="flex items-center justify-between gap-3 rounded-lg border border-status-off/60 bg-muted/70 px-3 py-2"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="inline-block size-2.5 shrink-0 rounded-full bg-status-off" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                  Node is turned off
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Execution and downstream triggers are paused while this node is off.
+                </p>
+              </div>
+            </div>
+            {canAdminHeader ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                className="shrink-0"
+                disabled={headerBusy}
+                onClick={() => void handleTurnOn()}
+              >
+                Turn on
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {creatingChild ? (
+          <div className="min-w-0 space-y-0.5">
             <DialogTitle className="text-left text-base sm:text-lg">{title}</DialogTitle>
             {path ? (
               <p className="truncate font-mono text-xs text-muted-foreground">{path}</p>
             ) : null}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {kind ? (
-              <Badge
-                variant="outline"
-                className={cn(
-                  'capitalize',
-                  kind in NODE_KIND_CLASS
-                    ? NODE_KIND_CLASS[kind as NodeKind].text
-                    : undefined,
-                )}
-              >
-                {contextKindLabel(kind)}
-              </Badge>
+        ) : (
+          <div className="min-w-0 space-y-1">
+            <DialogTitle className="sr-only">{title}</DialogTitle>
+            {canEditHeader ? (
+              <>
+                <Label htmlFor="context-expand-title-input" className="sr-only">
+                  Title
+                </Label>
+                <input
+                  id="context-expand-title-input"
+                  type="text"
+                  aria-label="Title"
+                  value={headerTitle}
+                  disabled={headerBusy}
+                  placeholder="Add title…"
+                  onChange={(e) => setHeaderTitle(e.target.value)}
+                  className="-mx-2 w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-lg font-semibold leading-snug text-foreground transition-colors hover:border-border/60 hover:bg-muted/40 focus-visible:border-input focus-visible:bg-background focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                />
+                <Label htmlFor="context-expand-description-input" className="sr-only">
+                  Description
+                </Label>
+                <textarea
+                  id="context-expand-description-input"
+                  aria-label="Description"
+                  rows={1}
+                  value={headerDescription}
+                  disabled={headerBusy}
+                  placeholder="Add a description…"
+                  onChange={(e) => setHeaderDescription(e.target.value)}
+                  className="-mx-2 w-full resize-none rounded-md border border-transparent bg-transparent px-2 py-1 text-sm leading-snug text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/40 focus-visible:border-input focus-visible:bg-background focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                />
+              </>
+            ) : (
+              <>
+                <h2 className="text-lg font-semibold leading-snug text-foreground">{title}</h2>
+                {savedHeaderDescription ? (
+                  <p className="text-sm leading-snug text-muted-foreground">
+                    {savedHeaderDescription}
+                  </p>
+                ) : null}
+              </>
+            )}
+            {path ? (
+              <p className="truncate font-mono text-xs text-muted-foreground">{path}</p>
             ) : null}
-            {versionNum != null ? <Badge variant="secondary">v{versionNum}</Badge> : null}
+            {canEditHeader && isHeaderDirty ? (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={headerBusy || !headerTitle.trim()}
+                  onClick={() => void saveHeaderDetails()}
+                >
+                  {savingHeader ? 'Saving…' : 'Save details'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={headerBusy}
+                  onClick={resetHeaderDetails}
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : null}
           </div>
-        </div>
+        )}
+
         {!creatingChild && activeDoc ? (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={workspaceMode === 'document' ? 'default' : 'outline'}
-              onClick={() => {
+          <Tabs
+            value={workspaceMode}
+            onValueChange={(next) => {
+              if (next === 'document') {
                 setWorkspaceMode('document')
                 setSelectedVersionId(null)
                 setVersionSnapshot(null)
-              }}
-            >
-              Edit / View Document
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={workspaceMode === 'history' ? 'default' : 'outline'}
-              onClick={() => {
+              } else if (next === 'history') {
                 setWorkspaceMode('history')
                 const current = versionsWithCurrent.find((v) => v.is_current)
                 setSelectedVersionId(current?.id ?? versionsWithCurrent[0]?.id ?? null)
-              }}
-            >
-              Version History ({versionsWithCurrent.length})
-            </Button>
-          </div>
+              }
+            }}
+          >
+            <TabsList>
+              <TabsTrigger value="document" className="text-xs">
+                Document
+              </TabsTrigger>
+              <TabsTrigger value="history" className="text-xs">
+                Version History ({versionsWithCurrent.length})
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
         ) : null}
       </div>
     )
@@ -523,7 +833,7 @@ export function ContextExpandDialog({
     if (creatingChild) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="max-h-[40%] shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
+          <div className="max-h-2/5 shrink-0 space-y-3 overflow-y-auto border-b border-border p-4">
             <p className="text-sm text-muted-foreground">
               Create a child context inside this {collectionMode === 'append_only' ? 'append-only' : 'keyed'}{' '}
               collection.
@@ -538,10 +848,28 @@ export function ContextExpandDialog({
                 <Input value={newItemTitle} onChange={(e) => setNewItemTitle(e.target.value)} />
               </div>
             </div>
-            <StatBlock label="Properties" />
-            {renderPropertiesSection(true)}
+            {editingProperties ? (
+              <div className="space-y-3 pt-1">
+                <StatBlock label="Properties" onDone={collapsePropertiesEditor} />
+                {renderPropertiesSection(true)}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <PropertyBadges properties={draftProperties} />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setEditingProperties(true)}
+                >
+                  <PencilIcon className="size-3.5" />
+                  <span>Edit properties</span>
+                </Button>
+              </div>
+            )}
           </div>
-          <div className="flex min-h-48 flex-1 flex-col gap-2 p-4">
+          <div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
             <Label>Markdown body</Label>
             <Textarea
               className="min-h-0 flex-1 resize-none field-sizing-fixed overflow-auto font-mono text-sm"
@@ -549,9 +877,9 @@ export function ContextExpandDialog({
               onChange={(e) => setDraftMarkdown(e.target.value)}
             />
           </div>
-          <div className="flex shrink-0 flex-col gap-3 border-t border-border p-4 sm:flex-row sm:items-end">
+          <div className="flex shrink-0 flex-col gap-3 border-t border-border bg-card px-4 py-3 sm:flex-row sm:items-end">
             <div className="grid flex-1 gap-1">
-              <Label>Change summary</Label>
+              <Label className="text-xs">Change summary</Label>
               <Input value={newItemSummary} onChange={(e) => setNewItemSummary(e.target.value)} />
             </div>
             <Button type="button" disabled={saving} onClick={() => void handleCreateChild()}>
@@ -614,7 +942,7 @@ export function ContextExpandDialog({
               <p className="p-4 text-sm text-muted-foreground">Loading version…</p>
             ) : versionSnapshot ? (
               <>
-                <div className="max-h-[40%] shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
+                <div className="max-h-2/5 shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-sm font-medium">Snapshot · v{versionSnapshot.version_num}</p>
                     {editable && !versionSnapshot.is_current ? (
@@ -650,7 +978,7 @@ export function ContextExpandDialog({
                     </div>
                   ) : null}
                 </div>
-                <div className="flex min-h-48 flex-1 flex-col gap-2 p-4">
+                <div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
                   <Label>Markdown body</Label>
                   <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/30 p-3 font-mono text-sm">
                     {versionSnapshot.markdown || '—'}
@@ -667,56 +995,123 @@ export function ContextExpandDialog({
 
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="max-h-[40%] shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
-          {appendOnlyChildFrozen ? (
+        {appendOnlyChildFrozen ? (
+          <div className="shrink-0 border-b border-border px-4 py-2.5">
             <p className="rounded-md border border-border bg-muted/30 px-3 py-2 text-sm text-muted-foreground">
               This item lives in an append-only collection and is immutable after version 1. Add
               new records with <span className="font-medium text-foreground">+ New Item</span> in the
               left rail.
             </p>
-          ) : null}
-          <StatBlock label="Properties" />
-          {renderPropertiesSection(editable)}
-        </div>
-        <Separator className="mt-4 shrink-0" />
-        <div className="flex min-h-48 flex-1 flex-col gap-2 p-4">
-          <Label>Markdown body</Label>
+          </div>
+        ) : null}
+        {editingProperties && editable ? (
+          <div className="max-h-2/5 shrink-0 space-y-3 overflow-y-auto border-b border-border p-4">
+            <StatBlock label="Properties" onDone={collapsePropertiesEditor} />
+            {renderPropertiesSection(true)}
+          </div>
+        ) : (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <PropertyBadges properties={draftProperties} />
+              {isPropertiesDirty ? (
+                <Badge
+                  variant="outline"
+                  className="border-status-pending/60 text-xs font-normal text-status-pending"
+                >
+                  Properties modified
+                </Badge>
+              ) : null}
+            </div>
+            {editable ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="context-expand-edit-properties-btn"
+                className="h-7 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setEditingProperties(true)}
+              >
+                <PencilIcon className="size-3.5" />
+                <span>Edit properties</span>
+              </Button>
+            ) : null}
+          </div>
+        )}
+        <div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label>Markdown body</Label>
+            <div className="flex items-center gap-1.5">
+              {activeDoc.configure.version_num != null ? (
+                <Badge variant="outline" className="text-xs font-normal">
+                  v{activeDoc.configure.version_num}
+                </Badge>
+              ) : null}
+              {isDocumentDirty ? (
+                <Badge
+                  variant="outline"
+                  data-testid="context-expand-dirty-badge"
+                  className="border-status-pending/60 text-xs font-normal text-status-pending"
+                >
+                  {activeDoc.configure.version_num != null
+                    ? `${isMarkdownDirty && !isPropertiesDirty ? 'Markdown modified' : 'Modified'} from v${activeDoc.configure.version_num}`
+                    : 'Unsaved changes'}
+                </Badge>
+              ) : null}
+            </div>
+          </div>
           <Textarea
-            className="min-h-0 flex-1 resize-none field-sizing-fixed overflow-auto font-mono text-sm"
+            className={cn(
+              'min-h-0 flex-1 resize-none field-sizing-fixed overflow-auto font-mono text-sm',
+              isMarkdownDirty && 'border-status-pending/60',
+            )}
             value={draftMarkdown}
             onChange={(e) => setDraftMarkdown(e.target.value)}
             readOnly={!editable}
           />
         </div>
-        {editable ? (
-          <div className="flex shrink-0 flex-col gap-3 border-t border-border p-4 sm:flex-row sm:items-end">
+        {editable && isDocumentDirty ? (
+          <div
+            data-testid="context-expand-commit-bar"
+            className="flex shrink-0 flex-col gap-3 border-t border-border bg-card px-4 py-3 sm:flex-row sm:items-end"
+          >
             <div className="grid flex-1 gap-1">
-              <Label>Change summary</Label>
+              <Label className="text-xs">Change summary</Label>
               <Input
                 placeholder="Describe what changed"
                 value={changeSummary}
                 onChange={(e) => setChangeSummary(e.target.value)}
               />
             </div>
-            <Button type="button" disabled={saving} onClick={() => void handleCommitVersion()}>
-              {saving ? 'Committing…' : 'Commit New Version'}
-            </Button>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={saving}
+                onClick={resetDocumentDraft}
+              >
+                Discard changes
+              </Button>
+              <Button type="button" disabled={saving} onClick={() => void handleCommitVersion()}>
+                {saving ? 'Committing…' : 'Commit New Version'}
+              </Button>
+            </div>
           </div>
         ) : null}
       </div>
     )
   }
 
-  function StatBlock({ label }: { label: string }) {
+  function StatBlock({ label, onDone }: { label: string; onDone?: () => void }) {
     return (
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Label>{label}</Label>
         {editable ? (
-          <div className="flex gap-1">
+          <div className="flex items-center gap-1">
             <Button
               type="button"
               size="sm"
-              variant={propertiesMode === 'fields' ? 'default' : 'outline'}
+              variant={propertiesMode === 'fields' ? 'secondary' : 'ghost'}
+              className="h-7 px-2 text-xs"
               onClick={() => {
                 if (propertiesMode === 'json') {
                   try {
@@ -735,7 +1130,8 @@ export function ContextExpandDialog({
             <Button
               type="button"
               size="sm"
-              variant={propertiesMode === 'json' ? 'default' : 'outline'}
+              variant={propertiesMode === 'json' ? 'secondary' : 'ghost'}
+              className="h-7 px-2 text-xs"
               onClick={() => {
                 setPropertiesJson(JSON.stringify(draftProperties, null, 2))
                 setPropertiesMode('json')
@@ -743,6 +1139,17 @@ export function ContextExpandDialog({
             >
               JSON
             </Button>
+            {onDone ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="ml-1 h-7 px-2 text-xs"
+                onClick={onDone}
+              >
+                Done
+              </Button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -771,15 +1178,26 @@ export function ContextExpandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[90vh] max-h-screen w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl">
+      <DialogContent
+        showCloseButton={false}
+        className="flex h-[var(--context-dialog-height)] max-h-screen w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl"
+      >
         <DialogDescription className="sr-only">
           Expand context properties, markdown body, and version history.
         </DialogDescription>
 
         {rootLoading ? (
-          <p className="p-6 text-sm text-muted-foreground">Loading context…</p>
+          <div className="flex items-center justify-between gap-3 p-4">
+            <DialogTitle className="sr-only">Loading context</DialogTitle>
+            <p className="text-sm text-muted-foreground">Loading context…</p>
+            {renderCloseButton()}
+          </div>
         ) : rootError ? (
-          <p className="p-6 text-sm text-destructive">{rootError}</p>
+          <div className="flex items-center justify-between gap-3 p-4">
+            <DialogTitle className="sr-only">Error loading context</DialogTitle>
+            <p className="text-sm text-destructive">{rootError}</p>
+            {renderCloseButton()}
+          </div>
         ) : !root ? null : (
           <div className="flex min-h-0 flex-1 flex-col">
             {isCollection ? (

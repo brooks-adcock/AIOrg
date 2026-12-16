@@ -1,12 +1,24 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
+  ArrowLeftIcon,
+  BotIcon,
+  ChevronRightIcon,
+  CompassIcon,
   ExternalLinkIcon,
+  FileTextIcon,
   FlagIcon,
+  LayersIcon,
   Maximize2Icon,
+  MoreHorizontalIcon,
   PlayIcon,
+  PlugIcon,
+  PowerIcon,
+  SparklesIcon,
   SquareIcon,
   Trash2Icon,
+  XIcon,
+  type LucideIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -19,12 +31,20 @@ import {
 } from '@/components/graph/sdr-inspector'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import {
   Sheet,
+  SheetClose,
   SheetContent,
   SheetDescription,
   SheetHeader,
@@ -66,12 +86,15 @@ export type SelectedGraphNode = {
   kind: NodeKind
   title: string
   slug?: string
+  department?: string
 }
 
 export type NodeDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   selectedNode: SelectedGraphNode | null
+  previousNode?: SelectedGraphNode | null
+  onNavigateBack?: () => void
   onExpandContext: (contextId: string) => void
   onSelectNodeById?: (node: SelectedGraphNode) => void
   chatOpen?: boolean
@@ -274,6 +297,15 @@ function formatPropertyValue(value: unknown): string {
   return String(value)
 }
 
+const KIND_ICON: Record<NodeKind, LucideIcon> = {
+  document: FileTextIcon,
+  guidance: CompassIcon,
+  collection: LayersIcon,
+  'agent-llm': BotIcon,
+  'agent-specialist': SparklesIcon,
+  connector: PlugIcon,
+}
+
 function KindBadge({ kind }: { kind: NodeKind | string }) {
   const nodeKind = (kind in NODE_KIND_LABEL ? kind : 'document') as NodeKind
   const kindClass = NODE_KIND_CLASS[nodeKind]
@@ -281,6 +313,21 @@ function KindBadge({ kind }: { kind: NodeKind | string }) {
     <Badge variant="outline" className={cn('text-xs font-normal', kindClass.text, kindClass.border)}>
       {NODE_KIND_LABEL[nodeKind] ?? kind}
     </Badge>
+  )
+}
+
+function NodeTypeIdentity({ kind }: { kind: NodeKind }) {
+  const kindClass = NODE_KIND_CLASS[kind]
+  const Icon = KIND_ICON[kind]
+  return (
+    <div className="flex min-w-0 items-center gap-2" data-testid="node-drawer-type-header">
+      <span className={cn('grid size-6 shrink-0 place-items-center rounded-md bg-muted', kindClass.text)}>
+        <Icon className="size-3.5" />
+      </span>
+      <span className={cn('truncate text-xs font-semibold uppercase tracking-wide', kindClass.text)}>
+        {NODE_KIND_LABEL[kind]}
+      </span>
+    </div>
   )
 }
 
@@ -306,6 +353,8 @@ export function NodeDrawer({
   open,
   onOpenChange,
   selectedNode,
+  previousNode = null,
+  onNavigateBack,
   onExpandContext,
   onSelectNodeById,
   chatOpen = false,
@@ -344,10 +393,6 @@ export function NodeDrawer({
   const [ctxMarkdown, setCtxMarkdown] = useState('')
   const [ctxChangeSummary, setCtxChangeSummary] = useState('')
 
-  const [connectionsJson, setConnectionsJson] = useState('')
-  const [contextWritersJson, setContextWritersJson] = useState('')
-  const [contextReadersJson, setContextReadersJson] = useState('')
-
   const [flagConcern, setFlagConcern] = useState('')
   const [accessDraft, setAccessDraft] = useState<Record<string, EffectivePermission | ''>>({})
 
@@ -379,6 +424,7 @@ export function NodeDrawer({
         setConnectionId(cfg.connection_id ?? null)
         setTriggerMode(cfg.trigger_mode || 'reactive')
         setDebounceSeconds(cfg.debounce_seconds ?? 0)
+        setScheduleCron('')
         const rawConfig = cfg.config || {}
         setConfigJson(JSON.stringify(rawConfig, null, 2))
         if (cfg.handler_ref === 'specialist.tavus_sdr') {
@@ -395,43 +441,11 @@ export function NodeDrawer({
             setSecrets(secretData.secrets || [])
           }
         }
-        setConnectionsJson(
-          JSON.stringify(
-            {
-              inputs: data.connections.inputs.map((row) => ({
-                source_context_id: row.node_id,
-                slot_name: row.slot_name,
-                read_mode: row.read_mode || 'full_doc',
-                triggers_run: row.triggers_run ?? true,
-              })),
-              outputs: data.connections.outputs.map((row) =>
-                row.node_type === 'context'
-                  ? { target_context_id: row.node_id, slot_name: row.slot_name }
-                  : { target_agent_id: row.node_id, slot_name: row.slot_name },
-              ),
-            },
-            null,
-            2,
-          ),
-        )
       } else {
         setHeaderTitle(data.title)
         setHeaderDescription(data.description || '')
         setCtxMarkdown(data.configure.markdown || '')
-        setContextWritersJson(
-          JSON.stringify(
-            data.connections.inputs.map((row) => row.node_id),
-            null,
-            2,
-          ),
-        )
-        setContextReadersJson(
-          JSON.stringify(
-            data.connections.outputs.map((row) => row.node_id),
-            null,
-            2,
-          ),
-        )
+        setCtxChangeSummary('')
       }
       const rules: Record<string, EffectivePermission | ''> = {}
       for (const rule of data.access.rules) {
@@ -751,44 +765,6 @@ export function NodeDrawer({
     }
   }
 
-  async function saveConnections() {
-    if (!detail || !selectedNode || !canEdit(effectivePermission)) return
-    setBusy(true)
-    try {
-      if (selectedNode.nodeType === 'agent') {
-        const payload = JSON.parse(connectionsJson) as {
-          inputs: Array<Record<string, unknown>>
-          outputs: Array<Record<string, unknown>>
-        }
-        const res = await fetch(`${apiBase}/v1/agents/${detail.id}/connections`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        })
-        if (!res.ok) throw new Error(await parseApiError(res))
-      } else {
-        const writers = JSON.parse(contextWritersJson) as string[]
-        const readers = JSON.parse(contextReadersJson) as string[]
-        const res = await fetch(`${apiBase}/v1/contexts/${detail.id}/connections`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            input_agent_ids: writers,
-            output_agent_ids: readers,
-          }),
-        })
-        if (!res.ok) throw new Error(await parseApiError(res))
-      }
-      await reloadDetail()
-      await invalidateGraph()
-      toast.success('Connections updated')
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function raiseFlag() {
     if (!detail || !selectedNode || !canEdit(effectivePermission) || !flagConcern.trim()) return
     setBusy(true)
@@ -858,58 +834,63 @@ export function NodeDrawer({
     }
   }
 
-  function renderConnectionList(
-    rows: ConnectionEndpoint[],
-    emptyLabel: string,
-    showExpand: boolean,
-  ) {
+  function renderConnectionList(rows: ConnectionEndpoint[], emptyLabel: string) {
     if (!rows.length) {
       return <p className="text-xs text-muted-foreground">{emptyLabel}</p>
     }
     return (
       <div className="space-y-2">
-        {rows.map((row) => (
-          <div
-            key={`${row.node_type}-${row.node_id}-${row.slot_name || ''}`}
-            className="flex items-start justify-between gap-2 rounded-md border border-border p-2"
-          >
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <KindBadge kind={row.kind} />
-                <span className="text-sm font-medium">{row.title}</span>
+        {rows.map((row) => {
+          const content = (
+            <>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <KindBadge kind={row.kind} />
+                  <span className="truncate text-sm font-medium">{row.title}</span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {departmentLabel(row.department)}
+                  {row.slot_name ? ` · ${row.slot_name}` : ''}
+                  {row.read_mode ? ` · ${row.read_mode}` : ''}
+                </p>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {departmentLabel(row.department)}
-                {row.slot_name ? ` · ${row.slot_name}` : ''}
-                {row.read_mode ? ` · ${row.read_mode}` : ''}
-              </p>
-            </div>
-            <div className="flex shrink-0 gap-1">
-              {showExpand && row.node_type === 'context' ? (
-                <Button type="button" size="sm" variant="outline" onClick={() => onExpandContext(row.node_id)}>
-                  Expand
-                </Button>
-              ) : null}
               {onSelectNodeById ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    onSelectNodeById({
-                      id: row.node_id,
-                      nodeType: row.node_type,
-                      kind: (row.kind in NODE_KIND_LABEL ? row.kind : 'document') as NodeKind,
-                      title: row.title,
-                    })
-                  }
-                >
-                  Open
-                </Button>
+                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
               ) : null}
-            </div>
-          </div>
-        ))}
+            </>
+          )
+
+          if (!onSelectNodeById) {
+            return (
+              <div
+                key={`${row.node_type}-${row.node_id}-${row.slot_name || ''}`}
+                className="flex items-center justify-between gap-2 rounded-md border border-border p-2.5"
+              >
+                {content}
+              </div>
+            )
+          }
+
+          return (
+            <button
+              key={`${row.node_type}-${row.node_id}-${row.slot_name || ''}`}
+              type="button"
+              data-testid="connection-row-btn"
+              className="group flex w-full items-center justify-between gap-2 rounded-md border border-border p-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              onClick={() =>
+                onSelectNodeById({
+                  id: row.node_id,
+                  nodeType: row.node_type,
+                  kind: (row.kind in NODE_KIND_LABEL ? row.kind : 'document') as NodeKind,
+                  title: row.title,
+                  department: row.department,
+                })
+              }
+            >
+              {content}
+            </button>
+          )
+        })}
       </div>
     )
   }
@@ -919,22 +900,72 @@ export function NodeDrawer({
       ? detail.collection_mode
       : null
 
+  const savedHeaderTitle = detail
+    ? detail.node_type === 'agent'
+      ? detail.name
+      : detail.title
+    : (selectedNode?.title ?? '')
+  const savedHeaderDescription = detail?.description || ''
+  const isHeaderDirty =
+    Boolean(detail) &&
+    (headerTitle.trim() !== savedHeaderTitle.trim() || headerDescription !== savedHeaderDescription)
+
+  function resetHeader() {
+    setHeaderTitle(savedHeaderTitle)
+    setHeaderDescription(savedHeaderDescription)
+  }
+
+  function resetAgentConfig() {
+    if (!detail || detail.node_type !== 'agent') return
+    const cfg = detail.configure
+    setModel(cfg.model || 'claude-sonnet-4-6')
+    setPrompt(cfg.prompt || '')
+    setAllowInternet(cfg.allow_internet_access)
+    setTemplateRef(cfg.template_ref ?? null)
+    setCoeditDraft(null)
+    setConnectionId(cfg.connection_id ?? null)
+    setTriggerMode(cfg.trigger_mode || 'reactive')
+    setDebounceSeconds(cfg.debounce_seconds ?? 0)
+    setScheduleCron('')
+    const rawConfig = cfg.config || {}
+    setConfigJson(JSON.stringify(rawConfig, null, 2))
+    if (cfg.handler_ref === 'specialist.tavus_sdr') {
+      const variants = (rawConfig.variants || {}) as Record<string, VariantConfig>
+      setVariantA(variants.A || {})
+      setVariantB(variants.B || {})
+    }
+  }
+
+  function resetContextConfig() {
+    if (!detail || detail.node_type !== 'context') return
+    setCtxMarkdown(detail.configure.markdown || '')
+    setCtxChangeSummary('')
+  }
+
   const preserveOnOutsideEvent = (e: Event) => {
     if (chatOpen) {
       e.preventDefault()
       return
     }
     const target = e.target
-    if (target instanceof Element && target.closest('header, [data-testid="chat-sidebar"]')) {
+    if (
+      target instanceof Element &&
+      target.closest(
+        'header, [data-testid="chat-sidebar"], [data-slot="dropdown-menu-content"], [data-radix-popper-content-wrapper]',
+      )
+    ) {
       e.preventDefault()
     }
   }
+
+  const displayDepartment = detail?.department ?? selectedNode?.department
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange} modal={false}>
       <SheetContent
         data-testid="node-drawer-content"
         showOverlay={false}
+        showCloseButton={false}
         onInteractOutside={preserveOnOutsideEvent}
         onPointerDownOutside={preserveOnOutsideEvent}
         className={cn(
@@ -949,21 +980,117 @@ export function NodeDrawer({
 
         {open && selectedNode ? (
           <>
-            <div className="shrink-0 space-y-3 border-b border-border bg-card px-4 py-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <KindBadge kind={displayKind} />
-                {collectionMode ? (
-                  <Badge variant="secondary" className="text-xs">
-                    {COLLECTION_MODE_LABEL[collectionMode]}
-                  </Badge>
-                ) : null}
-                <PermissionBadge level={effectivePermission} />
-                {openFlagCount > 0 ? (
-                  <Badge variant="destructive" className="gap-1 text-xs">
-                    <FlagIcon className="size-3" />
-                    {openFlagCount} open
-                  </Badge>
-                ) : null}
+            <div className="shrink-0 space-y-3 border-b border-border bg-card px-4 py-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  {previousNode && onNavigateBack ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid="node-drawer-back-btn"
+                        aria-label={`Back to ${previousNode.title}`}
+                        title={`Back to ${previousNode.title}`}
+                        className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={onNavigateBack}
+                      >
+                        <ArrowLeftIcon className="size-3.5" />
+                        <span>Back</span>
+                      </Button>
+                      <Separator orientation="vertical" className="h-4" />
+                    </>
+                  ) : null}
+                  {selectedNode.nodeType === 'context' && !forbidden ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid="node-drawer-expand-btn"
+                        aria-label="Expand full view"
+                        title="Expand full view"
+                        className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={() => onExpandContext(detail?.id ?? selectedNode.id)}
+                      >
+                        <Maximize2Icon className="size-3.5" />
+                        <span>Expand</span>
+                      </Button>
+                      <Separator orientation="vertical" className="h-4" />
+                    </>
+                  ) : null}
+                  <NodeTypeIdentity kind={displayKind} />
+                  {displayDepartment ? (
+                    <Badge
+                      variant="outline"
+                      data-testid="node-drawer-department"
+                      className="text-xs font-normal text-muted-foreground"
+                    >
+                      {departmentLabel(displayDepartment)}
+                    </Badge>
+                  ) : null}
+                  {collectionMode ? (
+                    <Badge variant="secondary" className="text-xs font-normal">
+                      {COLLECTION_MODE_LABEL[collectionMode]}
+                    </Badge>
+                  ) : null}
+                  {openFlagCount > 0 ? (
+                    <Badge variant="destructive" className="gap-1 text-xs">
+                      <FlagIcon className="size-3" />
+                      {openFlagCount} open
+                    </Badge>
+                  ) : null}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  {!forbidden && detail && canAdmin(effectivePermission) ? (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          data-testid="node-drawer-actions-btn"
+                          aria-label="Node actions"
+                          className="size-7 text-muted-foreground hover:text-foreground"
+                        >
+                          <MoreHorizontalIcon className="size-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          disabled={busy || Boolean(connectorEnableBlockedReason)}
+                          title={connectorEnableBlockedReason ?? undefined}
+                          onSelect={() => void toggleEnabled(!detail.is_enabled)}
+                        >
+                          <PowerIcon className="size-4" />
+                          <span>{detail.is_enabled ? 'Turn off' : 'Turn on'}</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          variant="destructive"
+                          disabled={busy}
+                          onSelect={() => void deleteNode()}
+                        >
+                          <Trash2Icon className="size-4" />
+                          <span>Delete node</span>
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  ) : null}
+                  <SheetClose asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      data-testid="node-drawer-close-btn"
+                      className="size-7 text-muted-foreground hover:text-foreground"
+                    >
+                      <XIcon className="size-4" />
+                      <span className="sr-only">Close</span>
+                    </Button>
+                  </SheetClose>
+                </div>
               </div>
 
               {forbidden ? (
@@ -975,24 +1102,24 @@ export function NodeDrawer({
                   </p>
                 </div>
               ) : (
-                <>
-                  <DrawerHeaderFields
-                    canEdit={canEdit(effectivePermission)}
-                    canAdmin={canAdmin(effectivePermission)}
-                    title={headerTitle}
-                    description={headerDescription}
-                    isEnabled={detail?.is_enabled ?? true}
-                    busy={busy || savingHeader}
-                    isUnboundConnector={isUnboundConnector}
-                    enableBlockedReason={connectorEnableBlockedReason}
-                    onTitleChange={setHeaderTitle}
-                    onDescriptionChange={setHeaderDescription}
-                    onSave={saveHeader}
-                    onToggleEnabled={toggleEnabled}
-                    onDelete={deleteNode}
-                    titleLabel={selectedNode.nodeType === 'agent' ? 'Name' : 'Title'}
-                  />
-                </>
+                <DrawerHeaderFields
+                  canEdit={canEdit(effectivePermission)}
+                  canAdmin={canAdmin(effectivePermission)}
+                  title={headerTitle}
+                  description={headerDescription}
+                  isDirty={isHeaderDirty}
+                  isEnabled={detail?.is_enabled ?? true}
+                  busy={busy || savingHeader}
+                  savingHeader={savingHeader}
+                  isUnboundConnector={isUnboundConnector}
+                  enableBlockedReason={connectorEnableBlockedReason}
+                  onTitleChange={setHeaderTitle}
+                  onDescriptionChange={setHeaderDescription}
+                  onSave={saveHeader}
+                  onReset={resetHeader}
+                  onToggleEnabled={toggleEnabled}
+                  titleLabel={selectedNode.nodeType === 'agent' ? 'Name' : 'Title'}
+                />
               )}
             </div>
 
@@ -1063,6 +1190,7 @@ export function NodeDrawer({
                               onScheduleCronChange={setScheduleCron}
                               onConfigJsonChange={setConfigJson}
                               onDiscardDraft={() => setCoeditDraft(null)}
+                              onResetConfig={resetAgentConfig}
                               onGenerateDraft={generateCoeditDraft}
                               onSaveVersion={() => void saveAgentVersion()}
                               onInspectVersion={inspectAgentVersion}
@@ -1079,7 +1207,7 @@ export function NodeDrawer({
                               inspectSnapshot={inspectSnapshot}
                               onMarkdownChange={setCtxMarkdown}
                               onChangeSummaryChange={setCtxChangeSummary}
-                              onExpand={() => onExpandContext(detail.id)}
+                              onResetConfig={resetContextConfig}
                               onExpandChild={onExpandContext}
                               onSaveVersion={() => void saveContextVersion()}
                               onInspectVersion={inspectContextVersion}
@@ -1111,7 +1239,6 @@ export function NodeDrawer({
                                 {renderConnectionList(
                                   detail.connections.inputs,
                                   'No upstream contexts.',
-                                  true,
                                 )}
                               </section>
                               <section className="space-y-2">
@@ -1121,22 +1248,8 @@ export function NodeDrawer({
                                 {renderConnectionList(
                                   detail.connections.outputs,
                                   'No downstream targets.',
-                                  true,
                                 )}
                               </section>
-                              {canEdit(effectivePermission) ? (
-                                <section className="space-y-2">
-                                  <h3 className="text-sm font-medium">Edit Connections</h3>
-                                  <Textarea
-                                    className="min-h-40 font-mono text-xs"
-                                    value={connectionsJson}
-                                    onChange={(e) => setConnectionsJson(e.target.value)}
-                                  />
-                                  <Button type="button" disabled={busy} onClick={() => void saveConnections()}>
-                                    Save connections
-                                  </Button>
-                                </section>
-                              ) : null}
                             </>
                           ) : (
                             <>
@@ -1150,7 +1263,6 @@ export function NodeDrawer({
                                   renderConnectionList(
                                     detail.connections.inputs,
                                     'No writer agents.',
-                                    false,
                                   )
                                 )}
                               </section>
@@ -1159,38 +1271,8 @@ export function NodeDrawer({
                                 {renderConnectionList(
                                   detail.connections.outputs,
                                   'No reader agents.',
-                                  false,
                                 )}
                               </section>
-                              {canEdit(effectivePermission) && detail.node_kind !== 'guidance' ? (
-                                <section className="grid gap-3 sm:grid-cols-2">
-                                  <div className="space-y-2">
-                                    <Label className="text-xs">Writer agent IDs (JSON array)</Label>
-                                    <Textarea
-                                      className="min-h-28 font-mono text-xs"
-                                      value={contextWritersJson}
-                                      onChange={(e) => setContextWritersJson(e.target.value)}
-                                    />
-                                  </div>
-                                  <div className="space-y-2">
-                                    <Label className="text-xs">Reader agent IDs (JSON array)</Label>
-                                    <Textarea
-                                      className="min-h-28 font-mono text-xs"
-                                      value={contextReadersJson}
-                                      onChange={(e) => setContextReadersJson(e.target.value)}
-                                    />
-                                  </div>
-                                  <div className="sm:col-span-2">
-                                    <Button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() => void saveConnections()}
-                                    >
-                                      Save connections
-                                    </Button>
-                                  </div>
-                                </section>
-                              ) : null}
                             </>
                           )}
                         </TabsContent>
@@ -1239,67 +1321,119 @@ function DrawerHeaderFields(props: {
   canAdmin: boolean
   title: string
   description: string
+  isDirty: boolean
   isEnabled: boolean
   busy: boolean
+  savingHeader?: boolean
   titleLabel: string
   isUnboundConnector?: boolean
   enableBlockedReason?: string | null
   onTitleChange: (v: string) => void
   onDescriptionChange: (v: string) => void
   onSave: () => void
+  onReset: () => void
   onToggleEnabled: (next: boolean) => void
-  onDelete: () => void
 }) {
   return (
-    <div className="space-y-3">
-      <div className="grid gap-2">
-        <Label>{props.titleLabel}</Label>
-        <Input
-          value={props.title}
-          disabled={!props.canEdit || props.busy}
-          onChange={(e) => props.onTitleChange(e.target.value)}
-        />
-      </div>
-      <div className="grid gap-2">
-        <Label>Description</Label>
-        <Textarea
-          value={props.description}
-          disabled={!props.canEdit || props.busy}
-          className="min-h-16"
-          onChange={(e) => props.onDescriptionChange(e.target.value)}
-        />
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        {props.canEdit ? (
-          <Button type="button" size="sm" disabled={props.busy} onClick={props.onSave}>
-            Save details
-          </Button>
-        ) : null}
-        {props.canAdmin ? (
-          <>
+    <div className="space-y-2">
+      {!props.isEnabled ? (
+        <div
+          data-testid="node-drawer-off-banner"
+          className="flex items-center justify-between gap-3 rounded-lg border border-status-off/60 bg-muted/70 px-3 py-2"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="inline-block size-2.5 shrink-0 rounded-full bg-status-off" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                Node is turned off
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {props.isUnboundConnector
+                  ? 'Connection secret required — bind a secret in Configure and save a new version to turn this connector on.'
+                  : 'Execution and downstream triggers are paused while this node is off.'}
+              </p>
+            </div>
+          </div>
+          {props.canAdmin ? (
             <Button
               type="button"
               size="sm"
-              variant={props.isEnabled ? 'secondary' : 'default'}
+              variant="secondary"
+              className="shrink-0"
               disabled={props.busy || Boolean(props.enableBlockedReason)}
               title={props.enableBlockedReason ?? undefined}
-              onClick={() => props.onToggleEnabled(!props.isEnabled)}
+              onClick={() => props.onToggleEnabled(true)}
             >
-              {props.isEnabled ? 'Turn off' : 'Turn on'}
+              Turn on
             </Button>
-            <Button type="button" size="sm" variant="destructive" disabled={props.busy} onClick={props.onDelete}>
-              <Trash2Icon className="mr-1 size-3.5" />
-              Delete node
-            </Button>
-          </>
-        ) : null}
-      </div>
-      {props.isUnboundConnector ? (
+          ) : null}
+        </div>
+      ) : props.isUnboundConnector ? (
         <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3">
           <p className="text-sm font-medium text-destructive">Connection secret required</p>
           <p className="mt-1 text-sm text-muted-foreground">
             Bind a secret in Configure, then save a new version before turning this connector on.
           </p>
+        </div>
+      ) : null}
+
+      <div className="space-y-1">
+        <Label htmlFor="node-drawer-title-input" className="sr-only">
+          {props.titleLabel}
+        </Label>
+        {props.canEdit ? (
+          <input
+            id="node-drawer-title-input"
+            type="text"
+            aria-label={props.titleLabel}
+            value={props.title}
+            disabled={props.busy}
+            placeholder={`Add ${props.titleLabel.toLowerCase()}…`}
+            onChange={(e) => props.onTitleChange(e.target.value)}
+            className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 -mx-2 text-lg font-semibold leading-snug text-foreground transition-colors hover:border-border/60 hover:bg-muted/40 focus-visible:border-input focus-visible:bg-background focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+          />
+        ) : (
+          <h2 className="text-lg font-semibold leading-snug text-foreground">{props.title}</h2>
+        )}
+
+        <Label htmlFor="node-drawer-description-input" className="sr-only">
+          Description
+        </Label>
+        {props.canEdit ? (
+          <textarea
+            id="node-drawer-description-input"
+            aria-label="Description"
+            rows={2}
+            value={props.description}
+            disabled={props.busy}
+            placeholder="Add a description…"
+            onChange={(e) => props.onDescriptionChange(e.target.value)}
+            className="w-full resize-none rounded-md border border-transparent bg-transparent px-2 py-1 -mx-2 text-sm leading-snug text-muted-foreground transition-colors hover:border-border/60 hover:bg-muted/40 focus-visible:border-input focus-visible:bg-background focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+          />
+        ) : props.description ? (
+          <p className="text-sm leading-snug text-muted-foreground">{props.description}</p>
+        ) : null}
+      </div>
+
+      {props.canEdit && props.isDirty ? (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button
+            type="button"
+            size="sm"
+            disabled={props.busy || !props.title.trim()}
+            onClick={props.onSave}
+          >
+            {props.savingHeader ? 'Saving…' : 'Save details'}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={props.busy}
+            onClick={props.onReset}
+          >
+            Cancel
+          </Button>
         </div>
       ) : null}
     </div>
@@ -1407,6 +1541,7 @@ function AgentConfigureTab(props: {
   onScheduleCronChange: (v: string) => void
   onConfigJsonChange: (v: string) => void
   onDiscardDraft: () => void
+  onResetConfig: () => void
   onGenerateDraft: () => void
   onSaveVersion: () => void
   onInspectVersion: (id: string) => void
@@ -1426,6 +1561,11 @@ function AgentConfigureTab(props: {
 
   if (cfg.handler_ref === 'specialist.tavus_sdr') {
     const embedKey = embedKeyForAgentSlug(props.detail.slug)
+    const savedVariants = ((cfg.config || {}).variants || {}) as Record<string, VariantConfig>
+    const isTavusDirty =
+      JSON.stringify(props.variantA) !== JSON.stringify(savedVariants.A || {}) ||
+      JSON.stringify(props.variantB) !== JSON.stringify(savedVariants.B || {})
+
     return (
       <div className="space-y-4">
         <TavusConversationEditor
@@ -1439,10 +1579,15 @@ function AgentConfigureTab(props: {
           <Label>Embed snippet</Label>
           <Textarea readOnly value={tavusEmbedSnippet(embedKey)} className="min-h-24 font-mono text-xs" />
         </div>
-        {props.canEdit ? (
-          <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
-            Save new version
-          </Button>
+        {props.canEdit && isTavusDirty ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
+              Save new version
+            </Button>
+            <Button type="button" variant="ghost" disabled={props.busy} onClick={props.onResetConfig}>
+              Discard changes
+            </Button>
+          </div>
         ) : null}
         <VersionHistorySection
           versions={cfg.versions.map((v) => ({
@@ -1463,6 +1608,17 @@ function AgentConfigureTab(props: {
   }
 
   if (cfg.executor_kind === 'python_connector') {
+    const savedConnectionId = cfg.connection_id ?? null
+    const savedTriggerMode = cfg.trigger_mode || 'reactive'
+    const savedDebounce = cfg.debounce_seconds ?? 0
+    const savedConfigJson = JSON.stringify(cfg.config || {}, null, 2)
+    const isConnectorDirty =
+      (props.connectionId ?? null) !== savedConnectionId ||
+      props.triggerMode !== savedTriggerMode ||
+      props.debounceSeconds !== savedDebounce ||
+      props.scheduleCron.trim() !== '' ||
+      props.configJson !== savedConfigJson
+
     return (
       <div className="space-y-4">
         {cfg.connector_type ? (
@@ -1527,7 +1683,23 @@ function AgentConfigureTab(props: {
           />
         </div>
         <div className="grid gap-2">
-          <Label>Connector config (JSON)</Label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label>Connector config (JSON)</Label>
+            <div className="flex items-center gap-1.5">
+              <Badge variant="outline" className="text-xs font-normal">
+                v{cfg.version_num}
+              </Badge>
+              {isConnectorDirty ? (
+                <Badge
+                  variant="outline"
+                  data-testid="config-dirty-badge"
+                  className="border-status-pending/60 text-xs font-normal text-status-pending"
+                >
+                  Modified from v{cfg.version_num}
+                </Badge>
+              ) : null}
+            </div>
+          </div>
           <Textarea
             className="min-h-40 font-mono text-xs"
             disabled={!props.canEdit || props.busy}
@@ -1535,10 +1707,15 @@ function AgentConfigureTab(props: {
             onChange={(e) => props.onConfigJsonChange(e.target.value)}
           />
         </div>
-        {props.canEdit ? (
-          <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
-            Save new version
-          </Button>
+        {props.canEdit && isConnectorDirty ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
+              Save new version
+            </Button>
+            <Button type="button" variant="ghost" disabled={props.busy} onClick={props.onResetConfig}>
+              Discard changes
+            </Button>
+          </div>
         ) : null}
         <VersionHistorySection
           versions={cfg.versions.map((v) => ({
@@ -1557,6 +1734,18 @@ function AgentConfigureTab(props: {
       </div>
     )
   }
+
+  const savedModel = cfg.model || 'claude-sonnet-4-6'
+  const savedPrompt = cfg.prompt || ''
+  const savedAllowInternet = Boolean(cfg.allow_internet_access)
+  const savedTemplateRef = cfg.template_ref ?? null
+  const isPromptModified = props.prompt !== savedPrompt
+  const isLlmDirty =
+    isPromptModified ||
+    props.model !== savedModel ||
+    props.allowInternet !== savedAllowInternet ||
+    (props.templateRef ?? null) !== savedTemplateRef ||
+    Boolean(props.coeditDraft)
 
   return (
     <div className="space-y-4">
@@ -1638,19 +1827,40 @@ function AgentConfigureTab(props: {
       </div>
 
       <div className="grid gap-2">
-        <Label>Prompt</Label>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Label>Prompt</Label>
+          <div className="flex items-center gap-1.5">
+            <Badge variant="outline" className="text-xs font-normal">
+              v{cfg.version_num}
+            </Badge>
+            {isLlmDirty ? (
+              <Badge
+                variant="outline"
+                data-testid="config-dirty-badge"
+                className="border-status-pending/60 text-xs font-normal text-status-pending"
+              >
+                {isPromptModified ? `Markdown modified from v${cfg.version_num}` : `Modified from v${cfg.version_num}`}
+              </Badge>
+            ) : null}
+          </div>
+        </div>
         <Textarea
-          className="min-h-48"
+          className={cn('min-h-48', isPromptModified && 'border-status-pending/60')}
           disabled={!props.canEdit || props.busy}
           value={props.prompt}
           onChange={(e) => props.onPromptChange(e.target.value)}
         />
       </div>
 
-      {props.canEdit ? (
-        <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
-          Save new version
-        </Button>
+      {props.canEdit && isLlmDirty ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
+            Save new version
+          </Button>
+          <Button type="button" variant="ghost" disabled={props.busy} onClick={props.onResetConfig}>
+            Discard changes
+          </Button>
+        </div>
       ) : null}
 
       <VersionHistorySection
@@ -1681,7 +1891,7 @@ function ContextConfigureTab(props: {
   inspectSnapshot: string
   onMarkdownChange: (v: string) => void
   onChangeSummaryChange: (v: string) => void
-  onExpand: () => void
+  onResetConfig: () => void
   onExpandChild: (id: string) => void
   onSaveVersion: () => void
   onInspectVersion: (id: string) => void
@@ -1704,10 +1914,6 @@ function ContextConfigureTab(props: {
             {cfg.children.length} items
           </Badge>
         </div>
-        <Button type="button" className="w-full" onClick={props.onExpand}>
-          <Maximize2Icon className="mr-2 size-4" />
-          Expand collection
-        </Button>
         <div className="space-y-2">
           {cfg.children.slice(0, 12).map((child) => (
             <button
@@ -1728,13 +1934,11 @@ function ContextConfigureTab(props: {
   const propertyEntries = Object.entries(cfg.properties || {}).filter(
     ([, value]) => value !== undefined && value !== '',
   )
+  const savedMarkdown = cfg.markdown || ''
+  const isMarkdownDirty = props.markdown !== savedMarkdown
 
   return (
     <div className="space-y-4">
-      <Button type="button" className="w-full" onClick={props.onExpand}>
-        <Maximize2Icon className="mr-2 size-4" />
-        Expand full view
-      </Button>
       {propertyEntries.length ? (
         <div className="flex flex-wrap gap-2">
           {propertyEntries.map(([key, value]) => (
@@ -1747,32 +1951,50 @@ function ContextConfigureTab(props: {
       ) : (
         <p className="text-xs text-muted-foreground">No structured properties.</p>
       )}
-      {cfg.version_num ? (
-        <Badge variant="outline" className="text-xs">
-          v{cfg.version_num}
-        </Badge>
-      ) : null}
       <div className="grid gap-2">
-        <Label>Markdown</Label>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Label>Markdown</Label>
+          <div className="flex items-center gap-1.5">
+            {cfg.version_num ? (
+              <Badge variant="outline" className="text-xs font-normal">
+                v{cfg.version_num}
+              </Badge>
+            ) : null}
+            {isMarkdownDirty ? (
+              <Badge
+                variant="outline"
+                data-testid="config-dirty-badge"
+                className="border-status-pending/60 text-xs font-normal text-status-pending"
+              >
+                {cfg.version_num ? `Markdown modified from v${cfg.version_num}` : 'Unsaved changes'}
+              </Badge>
+            ) : null}
+          </div>
+        </div>
         <Textarea
-          className="min-h-40 font-mono text-xs"
+          className={cn('min-h-40 font-mono text-xs', isMarkdownDirty && 'border-status-pending/60')}
           disabled={!props.canEdit || props.busy}
           value={props.markdown}
           onChange={(e) => props.onMarkdownChange(e.target.value)}
         />
       </div>
-      {props.canEdit ? (
-        <>
+      {props.canEdit && isMarkdownDirty ? (
+        <div className="space-y-2">
           <p className="text-xs text-muted-foreground">Change summary</p>
           <Input
             value={props.changeSummary}
             onChange={(e) => props.onChangeSummaryChange(e.target.value)}
             placeholder="What changed in this version?"
           />
-          <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
-            Save new version
-          </Button>
-        </>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" disabled={props.busy} onClick={props.onSaveVersion}>
+              Save new version
+            </Button>
+            <Button type="button" variant="ghost" disabled={props.busy} onClick={props.onResetConfig}>
+              Discard changes
+            </Button>
+          </div>
+        </div>
       ) : null}
       <VersionHistorySection
         versions={cfg.versions.map((v) => ({

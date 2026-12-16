@@ -42,6 +42,7 @@ function selectedNodeFromFlow(node: GraphFlowNode): SelectedGraphNode {
     kind: node.data.kind as NodeKind,
     title: node.data.title,
     slug: node.data.slug,
+    department: node.data.department,
   }
 }
 
@@ -55,6 +56,7 @@ export default function App() {
   )
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [selectedNode, setSelectedNode] = useState<SelectedGraphNode | null>(null)
+  const [drawerHistory, setDrawerHistory] = useState<SelectedGraphNode[]>([])
   const [expandOpen, setExpandOpen] = useState(false)
   const [expandContextId, setExpandContextId] = useState<string | null>(null)
   const [isAdmin, setIsAdmin] = useState(true)
@@ -125,30 +127,64 @@ export default function App() {
     [queryClient],
   )
 
+  function openNodeInDrawer(
+    node: SelectedGraphNode,
+    options: { history?: 'clear' | 'push' | 'preserve'; ensureMap?: boolean } = {},
+  ) {
+    const { history = 'clear', ensureMap = false } = options
+    if (ensureMap) {
+      setActiveView('map')
+    }
+    if (history === 'clear') {
+      setDrawerHistory([])
+    } else if (history === 'push' && selectedNode && selectedNode.id !== node.id) {
+      setDrawerHistory((prev) => [...prev, selectedNode])
+    }
+    setSelectedNode(node)
+    setDrawerOpen(true)
+    setFocusNodeRequest((prev) => ({ id: node.id, nonce: (prev?.nonce ?? 0) + 1 }))
+  }
+
   function handleOpenNodeFromChat(node: {
     id: string
     nodeType: 'agent' | 'context'
     title?: string
   }) {
-    setActiveView('map')
-    setSelectedNode({
-      id: node.id,
-      nodeType: node.nodeType,
-      kind: node.nodeType === 'agent' ? 'agent-llm' : 'document',
-      title: node.title || 'Node',
-    })
-    setDrawerOpen(true)
-    setFocusNodeRequest((prev) => ({ id: node.id, nonce: (prev?.nonce ?? 0) + 1 }))
+    openNodeInDrawer(
+      {
+        id: node.id,
+        nodeType: node.nodeType,
+        kind: node.nodeType === 'agent' ? 'agent-llm' : 'document',
+        title: node.title || 'Node',
+      },
+      { ensureMap: true },
+    )
   }
 
   function onSelectNode(node: GraphFlowNode) {
-    setSelectedNode(selectedNodeFromFlow(node))
-    setDrawerOpen(true)
+    openNodeInDrawer(selectedNodeFromFlow(node))
   }
 
   function onNodeCreated(selected: SelectedGraphNode) {
-    setSelectedNode(selected)
-    setDrawerOpen(true)
+    openNodeInDrawer(selected)
+  }
+
+  function handleDrawerOpenChange(nextOpen: boolean) {
+    setDrawerOpen(nextOpen)
+    if (!nextOpen) {
+      setDrawerHistory([])
+    }
+  }
+
+  function handleSelectConnectedNode(nextNode: SelectedGraphNode) {
+    openNodeInDrawer(nextNode, { history: 'push' })
+  }
+
+  function handleNavigateBack() {
+    const previous = drawerHistory[drawerHistory.length - 1]
+    if (!previous) return
+    setDrawerHistory((prev) => prev.slice(0, -1))
+    openNodeInDrawer(previous, { history: 'preserve' })
   }
 
   function onExpandContext(contextId: string) {
@@ -168,10 +204,12 @@ export default function App() {
             />
             <NodeDrawer
               open={drawerOpen}
-              onOpenChange={setDrawerOpen}
+              onOpenChange={handleDrawerOpenChange}
               selectedNode={selectedNode}
+              previousNode={drawerHistory[drawerHistory.length - 1] ?? null}
+              onNavigateBack={handleNavigateBack}
               onExpandContext={onExpandContext}
-              onSelectNodeById={setSelectedNode}
+              onSelectNodeById={handleSelectConnectedNode}
               chatOpen={chatOpen}
               refreshNonce={drawerRefreshNonce}
             />
@@ -179,6 +217,10 @@ export default function App() {
               open={expandOpen}
               onOpenChange={setExpandOpen}
               contextId={expandContextId}
+              onSaved={() => {
+                void queryClient.invalidateQueries({ queryKey: ['graph'] })
+                setDrawerRefreshNonce((n) => n + 1)
+              }}
             />
           </>
         )
