@@ -42,6 +42,7 @@ function selectedNodeFromFlow(node: GraphFlowNode): SelectedGraphNode {
     kind: node.data.kind as NodeKind,
     title: node.data.title,
     slug: node.data.slug,
+    department: node.data.department,
   }
 }
 
