@@ -522,8 +522,8 @@ export function ContextExpandDialog({
   function renderDocumentWorkspace() {
     if (creatingChild) {
       return (
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="space-y-4 p-4">
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="max-h-[40%] shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
             <p className="text-sm text-muted-foreground">
               Create a child context inside this {collectionMode === 'append_only' ? 'append-only' : 'keyed'}{' '}
               collection.
@@ -540,15 +540,17 @@ export function ContextExpandDialog({
             </div>
             <StatBlock label="Properties" />
             {renderPropertiesSection(true)}
-            <div className="grid gap-2">
-              <Label>Markdown body</Label>
-              <Textarea
-                className="min-h-64 font-mono text-sm"
-                value={draftMarkdown}
-                onChange={(e) => setDraftMarkdown(e.target.value)}
-              />
-            </div>
-            <div className="grid gap-1">
+          </div>
+          <div className="flex min-h-48 flex-1 flex-col gap-2 p-4">
+            <Label>Markdown body</Label>
+            <Textarea
+              className="min-h-0 flex-1 resize-none field-sizing-fixed overflow-auto font-mono text-sm"
+              value={draftMarkdown}
+              onChange={(e) => setDraftMarkdown(e.target.value)}
+            />
+          </div>
+          <div className="flex shrink-0 flex-col gap-3 border-t border-border p-4 sm:flex-row sm:items-end">
+            <div className="grid flex-1 gap-1">
               <Label>Change summary</Label>
               <Input value={newItemSummary} onChange={(e) => setNewItemSummary(e.target.value)} />
             </div>
@@ -556,7 +558,7 @@ export function ContextExpandDialog({
               {saving ? 'Creating…' : 'Create item'}
             </Button>
           </div>
-        </ScrollArea>
+        </div>
       )
     }
 
@@ -607,12 +609,12 @@ export function ContextExpandDialog({
               ))}
             </ul>
           </ScrollArea>
-          <ScrollArea className="min-h-0 flex-1">
-            <div className="space-y-4 p-4">
-              {versionLoading ? (
-                <p className="text-sm text-muted-foreground">Loading version…</p>
-              ) : versionSnapshot ? (
-                <>
+          <div className="flex min-h-0 flex-1 flex-col">
+            {versionLoading ? (
+              <p className="p-4 text-sm text-muted-foreground">Loading version…</p>
+            ) : versionSnapshot ? (
+              <>
+                <div className="max-h-[40%] shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-sm font-medium">Snapshot · v{versionSnapshot.version_num}</p>
                     {editable && !versionSnapshot.is_current ? (
@@ -633,12 +635,6 @@ export function ContextExpandDialog({
                     <Label>Properties</Label>
                     <PropertyBadges properties={versionSnapshot.properties} />
                   </div>
-                  <div className="space-y-2">
-                    <Label>Markdown body</Label>
-                    <pre className="whitespace-pre-wrap rounded-md border border-border bg-muted/30 p-3 font-mono text-sm">
-                      {versionSnapshot.markdown || '—'}
-                    </pre>
-                  </div>
                   {versionSnapshot.sources.length ? (
                     <div className="space-y-2">
                       <Label>Sources</Label>
@@ -653,19 +649,25 @@ export function ContextExpandDialog({
                       </ul>
                     </div>
                   ) : null}
-                </>
-              ) : (
-                <p className="text-sm text-muted-foreground">Select a version to inspect.</p>
-              )}
-            </div>
-          </ScrollArea>
+                </div>
+                <div className="flex min-h-48 flex-1 flex-col gap-2 p-4">
+                  <Label>Markdown body</Label>
+                  <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/30 p-3 font-mono text-sm">
+                    {versionSnapshot.markdown || '—'}
+                  </pre>
+                </div>
+              </>
+            ) : (
+              <p className="p-4 text-sm text-muted-foreground">Select a version to inspect.</p>
+            )}
+          </div>
         </div>
       )
     }
 
     return (
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-4 p-4">
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="max-h-[40%] shrink-0 space-y-4 overflow-y-auto p-4 pb-0">
           {appendOnlyChildFrozen ? (
             <p className="rounded-md border border-border bg-muted/30 px-3 py-2 text-sm text-muted-foreground">
               This item lives in an append-only collection and is immutable after version 1. Add
@@ -675,33 +677,33 @@ export function ContextExpandDialog({
           ) : null}
           <StatBlock label="Properties" />
           {renderPropertiesSection(editable)}
-          <Separator />
-          <div className="space-y-2">
-            <Label>Markdown body</Label>
-            <Textarea
-              className="min-h-64 font-mono text-sm"
-              value={draftMarkdown}
-              onChange={(e) => setDraftMarkdown(e.target.value)}
-              readOnly={!editable}
-            />
-          </div>
-          {editable ? (
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-              <div className="grid flex-1 gap-1">
-                <Label>Change summary</Label>
-                <Input
-                  placeholder="Describe what changed"
-                  value={changeSummary}
-                  onChange={(e) => setChangeSummary(e.target.value)}
-                />
-              </div>
-              <Button type="button" disabled={saving} onClick={() => void handleCommitVersion()}>
-                {saving ? 'Committing…' : 'Commit New Version'}
-              </Button>
-            </div>
-          ) : null}
         </div>
-      </ScrollArea>
+        <Separator className="mt-4 shrink-0" />
+        <div className="flex min-h-48 flex-1 flex-col gap-2 p-4">
+          <Label>Markdown body</Label>
+          <Textarea
+            className="min-h-0 flex-1 resize-none field-sizing-fixed overflow-auto font-mono text-sm"
+            value={draftMarkdown}
+            onChange={(e) => setDraftMarkdown(e.target.value)}
+            readOnly={!editable}
+          />
+        </div>
+        {editable ? (
+          <div className="flex shrink-0 flex-col gap-3 border-t border-border p-4 sm:flex-row sm:items-end">
+            <div className="grid flex-1 gap-1">
+              <Label>Change summary</Label>
+              <Input
+                placeholder="Describe what changed"
+                value={changeSummary}
+                onChange={(e) => setChangeSummary(e.target.value)}
+              />
+            </div>
+            <Button type="button" disabled={saving} onClick={() => void handleCommitVersion()}>
+              {saving ? 'Committing…' : 'Commit New Version'}
+            </Button>
+          </div>
+        ) : null}
+      </div>
     )
   }
 
@@ -769,7 +771,7 @@ export function ContextExpandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-screen w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl">
+      <DialogContent className="flex h-[90vh] max-h-screen w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl">
         <DialogDescription className="sr-only">
           Expand context properties, markdown body, and version history.
         </DialogDescription>
