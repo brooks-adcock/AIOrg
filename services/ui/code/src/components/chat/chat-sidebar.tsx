@@ -426,7 +426,12 @@ function ThinkingDisclosure({
         <ChevronDownIcon
           className={cn('size-3 shrink-0 transition-transform', open && 'rotate-180')}
         />
-        <span className="truncate">{thinkingSummary(thinkingSteps, toolCount)}</span>
+        <span className="truncate">
+          {thinkingSummary(
+            thinkingTexts.map((t) => ({ text: t })),
+            toolCount,
+          )}
+        </span>
       </button>
       {open ? (
         <div className="mt-1 space-y-2 rounded-md border border-border bg-muted/40 p-2 text-xs">
@@ -436,22 +441,26 @@ function ThinkingDisclosure({
             </p>
           ))}
           {activeTools.length > 0 ? (
-            <div className="flex flex-wrap gap-1">
+            <div className="space-y-1">
               {activeTools.map((tc) => (
-                <Badge
-                  key={tc.id}
-                  variant={
-                    tc.status === 'error'
-                      ? 'destructive'
-                      : tc.status === 'running'
-                        ? 'secondary'
-                        : 'outline'
-                  }
-                  className="font-normal"
-                >
-                  {tc.name}
-                  {tc.status === 'running' ? '…' : tc.status === 'error' ? ' failed' : ''}
-                </Badge>
+                <div key={tc.id} className="flex flex-wrap items-center gap-1.5">
+                  <Badge
+                    variant={
+                      tc.status === 'error'
+                        ? 'destructive'
+                        : tc.status === 'running'
+                          ? 'secondary'
+                          : 'outline'
+                    }
+                    className="font-normal"
+                  >
+                    {tc.name}
+                    {tc.status === 'running' ? '…' : tc.status === 'error' ? ' failed' : ''}
+                  </Badge>
+                  {tc.summary ? (
+                    <span className="text-muted-foreground">{tc.summary}</span>
+                  ) : null}
+                </div>
               ))}
             </div>
           ) : null}
@@ -877,7 +886,8 @@ export function ChatSidebar({
 
             const type = String(evt.type ?? '')
             if (type === 'thinking_delta' && typeof evt.text === 'string') {
-              setStreamingThinking((prev) => prev + evt.text)
+              const deltaText = evt.text
+              setStreamingThinking((prev) => (prev ? `${prev}\n\n${deltaText}` : deltaText))
             } else if (type === 'tool_call_start') {
               const id = String(evt.tool_call_id ?? evt.name ?? '')
               const name = String(evt.name ?? 'tool')

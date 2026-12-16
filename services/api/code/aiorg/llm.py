@@ -267,6 +267,12 @@ def _encode_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str,
             continue
         if role == "assistant" and message.get("tool_calls"):
             content_blocks: list[dict[str, Any]] = []
+            for raw_thinking in message.get("thinking_blocks") or ():
+                if isinstance(raw_thinking, dict) and raw_thinking.get("type") in (
+                    "thinking",
+                    "redacted_thinking",
+                ):
+                    content_blocks.append(raw_thinking)
             text_content = message.get("content", "")
             if text_content:
                 content_blocks.append({"type": "text", "text": text_content})
@@ -375,6 +381,9 @@ def _encode_bedrock_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
         role = message.get("role", "user")
         if role == "assistant" and message.get("tool_calls"):
             content: list[dict[str, Any]] = []
+            for raw_reasoning in message.get("bedrock_reasoning_blocks") or ():
+                if isinstance(raw_reasoning, dict) and "reasoningContent" in raw_reasoning:
+                    content.append({"reasoningContent": raw_reasoning["reasoningContent"]})
             text_content = message.get("content", "")
             if text_content:
                 content.append({"text": text_content})
@@ -475,7 +484,16 @@ class AnthropicProvider:
             "system": request.system,
             "messages": _encode_anthropic_messages(request.messages),
         }
-        if request.temperature is not None:
+        enable_thinking = bool(
+            (request.tools or (request.metadata or {}).get("include_thinking"))
+            and request.output_schema is None
+            and request.temperature in (None, 1.0)
+            and max_tokens >= 2048
+        )
+        if enable_thinking:
+            budget_tokens = min(4096, max(1024, max_tokens - 1024))
+            body["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
+        elif request.temperature is not None:
             body["temperature"] = request.temperature
         anthropic_tools = _build_anthropic_tools(request)
         if anthropic_tools:
@@ -570,6 +588,8 @@ class GeminiProvider:
             generation_config["temperature"] = request.temperature
         if request.output_schema is not None and not request.allow_internet_access:
             generation_config["responseMimeType"] = "application/json"
+        elif request.tools or (request.metadata or {}).get("include_thinking"):
+            generation_config["thinkingConfig"] = {"includeThoughts": True}
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": request.system}]},
             "contents": contents,
@@ -752,6 +772,16 @@ class BedrockConverseProvider:
                     }
                     for tool in request.tools
                 ],
+            }
+        if (
+            (request.tools or (request.metadata or {}).get("include_thinking"))
+            and request.output_schema is None
+            and request.temperature in (None, 1.0)
+            and max_tokens >= 2048
+        ):
+            budget_tokens = min(4096, max(1024, max_tokens - 1024))
+            converse_kwargs["additionalModelRequestFields"] = {
+                "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
             }
         payload = self._client.converse(**converse_kwargs)
         content = payload["output"]["message"]["content"]

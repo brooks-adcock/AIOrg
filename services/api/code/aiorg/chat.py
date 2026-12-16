@@ -556,6 +556,7 @@ def iter_chat_turn_events(
                 messages=llm_messages,
                 tools=tools,
                 metadata={
+                    "include_thinking": True,
                     "simulate_saturation": simulate_saturation,
                     "force_required": force_required_meta,
                     **(
@@ -578,10 +579,30 @@ def iter_chat_turn_events(
             yield {"type": "thinking_delta", "text": resp.thinking}
 
         if resp.tool_calls:
+            preamble_text = (resp.text or "").strip()
+            if preamble_text and preamble_text != (resp.thinking or "").strip():
+                thinking_steps.append({"text": preamble_text})
+                yield {"type": "thinking_delta", "text": preamble_text}
+
+            raw_payload = resp.raw if isinstance(resp.raw, dict) else {}
+            thinking_blocks = [
+                b
+                for b in (raw_payload.get("content") or [])
+                if isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking")
+            ]
+            bedrock_reasoning_blocks = [
+                b
+                for b in (
+                    ((raw_payload.get("output") or {}).get("message") or {}).get("content") or []
+                )
+                if isinstance(b, dict) and "reasoningContent" in b
+            ]
             llm_messages.append(
                 {
                     "role": "assistant",
                     "content": resp.text or "",
+                    "thinking_blocks": thinking_blocks,
+                    "bedrock_reasoning_blocks": bedrock_reasoning_blocks,
                     "tool_calls": [
                         {
                             "id": tc.id,
