@@ -1,0 +1,29 @@
+{
+  "branch": "26_12_16_mcp",
+  "created": "2026-12-16",
+  "goal": "Provide auth-scoped MCP access (/mcp) with OAuth 2.1 + PKCE auto-discovery and tenant/user grant controls as a product feature, and reuse that shared 12-tool MCP layer to power a Cursor-style docked right-sidebar chatbot in services/ui that can execute any authorized product action and answer multi-hop context, CRM, report, and lineage questions.",
+  "non_goals": [
+    "Replacing third-party SaaS python_connector nodes on the org graph",
+    "Cross-session real-time broadcast to other browsers (base design invalidates current user's session caches)"
+  ],
+  "constraints": [
+    "MCP server lives in-process in services/api over stateless Streamable HTTP (/mcp) and calls shared Python domain functions in aiorg/*.py directly",
+    "Both /mcp and the in-app chatbot share the exact same 12-tool catalog and enforce AuthContext + Postgres RLS + 4-level node/swimlane RBAC",
+    "mutate_agent and mutate_context incorporate node_templates and SME rules and return advice: str plus assessment: solid | good | neutral | worried | terrified (holding worried/terrified mutations as uncommitted drafts unless force: true)",
+    "Chatbot renders as a persistent docked right sidebar in AppShell (header toggle + Cmd+J) with NodeDrawer positioned immediately to its left when both are open",
+    "Chat UI uses shadcn/ui primitives + design tokens over a typed backend stream with auto-collapsing thinking/tool disclosures, persisted chat_threads/chat_messages, context saturation indicator, @-historical-chat references, usage_events token billing, and inline quick-action ui_cards",
+    "Users & Access is visible to all users (role-scoped by is_admin) with three tabs: Groups & Permissions, MCP Access (Tier 2 OAuth 2.1 + PKCE Connect Card, OAuth consent screen, personal/org OAuth grant revoke, and 3-way tenant MCP policy toggle), and API & Docs (Personal API Keys aiorg_pat_... with Read-Only / Read & Write scope and expiry, 3-way tenant API policy toggle, org key revoke table, and embedded interactive OpenAPI explorer / /docs launcher)",
+    "UI adheres strictly to docs/architecture/ui_framework.md design tokens (no raw hex or arbitrary Tailwind values)"
+  ],
+  "acceptance_checks": [],
+  "touch_list": {
+    "modify": [],
+    "create": [],
+    "delete": []
+  },
+  "invariants": [
+    "Every MCP and chat tool invocation enforces tenant RLS, 4-level node/swimlane RBAC (minimum < view < edit < admin), OAuth grant scope (read_only vs read_write), and the tenant-wide MCP policy ceiling (disabled | read_only | read_write)",
+    "Guidance contexts remain human-owned (inputs = []) and Salesforce-authoritative commercial fields remain locked when commercial_source = 'salesforce'",
+    "Every agent prompt/model/config/wiring mutation mints a new immutable agent_version and preserves DAG acyclicity"
+  ]
+}
