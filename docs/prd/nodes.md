@@ -18,7 +18,7 @@ Every canvas node (Agents, Connectors, Specialists, and Contexts) shares a commo
 - **Shared across all nodes:**
   - **Identity & state:** `name`, `description`, `type`, `is_enabled` (on/off toggle).
   - **`Status` tab:** Live readout of active work and parallel execution units under the node's umbrella (e.g., concurrent Tavus calls, parallel per-item workers over a collection, recent runs).
-  - **`Connections` tab:** Inputs and outputs (with an **Expand** button on connected contexts to open a near-full-viewport reader/editor modal). `llm` agents allow free Context wiring; `specialist` and `python_connector` nodes restrict wiring to compatible slots.
+  - **`Connections` tab:** Clickable input and output rows that navigate `NodeDrawer` to the connected node (pushing to the drawer's **Back** history stack and centering the target node on the canvas). Context nodes expose an upper-left **Expand** button in the drawer header to open the near-full-viewport `ContextExpandDialog` reader/editor modal. `llm` agents allow free Context wiring; `specialist` and `python_connector` nodes restrict wiring to compatible slots.
   - **`Flags` tab (Red Flags):** First-class concern records (`node`, `concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`) authored primarily by `Agent Supervisor` (AI) and optionally by humans.
   - **`Access` tab (Group RBAC):** Tenant groups assigned on either a **department swimlane** or an individual **node** (**more specific wins**) with four levels: `minimum` (see node exists on map, no internal detail) | `view` (inspect internal detail) | `edit` (modify content/prompt/config/connections and address flags) | `admin` (manage RBAC, on/off, and lifecycle).
 - **Agent & Connector `Configure` payloads:**

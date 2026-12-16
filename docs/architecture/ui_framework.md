@@ -57,9 +57,10 @@ map it under `@theme inline`), not a literal in a component.
   `src/lib/graph-types.ts`.
 - **Canvas & swimlanes:** `--canvas`, `--canvas-grid` for the graph surface, and
   `--lane-band-a`, `--lane-band-b`, `--lane-border` for department swimlanes.
-- **Chat sidebar width:** `--chat-sidebar-width: 24rem` in `:root` / `.dark` —
-  fixed width for the docked right rail (`ChatSidebar`) and for offsetting
-  overlays (`NodeDrawer` uses `right-[var(--chat-sidebar-width)]` when chat is open).
+- **Layout sizing tokens:** `--chat-sidebar-width: 24rem` (fixed width for the
+  docked right rail `ChatSidebar` and for offsetting overlays: `NodeDrawer` uses
+  `right-[var(--chat-sidebar-width)]` when chat is open) and
+  `--context-dialog-height: 90vh` (`ContextExpandDialog` viewport height) in `:root`.
 - **Charts:** `--chart-1..5` (follow the `dataviz` skill when building charts).
 
 Keep these token sets in sync with the data model
@@ -85,10 +86,12 @@ Keep these token sets in sync with the data model
   department swimlanes (`department-lanes.tsx`), custom four-phase auto-layout
   (`layout-graph.ts`), `Background`/`Controls`/`MiniMap`, token-colored edges
   with `ArrowClosed` markers, and `fitView`. Accepts `focusNodeRequest` (`{ id, nonce }`)
-  from `App.tsx` so clicking **Open in Drawer** from chat switches to `Operational Map`,
-  selects the node, and smoothly pans via `setCenter` offset rightward by
-  `drawerEl.offsetWidth / (2 * targetZoom)` so the node centers in the visible strip
-  to the left of `NodeDrawer` (measuring `offsetWidth` rather than animated `left`).
+  from `App.tsx`'s unified `openNodeInDrawer` helper (triggered on canvas click,
+  newly created node, connection-row navigation, drawer **Back**, and chat
+  **Open in Drawer**) so the Operational Map highlights the node and smoothly
+  pans via `setCenter` offset rightward by `drawerEl.offsetWidth / (2 * targetZoom)`,
+  centering the node in the visible strip to the left of `NodeDrawer` (measuring
+  `offsetWidth` rather than animated `left`).
   Right-clicking the canvas opens the
   context menu (New node at click position, auto-layout, route reset). An
   upper-left **Display Mode** dropdown (`aiorg:graph-display-mode` in
@@ -112,18 +115,35 @@ Keep these token sets in sync with the data model
   `StatusBadge` (including `'off'`). Copy this shape for new node types.
 - **Status pill:** `src/components/graph/status-badge.tsx`.
 - **Node drawer:** `src/components/graph/node-drawer.tsx` — unified right-hand
-  `Sheet` with pinned header (`name`, `description`, `type`, `on/off` toggle)
-  and five shared top tabs (`Configure | Status | Connections | Flags | Access`),
-  including `Run now` / `Stop` actions, live `status_message` / `error_message` /
-  `attempt_count`, and unbound-connector warnings. **`modal={false}`** and
-  **`showOverlay={false}`** so the canvas stays interactive; `className` pins
-  `top-14` / `h-[calc(100dvh-3.5rem)]` under the app header. When
-  `chatOpen`, shifts with `right-[var(--chat-sidebar-width)]`. Outside-click
-  handlers ignore `header` and `[data-testid="chat-sidebar"]` (and prevent
-  dismiss while chat is open) so toggling chat does not close the drawer.
+  `Sheet` (`showCloseButton={false}`) with pinned header chrome (upper-left
+  **Back** button when traversing connection history, **Expand** button for
+  contexts, canvas-matching `NodeTypeIdentity` + department/collection-mode
+  badges, upper-right `···` actions menu for Turn off/on + Delete node beside
+  explicit `SheetClose`), prominent `Node is turned off` banner with inline
+  **Turn on**, click-to-edit Title/Description (showing `Save details` / `Cancel`
+  only when dirty), and five shared top tabs (`Configure | Status | Connections | Flags | Access`).
+  Config editors hide `Save new version` / `Discard changes` until dirty and
+  display `Modified from vN` (`text-status-pending`) badges. `Connections` rows
+  are full-row clickable navigation buttons with trailing chevrons that push to
+  `App.tsx`'s drawer back-stack (no raw JSON editors). `Status` includes `Run now` /
+  `Stop`, live `status_message` / `error_message` / `attempt_count`, and
+  unbound-connector warnings. **`modal={false}`** and **`showOverlay={false}`**
+  so the canvas stays interactive; `className` pins `top-14` /
+  `h-[calc(100dvh-3.5rem)]` under the app header. When `chatOpen`, shifts with
+  `right-[var(--chat-sidebar-width)]`. Outside-click handlers ignore `header`,
+  `[data-testid="chat-sidebar"]`, and Radix dropdown poppers (and prevent dismiss
+  while chat is open).
 - **Context expand modal:** `src/components/graph/context-expand-dialog.tsx` —
-  near-full-viewport `Dialog` (~90vw × 88vh) for `document`/`guidance` and
-  `collection` (left item navigator + full-height scrolling markdown editor/view).
+  near-full-viewport `Dialog` (`h-[var(--context-dialog-height)]`, `showCloseButton={false}`)
+  for `document`/`guidance` and `collection` (left item navigator + full-height
+  scrolling markdown editor/view). Matches `NodeDrawer` header chrome
+  (`ContextTypeIdentity` + department/collection-mode/version badges + explicit
+  `DialogClose`), `Node is turned off` banner with inline **Turn on**,
+  click-to-edit Title/Description, shadcn `Tabs` (`Document` | `Version History (N)`),
+  collapsed inline `Properties` chips with an opt-in `Edit properties` / `Done`
+  toggle, and dirty-only bottom `Change summary` / `Discard changes` /
+  `Commit New Version` bar with `Modified from vN` indicators. `App.tsx` wires
+  `onSaved` to invalidate `['graph']` and bump `drawerRefreshNonce`.
 - **Node Creation Wizard:** `src/components/graph/node-wizard-dialog.tsx` —
   3-section multi-step wizard (`Agent`, `Context`, `Connector`) backed by
   `src/lib/connector-catalog.ts` (8 providers), top-left Back button, and
