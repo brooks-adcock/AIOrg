@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
+  ArrowLeftIcon,
   BotIcon,
+  ChevronRightIcon,
   CompassIcon,
   ExternalLinkIcon,
   FileTextIcon,
@@ -91,6 +93,8 @@ export type NodeDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   selectedNode: SelectedGraphNode | null
+  previousNode?: SelectedGraphNode | null
+  onNavigateBack?: () => void
   onExpandContext: (contextId: string) => void
   onSelectNodeById?: (node: SelectedGraphNode) => void
   chatOpen?: boolean
@@ -349,6 +353,8 @@ export function NodeDrawer({
   open,
   onOpenChange,
   selectedNode,
+  previousNode = null,
+  onNavigateBack,
   onExpandContext,
   onSelectNodeById,
   chatOpen = false,
@@ -828,59 +834,63 @@ export function NodeDrawer({
     }
   }
 
-  function renderConnectionList(
-    rows: ConnectionEndpoint[],
-    emptyLabel: string,
-    showExpand: boolean,
-  ) {
+  function renderConnectionList(rows: ConnectionEndpoint[], emptyLabel: string) {
     if (!rows.length) {
       return <p className="text-xs text-muted-foreground">{emptyLabel}</p>
     }
     return (
       <div className="space-y-2">
-        {rows.map((row) => (
-          <div
-            key={`${row.node_type}-${row.node_id}-${row.slot_name || ''}`}
-            className="flex items-start justify-between gap-2 rounded-md border border-border p-2"
-          >
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <KindBadge kind={row.kind} />
-                <span className="text-sm font-medium">{row.title}</span>
+        {rows.map((row) => {
+          const content = (
+            <>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <KindBadge kind={row.kind} />
+                  <span className="truncate text-sm font-medium">{row.title}</span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {departmentLabel(row.department)}
+                  {row.slot_name ? ` · ${row.slot_name}` : ''}
+                  {row.read_mode ? ` · ${row.read_mode}` : ''}
+                </p>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {departmentLabel(row.department)}
-                {row.slot_name ? ` · ${row.slot_name}` : ''}
-                {row.read_mode ? ` · ${row.read_mode}` : ''}
-              </p>
-            </div>
-            <div className="flex shrink-0 gap-1">
-              {showExpand && row.node_type === 'context' ? (
-                <Button type="button" size="sm" variant="outline" onClick={() => onExpandContext(row.node_id)}>
-                  Expand
-                </Button>
-              ) : null}
               {onSelectNodeById ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() =>
-                    onSelectNodeById({
-                      id: row.node_id,
-                      nodeType: row.node_type,
-                      kind: (row.kind in NODE_KIND_LABEL ? row.kind : 'document') as NodeKind,
-                      title: row.title,
-                      department: row.department,
-                    })
-                  }
-                >
-                  Open
-                </Button>
+                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
               ) : null}
-            </div>
-          </div>
-        ))}
+            </>
+          )
+
+          if (!onSelectNodeById) {
+            return (
+              <div
+                key={`${row.node_type}-${row.node_id}-${row.slot_name || ''}`}
+                className="flex items-center justify-between gap-2 rounded-md border border-border p-2.5"
+              >
+                {content}
+              </div>
+            )
+          }
+
+          return (
+            <button
+              key={`${row.node_type}-${row.node_id}-${row.slot_name || ''}`}
+              type="button"
+              data-testid="connection-row-btn"
+              className="group flex w-full items-center justify-between gap-2 rounded-md border border-border p-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              onClick={() =>
+                onSelectNodeById({
+                  id: row.node_id,
+                  nodeType: row.node_type,
+                  kind: (row.kind in NODE_KIND_LABEL ? row.kind : 'document') as NodeKind,
+                  title: row.title,
+                  department: row.department,
+                })
+              }
+            >
+              {content}
+            </button>
+          )
+        })}
       </div>
     )
   }
@@ -973,6 +983,24 @@ export function NodeDrawer({
             <div className="shrink-0 space-y-3 border-b border-border bg-card px-4 py-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  {previousNode && onNavigateBack ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid="node-drawer-back-btn"
+                        aria-label={`Back to ${previousNode.title}`}
+                        title={`Back to ${previousNode.title}`}
+                        className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={onNavigateBack}
+                      >
+                        <ArrowLeftIcon className="size-3.5" />
+                        <span>Back</span>
+                      </Button>
+                      <Separator orientation="vertical" className="h-4" />
+                    </>
+                  ) : null}
                   {selectedNode.nodeType === 'context' && !forbidden ? (
                     <>
                       <Button
@@ -1211,7 +1239,6 @@ export function NodeDrawer({
                                 {renderConnectionList(
                                   detail.connections.inputs,
                                   'No upstream contexts.',
-                                  true,
                                 )}
                               </section>
                               <section className="space-y-2">
@@ -1221,7 +1248,6 @@ export function NodeDrawer({
                                 {renderConnectionList(
                                   detail.connections.outputs,
                                   'No downstream targets.',
-                                  true,
                                 )}
                               </section>
                             </>
@@ -1237,7 +1263,6 @@ export function NodeDrawer({
                                   renderConnectionList(
                                     detail.connections.inputs,
                                     'No writer agents.',
-                                    false,
                                   )
                                 )}
                               </section>
@@ -1246,7 +1271,6 @@ export function NodeDrawer({
                                 {renderConnectionList(
                                   detail.connections.outputs,
                                   'No reader agents.',
-                                  false,
                                 )}
                               </section>
                             </>
