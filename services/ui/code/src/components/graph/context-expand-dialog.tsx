@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { PlusIcon, SearchIcon } from 'lucide-react'
+import {
+  CompassIcon,
+  FileTextIcon,
+  LayersIcon,
+  PlusIcon,
+  SearchIcon,
+  XIcon,
+  type LucideIcon,
+} from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogTitle,
@@ -16,7 +25,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
-import { NODE_KIND_CLASS, NODE_KIND_LABEL, type NodeKind } from '@/lib/graph-types'
+import { NODE_KIND_CLASS, NODE_KIND_LABEL } from '@/lib/graph-types'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
@@ -107,11 +116,27 @@ async function loadVersion(contextId: string, versionId: string): Promise<Versio
   return data
 }
 
-function contextKindLabel(kind: string): string {
-  if (kind === 'document' || kind === 'guidance' || kind === 'collection') {
-    return NODE_KIND_LABEL[kind as NodeKind]
-  }
-  return kind
+type ContextKind = 'document' | 'guidance' | 'collection'
+
+const CONTEXT_KIND_ICON: Record<ContextKind, LucideIcon> = {
+  document: FileTextIcon,
+  guidance: CompassIcon,
+  collection: LayersIcon,
+}
+
+function ContextTypeIdentity({ kind }: { kind: ContextKind }) {
+  const kindClass = NODE_KIND_CLASS[kind]
+  const Icon = CONTEXT_KIND_ICON[kind]
+  return (
+    <div className="flex min-w-0 items-center gap-2" data-testid="context-expand-type-header">
+      <span className={cn('grid size-6 shrink-0 place-items-center rounded-md bg-muted', kindClass.text)}>
+        <Icon className="size-3.5" />
+      </span>
+      <span className={cn('truncate text-xs font-semibold uppercase tracking-wide', kindClass.text)}>
+        {NODE_KIND_LABEL[kind]}
+      </span>
+    </div>
+  )
 }
 
 function canEditPermission(permission: EffectivePermission): boolean {
@@ -454,6 +479,23 @@ export function ContextExpandDialog({
     }
   }
 
+  function renderCloseButton() {
+    return (
+      <DialogClose asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          data-testid="context-expand-close-btn"
+          className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+        >
+          <XIcon className="size-4" />
+          <span className="sr-only">Close</span>
+        </Button>
+      </DialogClose>
+    )
+  }
+
   function renderWorkspaceHeader() {
     const doc = creatingChild ? null : activeDoc
     const title = creatingChild ? 'New collection item' : (doc?.title ?? root?.title ?? 'Context')
@@ -462,30 +504,23 @@ export function ContextExpandDialog({
     const versionNum = doc?.configure.version_num
 
     return (
-      <div className="flex shrink-0 flex-col gap-2 border-b border-border px-4 py-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <DialogTitle className="text-left text-base sm:text-lg">{title}</DialogTitle>
-            {path ? (
-              <p className="truncate font-mono text-xs text-muted-foreground">{path}</p>
-            ) : null}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {kind ? (
-              <Badge
-                variant="outline"
-                className={cn(
-                  'capitalize',
-                  kind in NODE_KIND_CLASS
-                    ? NODE_KIND_CLASS[kind as NodeKind].text
-                    : undefined,
-                )}
-              >
-                {contextKindLabel(kind)}
+      <div className="flex shrink-0 flex-col gap-2.5 border-b border-border bg-card px-4 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {kind ? <ContextTypeIdentity kind={kind} /> : null}
+            {versionNum != null ? (
+              <Badge variant="secondary" className="text-xs font-normal">
+                v{versionNum}
               </Badge>
             ) : null}
-            {versionNum != null ? <Badge variant="secondary">v{versionNum}</Badge> : null}
           </div>
+          {renderCloseButton()}
+        </div>
+        <div className="min-w-0 space-y-0.5">
+          <DialogTitle className="text-left text-base sm:text-lg">{title}</DialogTitle>
+          {path ? (
+            <p className="truncate font-mono text-xs text-muted-foreground">{path}</p>
+          ) : null}
         </div>
         {!creatingChild && activeDoc ? (
           <div className="flex flex-wrap gap-2">
@@ -771,15 +806,26 @@ export function ContextExpandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[90vh] max-h-screen w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl">
+      <DialogContent
+        showCloseButton={false}
+        className="flex h-[90vh] max-h-screen w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl"
+      >
         <DialogDescription className="sr-only">
           Expand context properties, markdown body, and version history.
         </DialogDescription>
 
         {rootLoading ? (
-          <p className="p-6 text-sm text-muted-foreground">Loading context…</p>
+          <div className="flex items-center justify-between gap-3 p-4">
+            <DialogTitle className="sr-only">Loading context</DialogTitle>
+            <p className="text-sm text-muted-foreground">Loading context…</p>
+            {renderCloseButton()}
+          </div>
         ) : rootError ? (
-          <p className="p-6 text-sm text-destructive">{rootError}</p>
+          <div className="flex items-center justify-between gap-3 p-4">
+            <DialogTitle className="sr-only">Error loading context</DialogTitle>
+            <p className="text-sm text-destructive">{rootError}</p>
+            {renderCloseButton()}
+          </div>
         ) : !root ? null : (
           <div className="flex min-h-0 flex-1 flex-col">
             {isCollection ? (
