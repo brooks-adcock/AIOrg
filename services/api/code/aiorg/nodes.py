@@ -1546,6 +1546,9 @@ def _run_status_message(row: dict[str, Any]) -> str | None:
         summary = row.get("change_summary")
         return str(summary) if summary else "Completed (no output changes)"
     if status == "skipped_noop":
+        err = row.get("error_message")
+        if err and str(err).startswith("Stopped"):
+            return str(err)
         return "Skipped (no upstream changes)"
     if status == "pending" and not row.get("error_message"):
         return "Queued to run"
@@ -1980,6 +1983,19 @@ def patch_agent(
                 f"update agents set {', '.join(updates)} where tenant_id = %s and id = %s",
                 params,
             )
+            if needs_admin and not bool(body["is_enabled"]):
+                cur.execute(
+                    """
+                    update agent_runs
+                    set status = 'skipped_noop',
+                        error_message = 'Stopped (node disabled)',
+                        finished_at = now()
+                    where tenant_id = %s
+                      and agent_id = %s
+                      and status in ('pending', 'running')
+                    """,
+                    (auth.tenant_id, agent_id),
+                )
 
     return get_agent_detail(conn, auth=auth, agent_id=agent_id)
 
@@ -2222,6 +2238,7 @@ def trigger_agent_run(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, A
               agent_version_id = excluded.agent_version_id,
               trigger_reason = 'manual',
               has_direct_change = true,
+              error_message = null,
               run_after = now()
             returning id, status, trigger_reason
             """,
@@ -2234,6 +2251,56 @@ def trigger_agent_run(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, A
         "agent_id": str(agent_id),
         "status": row["status"],
         "trigger_reason": row["trigger_reason"],
+    }
+
+
+def stop_agent_run(
+    conn,
+    *,
+    auth: AuthContext,
+    agent_id: UUID,
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, department
+            from agents
+            where tenant_id = %s and id = %s
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        agent = cur.fetchone()
+    if not agent:
+        raise NodeNotFoundError(f"agent not found: {agent_id}")
+
+    effective = resolve_node_permission(
+        conn,
+        auth=auth,
+        department=agent["department"],
+        agent_id=agent_id,
+    )
+    require_permission(effective, "edit")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update agent_runs
+            set status = 'skipped_noop',
+                error_message = 'Stopped by user',
+                finished_at = now()
+            where tenant_id = %s
+              and agent_id = %s
+              and status in ('pending', 'running')
+            returning id
+            """,
+            (auth.tenant_id, agent_id),
+        )
+        stopped = [str(row["id"]) for row in cur.fetchall()]
+
+    return {
+        "agent_id": str(agent_id),
+        "stopped_run_ids": stopped,
+        "stopped_count": len(stopped),
     }
 
 

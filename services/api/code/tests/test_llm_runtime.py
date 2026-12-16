@@ -795,3 +795,76 @@ def test_execute_agent_run_retries_and_reports_human_status_and_error() -> None:
         with conn.cursor() as cur:
             cur.execute("delete from usage_events where source_id = %s", (run_id,))
             cur.execute("delete from agent_runs where id = %s", (run_id,))
+
+
+def test_executor_aborts_if_stopped_or_disabled_mid_flight() -> None:
+    seed = seed_dogfood()
+    tenant_id = UUID(seed["tenant_id"])
+    client = TestClient(create_app())
+    headers = {"X-Tenant-Slug": "dogfood", "X-Dev-User-Id": "dev-admin"}
+
+    with db.connect(tenant_id=tenant_id) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select id, active_version_id
+                from agents
+                where tenant_id = %s and slug = 'product-ear'
+                """,
+                (tenant_id,),
+            )
+            agent = cur.fetchone()
+            run_id = uuid7()
+            cur.execute(
+                """
+                insert into agent_runs (
+                  id, tenant_id, agent_id, agent_version_id, status, trigger_reason,
+                  has_direct_change, attempt_count, nodelet_count,
+                  run_after, first_marked_at, started_at
+                ) values (
+                  %s, %s, %s, %s, 'running', 'manual',
+                  true, 1, 1,
+                  now(), now(), now()
+                )
+                returning *
+                """,
+                (run_id, tenant_id, agent["id"], agent["active_version_id"]),
+            )
+            run = dict(cur.fetchone())
+
+    class StopMidFlightProvider:
+        def invoke(self, request: LlmRequest) -> LlmResponse:
+            stop_resp = client.post(f"/v1/agents/{agent['id']}/stop", headers=headers)
+            assert stop_resp.status_code == 200, stop_resp.text
+            return LlmResponse(
+                text=json.dumps(
+                    {
+                        "change_summary": "Should not commit",
+                        "outputs": [
+                            {
+                                "target_path": "product/call-notes",
+                                "slug": "should-not-exist",
+                                "title": "Should Not Exist",
+                                "markdown": "# Should Not Exist\n",
+                            }
+                        ],
+                    }
+                ),
+                model=request.model,
+                provider="anthropic",
+                input_tokens=50,
+                output_tokens=50,
+                cost_usd=Decimal("0.000900"),
+                raw={"stop_reason": "end_turn"},
+            )
+
+    try:
+        res = execute_agent_run(run, provider=StopMidFlightProvider())
+        assert res["status"] == "skipped_noop"
+        assert res["committed_version_ids"] == []
+        assert res["reason"] == "Stopped by user"
+    finally:
+        with db.connect(tenant_id=tenant_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute("delete from usage_events where source_id = %s", (run_id,))
+                cur.execute("delete from agent_runs where id = %s", (run_id,))

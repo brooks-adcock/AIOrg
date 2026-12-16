@@ -5,6 +5,7 @@ import {
   FlagIcon,
   Maximize2Icon,
   PlayIcon,
+  SquareIcon,
   Trash2Icon,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -1772,9 +1773,13 @@ function AgentStatusTab({
   onRefresh: () => Promise<void>
 }) {
   const [queuing, setQueuing] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const canRunNow =
     detail.executor_kind === 'llm' &&
     (detail.effective_permission === 'edit' || detail.effective_permission === 'admin')
+  const hasActiveRun = detail.status.runs.some(
+    (run) => run.status === 'pending' || run.status === 'running',
+  )
 
   async function handleRunNow() {
     setQueuing(true)
@@ -1793,20 +1798,51 @@ function AgentStatusTab({
     }
   }
 
+  async function handleStopRun() {
+    setStopping(true)
+    try {
+      const res = await fetch(`${apiBase}/v1/agents/${detail.id}/stop`, { method: 'POST' })
+      if (!res.ok) {
+        toast.error(await parseApiError(res))
+        return
+      }
+      toast.success('Agent run stopped')
+      await onRefresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setStopping(false)
+    }
+  }
+
   const lastRun = detail.status.runs[0]
   return (
     <div className="space-y-4">
       {canRunNow ? (
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={queuing || !detail.is_enabled}
-          onClick={() => void handleRunNow()}
-        >
-          <PlayIcon className="mr-1.5 h-3.5 w-3.5" />
-          {queuing ? 'Queuing…' : 'Run now'}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={queuing || !detail.is_enabled}
+            onClick={() => void handleRunNow()}
+          >
+            <PlayIcon className="mr-1.5 h-3.5 w-3.5" />
+            {queuing ? 'Queuing…' : 'Run now'}
+          </Button>
+          {hasActiveRun ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={stopping}
+              onClick={() => void handleStopRun()}
+            >
+              <SquareIcon className="mr-1.5 h-3.5 w-3.5" />
+              {stopping ? 'Stopping…' : 'Stop'}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
       <StatusStats
         items={[

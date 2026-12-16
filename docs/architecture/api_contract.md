@@ -67,6 +67,7 @@ Common status codes:
 | | `DELETE /v1/agents/{agent_id}` | `admin` | Delete an agent node, detaching any upstream `target_agent_id` edges and cleaning up layout coordinates |
 | | `POST /v1/agents/{agent_id}/coedit` | `edit` | Generate a non-persisted draft (`prompt`, `model`, `allow_internet_access`, `config`) via template or chat instruction |
 | | `POST /v1/agents/{agent_id}/run` | `edit` | Enqueue an immediate manual run for an `llm` agent (`202 Accepted`) |
+| | `POST /v1/agents/{agent_id}/stop` | `edit` | Cancel any `pending` or `running` runs on the agent (`200 OK`) |
 | | `GET /v1/agents/{agent_id}/versions` | `view` | List version history (`agent_versions`) for this agent |
 | | `POST /v1/agents/{agent_id}/versions` | `edit` | Mint and activate a new `agent_version` (cloning current inputs/outputs) |
 | | `GET /v1/agents/{agent_id}/versions/{version_id}` | `view` | Read full snapshot of a specific `agent_version` (including its `inputs` and `outputs` wiring) |
@@ -392,6 +393,18 @@ Enqueues or refreshes an immediate `pending` `agent_run` on the agent's active `
   "agent_id": "01a25be8-...",
   "status": "pending",
   "trigger_reason": "manual"
+}
+```
+
+#### `POST /v1/agents/{agent_id}/stop`
+Cancels any `pending` or `running` `agent_runs` on the agent by setting `status = 'skipped_noop'`, `error_message = 'Stopped by user'`, and `finished_at = now()`. Cooperative checks in the executor abort any in-flight run before or after the LLM call so stopped runs never commit downstream outputs. Requires `effective_permission >= edit`.
+
+**Response `200 OK`:**
+```json
+{
+  "agent_id": "01a25be8-...",
+  "stopped_run_ids": ["01a25df0-..."],
+  "stopped_count": 1
 }
 ```
 

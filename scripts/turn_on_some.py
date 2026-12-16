@@ -195,6 +195,19 @@ def apply_node_states(*, dry_run: bool = False) -> int:
                             """,
                             (desired, tenant_id, row["id"]),
                         )
+                if not desired and not dry_run:
+                    cur.execute(
+                        """
+                        update agent_runs
+                        set status = 'skipped_noop',
+                            error_message = 'Stopped (node disabled)',
+                            finished_at = now()
+                        where tenant_id = %s
+                          and agent_id = %s
+                          and status in ('pending', 'running')
+                        """,
+                        (tenant_id, row["id"]),
+                    )
 
             context_changes: list[tuple[str, bool, bool]] = []
             for path, desired in sorted(context_targets.items()):

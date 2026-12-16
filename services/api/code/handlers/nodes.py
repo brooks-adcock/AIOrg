@@ -51,6 +51,7 @@ from aiorg.nodes import (
     resolve_node_permission,
     revert_agent_version,
     revert_context_version,
+    stop_agent_run,
     trigger_agent_run,
     upsert_collection_child,
 )
@@ -341,6 +342,18 @@ def trigger_agent_run_route(
     def _call():
         with db.connect(tenant_id=auth.tenant_id) as conn:
             return trigger_agent_run(conn, auth=auth, agent_id=agent_id)
+
+    return _run(_call)
+
+
+@router.post("/v1/agents/{agent_id}/stop")
+def stop_agent_run_route(
+    agent_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    def _call():
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            return stop_agent_run(conn, auth=auth, agent_id=agent_id)
 
     return _run(_call)
 

@@ -1089,9 +1089,16 @@ def test_manual_agent_run_endpoint() -> None:
             for n in nodes
             if n.get("kind") == "agent-llm"
             and n.get("slug") == "product-researcher"
-            and n.get("is_enabled") is True
         )
         agent_id = llm_agent["id"]
+        was_enabled = bool(llm_agent.get("is_enabled"))
+        if not was_enabled:
+            enable_resp = client.patch(
+                f"/v1/agents/{agent_id}",
+                headers=headers,
+                json={"is_enabled": True},
+            )
+            assert enable_resp.status_code == 200, enable_resp.text
 
         first_run = client.post(f"/v1/agents/{agent_id}/run", headers=headers)
         assert first_run.status_code == 202, first_run.text
@@ -1105,12 +1112,57 @@ def test_manual_agent_run_endpoint() -> None:
         assert second_run.status_code == 202, second_run.text
         assert second_run.json()["run_id"] == run_id
 
+        stop_resp = client.post(f"/v1/agents/{agent_id}/stop", headers=headers)
+        assert stop_resp.status_code == 200, stop_resp.text
+        stop_body = stop_resp.json()
+        assert stop_body["agent_id"] == str(agent_id)
+        assert stop_body["stopped_count"] >= 1
+        assert run_id in stop_body["stopped_run_ids"]
+
+        detail_after_stop = client.get(f"/v1/agents/{agent_id}", headers=headers).json()
+        stopped_row = next(r for r in detail_after_stop["status"]["runs"] if r["id"] == run_id)
+        assert stopped_row["status"] == "skipped_noop"
+        assert stopped_row["status_message"] == "Stopped by user"
+
+        # Queue another run and verify disabling the agent auto-cancels it
+        third_run = client.post(f"/v1/agents/{agent_id}/run", headers=headers)
+        assert third_run.status_code == 202, third_run.text
+        third_run_id = third_run.json()["run_id"]
+
+        disable_resp = client.patch(
+            f"/v1/agents/{agent_id}",
+            headers=headers,
+            json={"is_enabled": False},
+        )
+        assert disable_resp.status_code == 200, disable_resp.text
+        disabled_row = next(
+            r for r in disable_resp.json()["status"]["runs"] if r["id"] == third_run_id
+        )
+        assert disabled_row["status"] == "skipped_noop"
+        assert disabled_row["status_message"] == "Stopped (node disabled)"
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute("delete from agent_runs where id = %s", (UUID(third_run_id),))
+
+        if was_enabled:
+            client.patch(
+                f"/v1/agents/{agent_id}",
+                headers=headers,
+                json={"is_enabled": True},
+            )
+
         comp_agent = next(n for n in nodes if n.get("slug") == "competitive-researcher")
         view_forbidden = client.post(
             f"/v1/agents/{comp_agent['id']}/run",
             headers=_group_headers("sales"),
         )
         assert view_forbidden.status_code == 403
+        stop_forbidden = client.post(
+            f"/v1/agents/{comp_agent['id']}/stop",
+            headers=_group_headers("sales"),
+        )
+        assert stop_forbidden.status_code == 403
 
         specialist = next(n for n in nodes if n.get("slug") == "inbound-sdr")
         specialist_bad = client.post(

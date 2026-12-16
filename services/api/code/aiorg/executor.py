@@ -219,16 +219,71 @@ def _truncate_text(text: str, limit: int) -> str:
     return text[: limit - 64] + "\n\n[... truncated for prompt size ...]"
 
 
-def _mark_skipped_noop(conn, run_id: UUID) -> None:
+def _mark_skipped_noop(conn, run_id: UUID, reason: str | None = None) -> None:
     with conn.cursor() as cur:
         cur.execute(
             """
             update agent_runs
-            set status = 'skipped_noop', finished_at = now(), error_message = null
+            set status = 'skipped_noop', finished_at = now(), error_message = %s
             where id = %s
             """,
-            (run_id,),
+            (reason, run_id),
         )
+
+
+def _check_run_still_active(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    run_id: UUID,
+) -> tuple[bool, str | None]:
+    """Verify the agent is still enabled and the run has not been stopped."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select is_enabled
+            from agents
+            where tenant_id = %s and id = %s
+            """,
+            (tenant_id, agent_id),
+        )
+        agent_row = cur.fetchone()
+        if not agent_row or not bool(agent_row.get("is_enabled")):
+            reason = "Stopped (node disabled)"
+            cur.execute(
+                """
+                update agent_runs
+                set status = 'skipped_noop',
+                    error_message = %s,
+                    finished_at = coalesce(finished_at, now())
+                where tenant_id = %s
+                  and id = %s
+                  and status in ('pending', 'running')
+                """,
+                (reason, tenant_id, run_id),
+            )
+            return (False, reason)
+
+        cur.execute(
+            """
+            select status, error_message
+            from agent_runs
+            where tenant_id = %s and id = %s
+            """,
+            (tenant_id, run_id),
+        )
+        run_row = cur.fetchone()
+        if not run_row or run_row.get("status") != "running":
+            err = run_row.get("error_message") if run_row else None
+            reason = (
+                str(err)
+                if err and str(err).startswith("Stopped")
+                else "Stopped by user"
+            )
+            return (False, reason)
+
+    return (True, None)
 
 
 def _block_downstream_pending(conn, *, tenant_id: UUID, agent_id: UUID, run_id: UUID) -> None:
@@ -443,6 +498,20 @@ def execute_agent_run(
                     "status": "skipped_noop",
                     "run_id": str(run_id),
                     "committed_version_ids": [],
+                }
+
+            active, stop_reason = _check_run_still_active(
+                conn,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                run_id=run_id,
+            )
+            if not active:
+                return {
+                    "status": "skipped_noop",
+                    "run_id": str(run_id),
+                    "committed_version_ids": [],
+                    "reason": stop_reason,
                 }
 
             with conn.cursor() as cur:
@@ -715,6 +784,19 @@ def execute_agent_run(
                         run_id,
                     ),
                 )
+            active, stop_reason = _check_run_still_active(
+                conn,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                run_id=run_id,
+            )
+            if not active:
+                return {
+                    "status": "skipped_noop",
+                    "run_id": str(run_id),
+                    "committed_version_ids": [],
+                    "reason": stop_reason,
+                }
 
         parsed = _parse_llm_payload(resp, document_targets)
         change_summary = str(parsed.get("change_summary") or "Agent run output")
@@ -996,6 +1078,19 @@ def execute_agent_run(
         retrying = False
         try:
             with db.connect(tenant_id=tenant_id) as conn:
+                active, stop_reason = _check_run_still_active(
+                    conn,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    run_id=run_id,
+                )
+                if not active:
+                    return {
+                        "status": "skipped_noop",
+                        "run_id": str(run_id),
+                        "committed_version_ids": [],
+                        "reason": stop_reason,
+                    }
                 with conn.cursor() as cur:
                     cur.execute(
                         "select attempt_count from agent_runs where tenant_id = %s and id = %s",

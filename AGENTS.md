@@ -5,6 +5,7 @@
 - `services/` is one directory per service, plus `docker-compose.dev.yml`. See `services/AGENTS.md`.
 - `devops/` is one directory per environment. Variables live in that environment's `.env`. See `devops/AGENTS.md`.
 - `docs/` holds the context needed to build the code. See `docs/AGENTS.md`.
+- `scripts/` holds host-side dogfood helpers (fixtures, node toggles, test calls). See `scripts/AGENTS.md`.
 - `.cursor/skills/` holds project skills. `initial-setup` brings a new project up. `prd` writes `docs/prd/prd.md`. `groom` writes the architecture and the build plan under `docs/architecture/`. `design` implements or changes UI against current UX practice and the repo's UI framework docs.
 
 ## Dev commands
