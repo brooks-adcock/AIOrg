@@ -220,3 +220,13 @@ export interface GraphNodeData {
   displayMode?: GraphDisplayMode
   [key: string]: unknown
 }
+
+export function isSupervisorAgent(agent: {
+  slug?: string | null
+  handler_ref?: string | null
+}): boolean {
+  return (
+    agent.slug === 'agent-supervisor' ||
+    agent.handler_ref === 'specialist.agent_supervisor'
+  )
+}

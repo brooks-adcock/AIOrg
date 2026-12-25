@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -12,10 +13,117 @@ from uuid import UUID
 import httpx
 import psycopg
 
-from aiorg import blobs, commit, crm, db
+from aiorg import blobs, commit, crm, db, supervisor
 from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, _model_spec, get_llm_provider
 from aiorg.metering import UsageEvent, usage_meter
 from aiorg.uuid7 import uuid7
+
+SPECIALIST_RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
+    supervisor.SUPERVISOR_HANDLER_REF: supervisor.execute_supervisor_run,
+}
+
+
+def record_run_llm_usage(
+    conn,
+    *,
+    tenant_id: UUID,
+    run_id: UUID,
+    agent_id: UUID,
+    agent_version_id: UUID,
+    resp: LlmResponse,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Record LLM token usage in usage_events and accumulate totals on agent_runs."""
+    spec = _model_spec(resp.model)
+    in_unit_cost = Decimal(str(spec.input_cost_per_million)) / Decimal("1000000")
+    out_unit_cost = Decimal(str(spec.output_cost_per_million)) / Decimal("1000000")
+    event_meta = dict(metadata or {})
+    if resp.input_tokens > 0:
+        usage_meter.record(
+            conn,
+            UsageEvent(
+                tenant_id=tenant_id,
+                provider=resp.provider,
+                meter_kind="llm_input_tokens",
+                quantity=resp.input_tokens,
+                unit="token",
+                source_type="agent_run",
+                source_id=run_id,
+                agent_id=agent_id,
+                agent_version_id=agent_version_id,
+                unit_cost_usd=in_unit_cost,
+                metadata=event_meta,
+            ),
+        )
+    if resp.output_tokens > 0:
+        usage_meter.record(
+            conn,
+            UsageEvent(
+                tenant_id=tenant_id,
+                provider=resp.provider,
+                meter_kind="llm_output_tokens",
+                quantity=resp.output_tokens,
+                unit="token",
+                source_type="agent_run",
+                source_id=run_id,
+                agent_id=agent_id,
+                agent_version_id=agent_version_id,
+                unit_cost_usd=out_unit_cost,
+                metadata=event_meta,
+            ),
+        )
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update agent_runs
+            set model = %s,
+                input_tokens = input_tokens + %s,
+                output_tokens = output_tokens + %s,
+                cost_usd = cost_usd + %s,
+                langfuse_trace_id = coalesce(%s, langfuse_trace_id)
+            where tenant_id = %s and id = %s
+            """,
+            (
+                resp.model,
+                resp.input_tokens,
+                resp.output_tokens,
+                resp.cost_usd,
+                resp.langfuse_trace_id,
+                tenant_id,
+                run_id,
+            ),
+        )
+
+
+def _finalize_run_supervision(
+    conn,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    health_status: str | None = None,
+    error_message: str | None = None,
+    blocked_ids: list[UUID] | None = None,
+) -> None:
+    if health_status is not None:
+        supervisor.record_run_health_flag(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            status=health_status,
+            error_message=error_message,
+        )
+    for blocked_id in blocked_ids or ():
+        supervisor.record_run_health_flag(
+            conn,
+            tenant_id=tenant_id,
+            agent_id=blocked_id,
+            status="blocked_upstream",
+        )
+    supervisor.enqueue_supervisor_if_wave_settled(
+        conn,
+        tenant_id=tenant_id,
+        finished_agent_id=agent_id,
+    )
 
 log = logging.getLogger("aiorg.executor")
 
@@ -451,13 +559,7 @@ def execute_agent_run(
     if not run.get("has_direct_change"):
         with db.connect(tenant_id=tenant_id) as conn:
             _mark_skipped_noop(conn, run_id)
-            from aiorg import supervisor
-
-            supervisor.enqueue_supervisor_if_wave_settled(
-                conn,
-                tenant_id=tenant_id,
-                finished_agent_id=agent_id,
-            )
+            _finalize_run_supervision(conn, tenant_id=tenant_id, agent_id=agent_id)
         return {
             "status": "skipped_noop",
             "run_id": str(run_id),
@@ -476,7 +578,7 @@ def execute_agent_run(
         agent_version: dict[str, Any] = {}
         existing_children_by_parent: dict[str, list[dict[str, Any]]] = {}
 
-        is_supervisor_dispatch = False
+        specialist_runner: Callable[..., dict[str, Any]] | None = None
         with db.connect(tenant_id=tenant_id) as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -505,18 +607,14 @@ def execute_agent_run(
                     raise ValueError(f"agent_version not found: {agent_version_id}")
 
             if agent_version.get("executor_kind") != "llm":
-                from aiorg import supervisor
-
-                if supervisor.is_supervisor_agent(
-                    agent
-                ) or supervisor.is_supervisor_agent(agent_version):
-                    is_supervisor_dispatch = True
-                else:
+                handler_ref = str(agent_version.get("handler_ref") or "")
+                specialist_runner = SPECIALIST_RUNNERS.get(handler_ref)
+                if specialist_runner is None and supervisor.is_supervisor_agent(agent):
+                    specialist_runner = supervisor.execute_supervisor_run
+                if specialist_runner is None:
                     _mark_skipped_noop(conn, run_id)
-                    supervisor.enqueue_supervisor_if_wave_settled(
-                        conn,
-                        tenant_id=tenant_id,
-                        finished_agent_id=agent_id,
+                    _finalize_run_supervision(
+                        conn, tenant_id=tenant_id, agent_id=agent_id
                     )
                     return {
                         "status": "skipped_noop",
@@ -524,10 +622,8 @@ def execute_agent_run(
                         "committed_version_ids": [],
                     }
 
-        if is_supervisor_dispatch:
-            from aiorg import supervisor
-
-            return supervisor.execute_supervisor_run(run, provider=provider)
+        if specialist_runner is not None:
+            return specialist_runner(run, provider=provider)
 
         with db.connect(tenant_id=tenant_id) as conn:
             active, stop_reason = _check_run_still_active(
@@ -758,62 +854,15 @@ def execute_agent_run(
             )
         )
 
-        spec = _model_spec(resp.model)
-        in_unit_cost = Decimal(str(spec.input_cost_per_million)) / Decimal("1000000")
-        out_unit_cost = Decimal(str(spec.output_cost_per_million)) / Decimal("1000000")
         with db.connect(tenant_id=tenant_id) as conn:
-            if resp.input_tokens > 0:
-                usage_meter.record(
-                    conn,
-                    UsageEvent(
-                        tenant_id=tenant_id,
-                        provider=resp.provider,
-                        meter_kind="llm_input_tokens",
-                        quantity=resp.input_tokens,
-                        unit="token",
-                        source_type="agent_run",
-                        source_id=run_id,
-                        agent_id=agent_id,
-                        agent_version_id=agent_version_id,
-                        unit_cost_usd=in_unit_cost,
-                    ),
-                )
-            if resp.output_tokens > 0:
-                usage_meter.record(
-                    conn,
-                    UsageEvent(
-                        tenant_id=tenant_id,
-                        provider=resp.provider,
-                        meter_kind="llm_output_tokens",
-                        quantity=resp.output_tokens,
-                        unit="token",
-                        source_type="agent_run",
-                        source_id=run_id,
-                        agent_id=agent_id,
-                        agent_version_id=agent_version_id,
-                        unit_cost_usd=out_unit_cost,
-                    ),
-                )
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    update agent_runs
-                    set model = %s,
-                        input_tokens = input_tokens + %s,
-                        output_tokens = output_tokens + %s,
-                        cost_usd = cost_usd + %s,
-                        langfuse_trace_id = coalesce(%s, langfuse_trace_id)
-                    where id = %s
-                    """,
-                    (
-                        resp.model,
-                        resp.input_tokens,
-                        resp.output_tokens,
-                        resp.cost_usd,
-                        resp.langfuse_trace_id,
-                        run_id,
-                    ),
-                )
+            record_run_llm_usage(
+                conn,
+                tenant_id=tenant_id,
+                run_id=run_id,
+                agent_id=agent_id,
+                agent_version_id=agent_version_id,
+                resp=resp,
+            )
             active, stop_reason = _check_run_still_active(
                 conn,
                 tenant_id=tenant_id,
@@ -1092,18 +1141,11 @@ def execute_agent_run(
                         run_id,
                     ),
                 )
-            from aiorg import supervisor
-
-            supervisor.record_run_health_flag(
+            _finalize_run_supervision(
                 conn,
                 tenant_id=tenant_id,
                 agent_id=agent_id,
-                status="succeeded",
-            )
-            supervisor.enqueue_supervisor_if_wave_settled(
-                conn,
-                tenant_id=tenant_id,
-                finished_agent_id=agent_id,
+                health_status="succeeded",
             )
 
         return {
@@ -1194,26 +1236,13 @@ def execute_agent_run(
                                 agent_id=agent_id,
                                 run_id=run_id,
                             )
-                        from aiorg import supervisor
-
-                        supervisor.record_run_health_flag(
+                        _finalize_run_supervision(
                             conn,
                             tenant_id=tenant_id,
                             agent_id=agent_id,
-                            status="failed",
+                            health_status="failed",
                             error_message=human_error,
-                        )
-                        for blocked_id in blocked_ids:
-                            supervisor.record_run_health_flag(
-                                conn,
-                                tenant_id=tenant_id,
-                                agent_id=blocked_id,
-                                status="blocked_upstream",
-                            )
-                        supervisor.enqueue_supervisor_if_wave_settled(
-                            conn,
-                            tenant_id=tenant_id,
-                            finished_agent_id=agent_id,
+                            blocked_ids=blocked_ids,
                         )
         except Exception:
             log.exception("failed to mark run %s failure state", run_id)

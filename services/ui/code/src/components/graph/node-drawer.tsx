@@ -52,9 +52,11 @@ import {
 } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { apiBase, parseApiError, selectClassName } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import {
   DEPARTMENT_LABEL,
+  isSupervisorAgent,
   NODE_KIND_CLASS,
   NODE_KIND_LABEL,
   type CollectionMode,
@@ -62,11 +64,6 @@ import {
   type PermissionLevel,
   type RunStatus,
 } from '@/lib/graph-types'
-
-const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
-
-const selectClassName =
-  'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
 
 const COLLECTION_MODE_LABEL: Record<CollectionMode, string> = {
   append_only: 'Append-only',
@@ -267,15 +264,6 @@ type CoeditDraft = {
 type TemplateOption = { slug: string; name: string }
 type ModelOption = { id: string; label: string }
 type SecretOption = { id: string; name: string; masked_hint?: string }
-
-async function parseApiError(res: Response): Promise<string> {
-  try {
-    const data = (await res.json()) as { detail?: string; error?: string }
-    return data.detail || data.error || `HTTP ${res.status}`
-  } catch {
-    return `HTTP ${res.status}`
-  }
-}
 
 function canEdit(permission: EffectivePermission): boolean {
   return permission === 'edit' || permission === 'admin'
@@ -520,11 +508,10 @@ export function NodeDrawer({
 
   const isSupervisor = useMemo(() => {
     if (!detail || detail.node_type !== 'agent') return false
-    return (
-      detail.slug === 'agent-supervisor' ||
-      detail.configure.handler_ref === 'specialist.agent_supervisor' ||
-      Boolean(detail.configure.read_only)
-    )
+    return isSupervisorAgent({
+      slug: detail.slug,
+      handler_ref: detail.configure.handler_ref,
+    })
   }, [detail])
 
   const isUnboundConnector = useMemo(() => {
@@ -2045,8 +2032,10 @@ function AgentStatusTab({
   const [stopping, setStopping] = useState(false)
   const canRunNow =
     (detail.executor_kind === 'llm' ||
-      detail.slug === 'agent-supervisor' ||
-      detail.configure.handler_ref === 'specialist.agent_supervisor') &&
+      isSupervisorAgent({
+        slug: detail.slug,
+        handler_ref: detail.configure.handler_ref,
+      })) &&
     (detail.effective_permission === 'edit' || detail.effective_permission === 'admin')
   const hasActiveRun = detail.status.runs.some(
     (run) => run.status === 'pending' || run.status === 'running',

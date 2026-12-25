@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import secrets
 from decimal import Decimal
 from typing import Any
@@ -8,9 +9,11 @@ from uuid import UUID
 from fastapi.testclient import TestClient
 
 from aiorg import db
-from aiorg.executor import execute_agent_run
-from aiorg.llm import LocalDeterministicProvider, LlmRequest
+from aiorg.executor import MAX_USER_CHARS, execute_agent_run
+from aiorg.llm import LocalDeterministicProvider, LlmRequest, LlmResponse
 from aiorg.seed import PROSPECT_CALLS_PATH, TENANT_SLUG, seed_dogfood
+from aiorg.supervisor.runner import _build_supervisor_snapshot, execute_supervisor_run
+from aiorg.supervisor.scheduler import enqueue_supervisor_if_wave_settled
 from aiorg.uuid7 import uuid7
 from app import create_app
 from tests.test_mcp_and_api_auth import _admin_headers, _bearer, _full_oauth_tokens
@@ -848,5 +851,570 @@ def test_tier_b_reactive_and_manual_supervisor_run_and_metering() -> None:
         assert latest["status_message"]
         assert latest["status_message"] == supervisor_summary["latest_run"]["summary"]
         assert latest.get("error_message") is None
+    finally:
+        seed_dogfood(reset=True)
+
+
+def test_sme_flags_persist_across_unrelated_mutations() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+    client = _client()
+    headers = _admin_headers()
+    cleanup_agent_ids: list[str] = []
+
+    try:
+        with db.connect(tenant_id=tenant_id) as conn:
+            conversations_id = str(_context_id_by_path(conn, tenant_id, PROSPECT_CALLS_PATH))
+
+        secret_resp = client.post(
+            "/v1/agents",
+            headers=headers,
+            json={
+                "name": "SME Secret Persistence Agent",
+                "slug": f"sme-secret-persist-{secrets.token_hex(4)}",
+                "description": "Regression test agent with inline secret",
+                "department": "product",
+                "executor_kind": "llm",
+                "model": "claude-sonnet-4-6",
+                "prompt": "Use raw credential sk-ant-regression12345 when authenticating.",
+                "inputs": [],
+                "outputs": [],
+            },
+        )
+        assert secret_resp.status_code == 201, secret_resp.text
+        secret_agent_id = UUID(secret_resp.json()["id"])
+        cleanup_agent_ids.append(str(secret_agent_id))
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            terrified_flags = _open_supervisor_flags(
+                conn, tenant_id, agent_id=secret_agent_id, prefix="[SME TERRIFIED]"
+            )
+            assert len(terrified_flags) == 1
+            terrified_flag_id = terrified_flags[0]["id"]
+
+        conn_only_resp = client.put(
+            f"/v1/agents/{secret_agent_id}/connections",
+            headers=headers,
+            json={"inputs": [], "outputs": []},
+        )
+        assert conn_only_resp.status_code == 200, conn_only_resp.text
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            terrified_after = _open_supervisor_flags(
+                conn, tenant_id, agent_id=secret_agent_id, prefix="[SME TERRIFIED]"
+            )
+            assert len(terrified_after) == 1
+            assert terrified_after[0]["id"] == terrified_flag_id
+
+        clean_resp = client.post(
+            "/v1/agents",
+            headers=headers,
+            json={
+                "name": "SME Wiring Persistence Agent",
+                "slug": f"sme-wire-persist-{secrets.token_hex(4)}",
+                "description": "Regression test agent for wiring flag persistence",
+                "department": "sales",
+                "executor_kind": "llm",
+                "model": "claude-sonnet-4-6",
+                "prompt": "Summarize prospect feedback for leadership.",
+                "inputs": [],
+                "outputs": [],
+            },
+        )
+        assert clean_resp.status_code == 201, clean_resp.text
+        wire_agent_id = UUID(clean_resp.json()["id"])
+        cleanup_agent_ids.append(str(wire_agent_id))
+
+        wire_resp = client.put(
+            f"/v1/agents/{wire_agent_id}/connections",
+            headers=headers,
+            json={
+                "inputs": [
+                    {
+                        "source_context_id": conversations_id,
+                        "slot_name": "conversations",
+                        "read_mode": "full_doc",
+                        "triggers_run": True,
+                    }
+                ],
+                "outputs": [],
+            },
+        )
+        assert wire_resp.status_code == 200, wire_resp.text
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            worried_flags = _open_supervisor_flags(
+                conn, tenant_id, agent_id=wire_agent_id, prefix="[SME WORRIED]"
+            )
+            assert len(worried_flags) == 1
+            worried_flag_id = worried_flags[0]["id"]
+
+        prompt_only_resp = client.post(
+            f"/v1/agents/{wire_agent_id}/versions",
+            headers=headers,
+            json={
+                "prompt": "Summarize sanitized customer call themes for sales leadership.",
+                "model": "claude-sonnet-4-6",
+                "change_summary": "Clean prompt update without touching connections",
+            },
+        )
+        assert prompt_only_resp.status_code == 201, prompt_only_resp.text
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            worried_after = _open_supervisor_flags(
+                conn, tenant_id, agent_id=wire_agent_id, prefix="[SME WORRIED]"
+            )
+            assert len(worried_after) == 1
+            assert worried_after[0]["id"] == worried_flag_id
+
+        unwire_resp = client.put(
+            f"/v1/agents/{wire_agent_id}/connections",
+            headers=headers,
+            json={"inputs": [], "outputs": []},
+        )
+        assert unwire_resp.status_code == 200, unwire_resp.text
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            assert (
+                _open_supervisor_flags(
+                    conn, tenant_id, agent_id=wire_agent_id, prefix="[SME "
+                )
+                == []
+            )
+    finally:
+        for agent_id in cleanup_agent_ids:
+            client.delete(f"/v1/agents/{agent_id}", headers=headers)
+        seed_dogfood(reset=True)
+
+
+def test_supervisor_wave_scheduling_concurrent_and_failed_watermark() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+    client = _client()
+    headers = _admin_headers()
+
+    try:
+        with db.connect(tenant_id=tenant_id) as conn:
+            supervisor_id, supervisor_version_id = _agent_id_by_slug(
+                conn, tenant_id, "agent-supervisor"
+            )
+            other_agent_id, _ = _agent_id_by_slug(conn, tenant_id, "product-ear")
+            conversations_id = _context_id_by_path(conn, tenant_id, PROSPECT_CALLS_PATH)
+
+        child_resp = client.post(
+            f"/v1/contexts/{conversations_id}/children",
+            headers=headers,
+            json={
+                "key": f"wave-sched-{secrets.token_hex(4)}",
+                "title": "Watched wave scheduling call",
+                "markdown": "# Prospect call\n\nCustomer raised renewal concerns.\n",
+                "change_summary": "Trigger watched context commit for wave scheduling test",
+            },
+        )
+        assert child_resp.status_code == 201, child_resp.text
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    delete from agent_runs
+                    where tenant_id = %s and status in ('pending', 'running')
+                    """,
+                    (tenant_id,),
+                )
+                cur.execute(
+                    """
+                    delete from agent_runs
+                    where tenant_id = %s and agent_id = %s and status = 'succeeded'
+                    """,
+                    (tenant_id, supervisor_id),
+                )
+                running_sup_id = uuid7()
+                cur.execute(
+                    """
+                    insert into agent_runs (
+                      id, tenant_id, agent_id, agent_version_id, status,
+                      trigger_reason, has_direct_change, attempt_count, started_at
+                    ) values (
+                      %s, %s, %s, %s, 'running', 'commit', true, 1, now()
+                    )
+                    """,
+                    (running_sup_id, tenant_id, supervisor_id, supervisor_version_id),
+                )
+
+            enqueue_supervisor_if_wave_settled(
+                conn, tenant_id=tenant_id, finished_agent_id=other_agent_id
+            )
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select status, count(*)::int as n
+                    from agent_runs
+                    where tenant_id = %s and agent_id = %s
+                      and status in ('pending', 'running')
+                    group by status
+                    """,
+                    (tenant_id, supervisor_id),
+                )
+                counts = {row["status"]: int(row["n"]) for row in cur.fetchall()}
+            assert counts.get("running") == 1
+            assert counts.get("pending") == 1
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    delete from agent_runs
+                    where tenant_id = %s and agent_id = %s
+                      and status in ('pending', 'running', 'succeeded')
+                    """,
+                    (tenant_id, supervisor_id),
+                )
+                failed_sup_id = uuid7()
+                cur.execute(
+                    """
+                    insert into agent_runs (
+                      id, tenant_id, agent_id, agent_version_id, status,
+                      trigger_reason, has_direct_change, attempt_count,
+                      started_at, finished_at, error_message
+                    ) values (
+                      %s, %s, %s, %s, 'failed', 'commit', true, 3,
+                      now() + interval '1 minute', now() + interval '1 minute',
+                      'simulated supervisor failure'
+                    )
+                    """,
+                    (failed_sup_id, tenant_id, supervisor_id, supervisor_version_id),
+                )
+
+            enqueue_supervisor_if_wave_settled(
+                conn, tenant_id=tenant_id, finished_agent_id=other_agent_id
+            )
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select count(*)::int as n
+                    from agent_runs
+                    where tenant_id = %s and agent_id = %s and status = 'pending'
+                    """,
+                    (tenant_id, supervisor_id),
+                )
+                pending_after_fail = int(cur.fetchone()["n"])
+            assert pending_after_fail == 1
+    finally:
+        seed_dogfood(reset=True)
+
+
+def test_supervisor_run_releases_db_lock_during_llm_invoke() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+    client = _client()
+    headers = _admin_headers()
+
+    try:
+        with db.connect(tenant_id=tenant_id) as conn:
+            supervisor_id, supervisor_version_id = _agent_id_by_slug(
+                conn, tenant_id, "agent-supervisor"
+            )
+            before_flag_ids = {
+                f["id"] for f in _open_supervisor_flags(conn, tenant_id)
+            }
+            run_id = uuid7()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    insert into agent_runs (
+                      id, tenant_id, agent_id, agent_version_id, status,
+                      trigger_reason, has_direct_change, attempt_count,
+                      nodelet_count, started_at
+                    ) values (
+                      %s, %s, %s, %s, 'running', 'manual', true, 1, 1, now()
+                    )
+                    returning *
+                    """,
+                    (run_id, tenant_id, supervisor_id, supervisor_version_id),
+                )
+                run = dict(cur.fetchone())
+
+        observed: dict[str, Any] = {"invoked": False}
+        stopped_concern = "[Churn Risk] Must not persist after mid-flight stop."
+
+        class MidFlightStopProvider:
+            def list_models(self) -> list[dict[str, str]]:
+                return []
+
+            def invoke(self, request: LlmRequest) -> LlmResponse:
+                observed["invoked"] = True
+                with db.connect(tenant_id=tenant_id) as check_conn:
+                    with check_conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            select status, error_message
+                            from agent_runs
+                            where tenant_id = %s and id = %s
+                            """,
+                            (tenant_id, run_id),
+                        )
+                        row = cur.fetchone()
+                assert row is not None
+                assert row["status"] == "running"
+                assert (
+                    row["error_message"]
+                    == "Auditing organization contexts, CRM, and guidance"
+                )
+
+                stop_resp = client.post(
+                    f"/v1/agents/{supervisor_id}/stop", headers=headers
+                )
+                assert stop_resp.status_code == 200, stop_resp.text
+                stop_body = stop_resp.json()
+                assert str(run_id) in stop_body["stopped_run_ids"]
+
+                payload = {
+                    "summary": "Audit completed after stop should not overwrite run.",
+                    "raise_flags": [
+                        {
+                            "target_type": "context",
+                            "target_key": PROSPECT_CALLS_PATH,
+                            "category": "Churn Risk",
+                            "concern": stopped_concern,
+                        }
+                    ],
+                    "resolve_flag_ids": [],
+                }
+                return LlmResponse(
+                    text=json.dumps(payload),
+                    model=request.model,
+                    provider="anthropic",
+                    input_tokens=120,
+                    output_tokens=45,
+                    cost_usd=Decimal("0.001035"),
+                    structured_output=payload,
+                )
+
+        result = execute_supervisor_run(run, provider=MidFlightStopProvider())
+        assert observed["invoked"] is True
+        assert result["status"] == "skipped_noop"
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select status, error_message
+                    from agent_runs
+                    where tenant_id = %s and id = %s
+                    """,
+                    (tenant_id, run_id),
+                )
+                final_row = cur.fetchone()
+            assert final_row is not None
+            assert final_row["status"] == "skipped_noop"
+            assert final_row["error_message"] == "Stopped by user"
+            after_flags = _open_supervisor_flags(conn, tenant_id)
+            assert {f["id"] for f in after_flags} == before_flag_ids
+            assert not any(f["concern"] == stopped_concern for f in after_flags)
+    finally:
+        seed_dogfood(reset=True)
+
+
+def test_supervisor_tier_b_deduplicates_rephrased_category_flags() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+
+    def _insert_running_supervisor_run(
+        conn, supervisor_id: UUID, supervisor_version_id: UUID
+    ) -> dict[str, Any]:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                insert into agent_runs (
+                  id, tenant_id, agent_id, agent_version_id, status,
+                  trigger_reason, has_direct_change, attempt_count,
+                  nodelet_count, started_at
+                ) values (
+                  %s, %s, %s, %s, 'running', 'manual', true, 1, 1, now()
+                )
+                returning *
+                """,
+                (uuid7(), tenant_id, supervisor_id, supervisor_version_id),
+            )
+            return dict(cur.fetchone())
+
+    class StaticSupervisorProvider:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def list_models(self) -> list[dict[str, str]]:
+            return []
+
+        def invoke(self, request: LlmRequest) -> LlmResponse:
+            return LlmResponse(
+                text=json.dumps(self._payload),
+                model=request.model,
+                provider="anthropic",
+                input_tokens=150,
+                output_tokens=60,
+                cost_usd=Decimal("0.001350"),
+                structured_output=self._payload,
+            )
+
+    created_flag_id: UUID | None = None
+    try:
+        with db.connect(tenant_id=tenant_id) as conn:
+            supervisor_id, supervisor_version_id = _agent_id_by_slug(
+                conn, tenant_id, "agent-supervisor"
+            )
+            conversations_id = _context_id_by_path(conn, tenant_id, PROSPECT_CALLS_PATH)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    delete from node_flags
+                    where tenant_id = %s
+                      and context_id = %s
+                      and author_type = 'agent'
+                      and author_id = 'agent-supervisor'
+                      and concern like '[Churn Risk]%%'
+                    """,
+                    (tenant_id, conversations_id),
+                )
+            run_1 = _insert_running_supervisor_run(
+                conn, supervisor_id, supervisor_version_id
+            )
+
+        first_concern = "[Churn Risk] Acme hinted at cancelling next quarter."
+        res_1 = execute_supervisor_run(
+            run_1,
+            provider=StaticSupervisorProvider(
+                {
+                    "summary": "Initial churn audit.",
+                    "raise_flags": [
+                        {
+                            "target_type": "context",
+                            "target_key": PROSPECT_CALLS_PATH,
+                            "category": "Churn Risk",
+                            "concern": first_concern,
+                        }
+                    ],
+                    "resolve_flag_ids": [],
+                }
+            ),
+        )
+        assert res_1["status"] == "succeeded"
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            flags_first = _open_supervisor_flags(
+                conn, tenant_id, context_id=conversations_id, prefix="[Churn Risk]"
+            )
+            assert len(flags_first) == 1
+            first_flag_id = flags_first[0]["id"]
+            created_flag_id = first_flag_id
+            assert flags_first[0]["concern"] == first_concern
+            run_2 = _insert_running_supervisor_run(
+                conn, supervisor_id, supervisor_version_id
+            )
+
+        second_concern = (
+            "[Churn Risk] Acme confirmed intent to terminate and evaluate rivals."
+        )
+        res_2 = execute_supervisor_run(
+            run_2,
+            provider=StaticSupervisorProvider(
+                {
+                    "summary": "Follow-up churn audit with updated wording.",
+                    "raise_flags": [
+                        {
+                            "target_type": "context",
+                            "target_key": PROSPECT_CALLS_PATH,
+                            "category": "Churn Risk",
+                            "concern": second_concern,
+                        }
+                    ],
+                    "resolve_flag_ids": [],
+                }
+            ),
+        )
+        assert res_2["status"] == "succeeded"
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            flags_second = _open_supervisor_flags(
+                conn, tenant_id, context_id=conversations_id, prefix="[Churn Risk]"
+            )
+            assert len(flags_second) == 1
+            assert flags_second[0]["id"] == first_flag_id
+            assert flags_second[0]["concern"] == second_concern
+    finally:
+        if created_flag_id is not None:
+            with db.connect(tenant_id=tenant_id) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "delete from node_flags where tenant_id = %s and id = %s",
+                        (tenant_id, created_flag_id),
+                    )
+        seed_dogfood(reset=True)
+
+
+def test_supervisor_snapshot_preserves_high_signal_sections() -> None:
+    seed = seed_dogfood(reset=True)
+    tenant_id = UUID(seed["tenant_id"])
+    client = _client()
+    headers = _admin_headers()
+
+    try:
+        with db.connect(tenant_id=tenant_id) as conn:
+            bugs_id = _context_id_by_path(conn, tenant_id, "engineering/bugs")
+            accounts_id = _context_id_by_path(conn, tenant_id, "crm/accounts")
+            conversations_id = _context_id_by_path(conn, tenant_id, PROSPECT_CALLS_PATH)
+
+        large_paragraph = "Detailed diagnostic trace and reproduction payload. " * 300
+        assert len(large_paragraph) >= 15_000
+
+        for idx in range(3):
+            bug_resp = client.post(
+                f"/v1/contexts/{bugs_id}/children",
+                headers=headers,
+                json={
+                    "key": f"large-bug-{idx}-{secrets.token_hex(3)}",
+                    "title": f"Large Bug Report {idx}",
+                    "markdown": f"# Large Bug Report {idx}\n\n{large_paragraph}\n",
+                    "change_summary": "Add large bug doc for snapshot budgeting test",
+                },
+            )
+            assert bug_resp.status_code == 201, bug_resp.text
+
+        for idx in range(3):
+            acct_resp = client.post(
+                f"/v1/contexts/{accounts_id}/children",
+                headers=headers,
+                json={
+                    "key": f"large-account-{idx}-{secrets.token_hex(3)}",
+                    "title": f"Large Account Dossier {idx}",
+                    "markdown": f"# Large Account Dossier {idx}\n\n{large_paragraph}\n",
+                    "change_summary": "Add large account doc for snapshot budgeting test",
+                },
+            )
+            assert acct_resp.status_code == 201, acct_resp.text
+
+        churn_marker = "Acme Corp threatened cancellation during Q4 renewal review."
+        churn_resp = client.post(
+            f"/v1/contexts/{conversations_id}/children",
+            headers=headers,
+            json={
+                "key": f"budget-churn-{secrets.token_hex(4)}",
+                "title": "Q4 Renewal Churn Call",
+                "markdown": f"# Q4 Renewal Churn Call\n\n{churn_marker}\n",
+                "change_summary": "Add churn signal for snapshot budgeting test",
+            },
+        )
+        assert churn_resp.status_code == 201, churn_resp.text
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            snapshot = _build_supervisor_snapshot(conn, tenant_id=tenant_id)
+
+        assert len(snapshot) <= MAX_USER_CHARS
+        assert "## Open node_flags" in snapshot
+        assert "## CRM accounts" in snapshot
+        assert "## CRM opportunities" in snapshot
+        assert "raw/prospect-calls" in snapshot
+        assert churn_marker in snapshot
     finally:
         seed_dogfood(reset=True)

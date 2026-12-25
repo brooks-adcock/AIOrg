@@ -8,9 +8,10 @@
   - UI lint (`oxlint` + `check-tokens.mjs`) and build (`tsc -b && vite build`): passed with 0 errors.
   - Playwright E2E (`e2e/supervisor-flags.spec.ts`): passed against the live stack (1/1 passed in 51.3s with real `worker-1` + Anthropic supervisor execution and token metering).
 - Step 3A (product & architecture docs sync) completed across `docs/prd/prd.md`, `docs/prd/nodes.md`, `docs/architecture/api_contract.md`, `docs/architecture/agent_runtime.md`, and `docs/decisions.md`.
+- Post-review code quality refactor applied on top of checkpoint `0da8ff1`: split `supervisor.py` into `aiorg/supervisor/{policy,flags,scheduler,runner,telemetry}.py`, extracted `aiorg/sme.py` (committed-state SME flag sync, removing `_skip_sme_flag`), fixed DB lock across `llm.invoke`, wave-settled concurrent/failed-watermark bugs, budgeted/batched snapshots, bracket-tag Tier-B dedupe, `llm.py`/`executor.py`/`seed.py` cleanup, and `RedFlagsView`/`NodeDrawer` UI cleanup.
 
 ## What's next
-- Review changes on branch `26_12_16_supervisor` and commit when requested.
+- Commit refactored changes on branch `26_12_16_supervisor` when requested.
 
 ## Gotchas
 - **Wave-settled coalescing:** `Agent Supervisor` has zero rows in `agent_dependencies`. Do not enqueue `agent-supervisor` in `commit._mark_wave` while a downstream `llm` wave is active; instead, `commit._mark_wave` enqueues `agent-supervisor` only when `deduped_wave` is empty and no other runs are `pending`/`running`, and `executor.execute_agent_run` enqueues `agent-supervisor` once the last non-supervisor `agent_run` in the tenant settles.

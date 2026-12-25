@@ -1116,6 +1116,10 @@ def _ensure_canvas_stubs(
             "status": "succeeded",
             "output_key": None,
             "source_keys": [],
+            "default_enabled": True,
+            "trigger_mode": "reactive",
+            "debounce_seconds": 2,
+            "clear_edges": True,
         },
     ]
     for spec in agent_specs:
@@ -1789,10 +1793,15 @@ def _ensure_stub_agent(
     config = _canvas_config(spec)
     handler_ref = _handler_ref_for_spec(spec)
     connection_id = _connection_id_for_spec(spec, connector_connections)
-    is_supervisor = (
-        spec["slug"] == "agent-supervisor"
-        or handler_ref == "specialist.agent_supervisor"
+    default_enabled = bool(spec.get("default_enabled", spec["executor_kind"] == "llm"))
+    trigger_mode = str(
+        spec.get("trigger_mode")
+        or ("reactive" if spec["executor_kind"] == "llm" else "manual")
     )
+    debounce_seconds = int(
+        spec.get("debounce_seconds", 2 if trigger_mode == "reactive" else 0)
+    )
+    clear_edges = bool(spec.get("clear_edges", False))
 
     with conn.cursor() as cur:
         cur.execute(
@@ -1853,55 +1862,12 @@ def _ensure_stub_agent(
                     """,
                     (tenant_id, version_id),
                 )
-            elif is_supervisor:
-                if populate_sample_data:
+            else:
+                if default_enabled and populate_sample_data:
                     cur.execute(
                         "update agents set is_enabled = true where id = %s",
                         (row["id"],),
                     )
-                cur.execute(
-                    """
-                    update agent_versions
-                    set executor_kind = 'specialist',
-                        handler_ref = 'specialist.agent_supervisor',
-                        connection_id = null,
-                        prompt = null,
-                        model = null,
-                        allow_internet_access = false,
-                        template_ref = null,
-                        trigger_mode = 'reactive',
-                        debounce_seconds = 2,
-                        config = (config - 'canvas_output_context_id'
-                          - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
-                          || %s::jsonb
-                    where id = %s
-                    """,
-                    (db.jsonb(config), version_id),
-                )
-                cur.execute(
-                    """
-                    delete from agent_version_sources
-                    where tenant_id = %s and agent_version_id = %s
-                    """,
-                    (tenant_id, version_id),
-                )
-                cur.execute(
-                    """
-                    delete from agent_version_outputs
-                    where tenant_id = %s
-                      and (agent_version_id = %s or target_agent_id = %s)
-                    """,
-                    (tenant_id, version_id, row["id"]),
-                )
-                cur.execute(
-                    """
-                    delete from agent_dependencies
-                    where tenant_id = %s
-                      and (upstream_agent_id = %s or downstream_agent_id = %s)
-                    """,
-                    (tenant_id, row["id"], row["id"]),
-                )
-            else:
                 cur.execute(
                     """
                     update agent_versions
@@ -1912,6 +1878,8 @@ def _ensure_stub_agent(
                         model = null,
                         allow_internet_access = false,
                         template_ref = null,
+                        trigger_mode = %s,
+                        debounce_seconds = %s,
                         config = (config - 'canvas_output_context_id'
                           - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
                           || %s::jsonb
@@ -1921,10 +1889,36 @@ def _ensure_stub_agent(
                         spec["executor_kind"],
                         handler_ref,
                         connection_id,
+                        trigger_mode,
+                        debounce_seconds,
                         db.jsonb(config),
                         version_id,
                     ),
                 )
+                if clear_edges:
+                    cur.execute(
+                        """
+                        delete from agent_version_sources
+                        where tenant_id = %s and agent_version_id = %s
+                        """,
+                        (tenant_id, version_id),
+                    )
+                    cur.execute(
+                        """
+                        delete from agent_version_outputs
+                        where tenant_id = %s
+                          and (agent_version_id = %s or target_agent_id = %s)
+                        """,
+                        (tenant_id, version_id, row["id"]),
+                    )
+                    cur.execute(
+                        """
+                        delete from agent_dependencies
+                        where tenant_id = %s
+                          and (upstream_agent_id = %s or downstream_agent_id = %s)
+                        """,
+                        (tenant_id, row["id"], row["id"]),
+                    )
             _sync_version_context_outputs(
                 conn,
                 tenant_id=tenant_id,
@@ -1934,7 +1928,7 @@ def _ensure_stub_agent(
             return row["id"]
 
         agent_id = row["id"] if row else uuid7()
-        is_enabled = spec["executor_kind"] == "llm" or is_supervisor
+        is_enabled = default_enabled
         if not row:
             cur.execute(
                 """
@@ -1981,8 +1975,6 @@ def _ensure_stub_agent(
                 ),
             )
         else:
-            trigger_mode = "reactive" if is_supervisor else "manual"
-            debounce_seconds = 2 if is_supervisor else 0
             cur.execute(
                 """
                 insert into agent_versions (

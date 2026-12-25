@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
+import { apiBase, parseApiError, selectClassName } from '@/lib/api'
 import {
   departmentLabel,
   NODE_KIND_LABEL,
@@ -20,11 +21,6 @@ import {
   type RunStatus,
 } from '@/lib/graph-types'
 import { cn } from '@/lib/utils'
-
-const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
-
-const selectClassName =
-  'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50'
 
 type FlagRow = {
   id: string
@@ -84,15 +80,6 @@ type FlagsResponse = {
 type StatusFilter = 'open' | 'addressed' | 'all'
 type AuthorFilter = 'all' | 'supervisor' | 'human'
 
-async function parseApiError(res: Response): Promise<string> {
-  try {
-    const data = (await res.json()) as { detail?: string; error?: string }
-    return data.detail || data.error || `HTTP ${res.status}`
-  } catch {
-    return `HTTP ${res.status}`
-  }
-}
-
 async function fetchFlags(): Promise<FlagsResponse> {
   const res = await fetch(`${apiBase}/v1/flags`)
   if (!res.ok) throw new Error(await parseApiError(res))
@@ -109,7 +96,7 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('open')
   const [departmentFilter, setDepartmentFilter] = useState<string>('all')
   const [authorFilter, setAuthorFilter] = useState<AuthorFilter>('all')
-  const [actionBusy, setActionBusy] = useState(false)
+  const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({})
 
   const flagsQuery = useQuery({
     queryKey: ['flags'],
@@ -147,87 +134,32 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
     })
   }, [flags, statusFilter, departmentFilter, authorFilter])
 
-  async function invalidateFlagsAndGraph() {
-    await queryClient.invalidateQueries({ queryKey: ['flags'] })
-    await queryClient.invalidateQueries({ queryKey: ['graph'] })
-  }
-
-  async function handleRunNow() {
-    if (!supervisor) return
-    setActionBusy(true)
+  async function runAction(
+    key: string,
+    path: string,
+    init: RequestInit,
+    successMessage: string,
+  ) {
+    setBusyKeys((prev) => ({ ...prev, [key]: true }))
     try {
-      const res = await fetch(`${apiBase}/v1/agents/${supervisor.id}/run`, { method: 'POST' })
+      const res = await fetch(`${apiBase}${path}`, init)
       if (!res.ok) {
         toast.error(await parseApiError(res))
         return
       }
-      toast.success('Supervisor run queued')
-      await invalidateFlagsAndGraph()
+      toast.success(successMessage)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['flags'] }),
+        queryClient.invalidateQueries({ queryKey: ['graph'] }),
+      ])
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
-      setActionBusy(false)
-    }
-  }
-
-  async function handleStop() {
-    if (!supervisor) return
-    setActionBusy(true)
-    try {
-      const res = await fetch(`${apiBase}/v1/agents/${supervisor.id}/stop`, { method: 'POST' })
-      if (!res.ok) {
-        toast.error(await parseApiError(res))
-        return
-      }
-      toast.success('Supervisor run stopped')
-      await invalidateFlagsAndGraph()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setActionBusy(false)
-    }
-  }
-
-  async function handleToggleEnabled() {
-    if (!supervisor) return
-    setActionBusy(true)
-    try {
-      const res = await fetch(`${apiBase}/v1/agents/${supervisor.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ is_enabled: !supervisor.is_enabled }),
+      setBusyKeys((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
       })
-      if (!res.ok) {
-        toast.error(await parseApiError(res))
-        return
-      }
-      toast.success(supervisor.is_enabled ? 'Supervisor turned off' : 'Supervisor turned on')
-      await invalidateFlagsAndGraph()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setActionBusy(false)
-    }
-  }
-
-  async function handleToggleFlagAddressed(flag: FlagRow) {
-    setActionBusy(true)
-    try {
-      const res = await fetch(`${apiBase}/v1/flags/${flag.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ addressed: !flag.addressed }),
-      })
-      if (!res.ok) {
-        toast.error(await parseApiError(res))
-        return
-      }
-      toast.success(flag.addressed ? 'Flag reopened' : 'Flag marked addressed')
-      await invalidateFlagsAndGraph()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setActionBusy(false)
     }
   }
 
@@ -245,12 +177,13 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
     })
   }
 
-  const canRun =
-    supervisor?.is_enabled &&
-    (supervisor.effective_permission === 'edit' || supervisor.effective_permission === 'admin')
+  const canEdit =
+    supervisor?.effective_permission === 'edit' || supervisor?.effective_permission === 'admin'
+  const canRun = Boolean(supervisor?.is_enabled) && canEdit
   const canAdmin = supervisor?.effective_permission === 'admin'
   const supervisorActive =
     supervisor?.status === 'pending' || supervisor?.status === 'running'
+  const supervisorBusy = Boolean(busyKeys.supervisor)
 
   const loadError = flagsQuery.error ? queryErrorMessage(flagsQuery.error) : null
 
@@ -286,8 +219,15 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
                         size="sm"
                         variant="outline"
                         data-testid="supervisor-run-now-btn"
-                        disabled={actionBusy || !canRun}
-                        onClick={() => void handleRunNow()}
+                        disabled={supervisorBusy || !canRun}
+                        onClick={() =>
+                          void runAction(
+                            'supervisor',
+                            `/v1/agents/${supervisor.id}/run`,
+                            { method: 'POST' },
+                            'Supervisor run queued',
+                          )
+                        }
                       >
                         <PlayIcon className="mr-1.5 size-3.5" />
                         Run now
@@ -298,8 +238,15 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
                           size="sm"
                           variant="outline"
                           data-testid="supervisor-stop-btn"
-                          disabled={actionBusy}
-                          onClick={() => void handleStop()}
+                          disabled={supervisorBusy || !canEdit}
+                          onClick={() =>
+                            void runAction(
+                              'supervisor',
+                              `/v1/agents/${supervisor.id}/stop`,
+                              { method: 'POST' },
+                              'Supervisor run stopped',
+                            )
+                          }
                         >
                           <SquareIcon className="mr-1.5 size-3.5" />
                           Stop
@@ -310,8 +257,21 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
                         size="sm"
                         variant="outline"
                         data-testid="supervisor-toggle-enabled-btn"
-                        disabled={actionBusy || !canAdmin}
-                        onClick={() => void handleToggleEnabled()}
+                        disabled={supervisorBusy || !canAdmin}
+                        onClick={() =>
+                          void runAction(
+                            'supervisor',
+                            `/v1/agents/${supervisor.id}`,
+                            {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ is_enabled: !supervisor.is_enabled }),
+                            },
+                            supervisor.is_enabled
+                              ? 'Supervisor turned off'
+                              : 'Supervisor turned on',
+                          )
+                        }
                       >
                         {supervisor.is_enabled ? 'Turn off' : 'Turn on'}
                       </Button>
@@ -442,6 +402,7 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
                     (flag.node_type === 'agent'
                       ? ('agent-llm' as NodeKind)
                       : ('document' as NodeKind))
+                  const flagBusy = Boolean(busyKeys[`flag:${flag.id}`])
                   return (
                     <Card key={flag.id} data-testid="red-flag-card">
                       <CardContent className="space-y-3 p-4">
@@ -487,8 +448,19 @@ export function RedFlagsView({ onOpenNode }: { onOpenNode: (node: SelectedGraphN
                             size="sm"
                             variant="outline"
                             data-testid="flag-toggle-addressed-btn"
-                            disabled={actionBusy}
-                            onClick={() => void handleToggleFlagAddressed(flag)}
+                            disabled={flagBusy}
+                            onClick={() =>
+                              void runAction(
+                                `flag:${flag.id}`,
+                                `/v1/flags/${flag.id}`,
+                                {
+                                  method: 'PATCH',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ addressed: !flag.addressed }),
+                                },
+                                flag.addressed ? 'Flag reopened' : 'Flag marked addressed',
+                              )
+                            }
                           >
                             {flag.addressed ? 'Reopen' : 'Mark addressed'}
                           </Button>

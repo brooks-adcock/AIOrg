@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -10,7 +9,7 @@ from uuid import UUID
 
 import psycopg
 
-from aiorg import access_tokens, crm, db, nodes, reports, secrets, supervisor
+from aiorg import access_tokens, crm, db, nodes, reports, secrets, sme
 from aiorg.auth import AuthContext
 from aiorg.jsonutil import jsonable
 from aiorg.metering import UsageEvent, usage_meter
@@ -23,29 +22,10 @@ from aiorg.nodes import (
     resolve_node_permission,
 )
 
-AssessmentLevel = Literal["solid", "good", "neutral", "worried", "terrified"]
-_ASSESSMENT_RANK: dict[str, int] = {
-    "neutral": 0,
-    "good": 1,
-    "solid": 2,
-    "worried": 3,
-    "terrified": 4,
-}
-_SECRET_PATTERNS = (
-    re.compile(r"sk-ant-"),
-    re.compile(r"sk-proj-"),
-    re.compile(r"AIza"),
-    re.compile(r"aiorg_pat_"),
-    re.compile(r"AKIA"),
-)
-_STATEFUL_ENTITY_TOKENS = (
-    "account",
-    "opportunity",
-    "contact",
-    "call notes",
-    "issue",
-    "gap",
-)
+AssessmentLevel = sme.AssessmentLevel
+_fetch_contexts_by_ids = sme._fetch_contexts_by_ids
+_load_agent_brief = sme._load_agent_brief
+_evaluate_sme_assessment = sme.evaluate_sme_assessment
 
 ToolMode = Literal["read", "write"]
 Handler = Callable[[Any, AuthContext, dict[str, Any]], dict[str, Any]]
@@ -836,159 +816,6 @@ def _slot_name_from_path(path: str) -> str:
     return path.split("/")[-1].replace("-", "_")
 
 
-def _concat_text_fields(arguments: dict[str, Any], *keys: str) -> str:
-    parts: list[str] = []
-    for key in keys:
-        val = arguments.get(key)
-        if val is not None and str(val).strip():
-            parts.append(str(val))
-    return "\n".join(parts)
-
-
-def _contains_raw_secret(text: str | None) -> bool:
-    if not text:
-        return False
-    return any(pat.search(text) for pat in _SECRET_PATTERNS)
-
-
-def _secret_scan_arguments(arguments: dict[str, Any]) -> bool:
-    for key in ("prompt", "markdown", "body"):
-        if _contains_raw_secret(arguments.get(key) if isinstance(arguments.get(key), str) else None):
-            return True
-    return False
-
-
-def _upgrade_assessment(
-    state: dict[str, Any],
-    *,
-    level: AssessmentLevel,
-    advice: str,
-) -> None:
-    if _ASSESSMENT_RANK[level] > _ASSESSMENT_RANK[state["assessment"]]:
-        state["assessment"] = level
-        state["advice"] = advice
-    elif level == state["assessment"] and advice and not state.get("advice"):
-        state["advice"] = advice
-
-
-def _matched_templates(
-    conn,
-    *,
-    tool_name: str,
-    arguments: dict[str, Any],
-) -> list[dict[str, str]]:
-    target_type = "agent" if tool_name == "mutate_agent" else "context"
-    templates = nodes.list_templates(conn, target_type=target_type)
-    matched: list[dict[str, str]] = []
-    template_ref = arguments.get("template_ref")
-    if template_ref:
-        for row in templates:
-            if row["slug"] == str(template_ref):
-                matched.append({"template_ref": row["slug"], "name": row["name"]})
-                break
-
-    hay = _concat_text_fields(
-        arguments, "name", "title", "description", "prompt", "node_kind"
-    ).lower()
-    for row in templates:
-        if len(matched) >= 3:
-            break
-        entry = {"template_ref": row["slug"], "name": row["name"]}
-        if entry in matched:
-            continue
-        slug_spaced = row["slug"].replace("-", " ")
-        if hay and (slug_spaced in hay or row["name"].lower() in hay):
-            matched.append(entry)
-
-    for row in templates:
-        if len(matched) >= 3:
-            break
-        entry = {"template_ref": row["slug"], "name": row["name"]}
-        if entry not in matched:
-            matched.append(entry)
-    return matched[:3]
-
-
-def _fetch_contexts_by_ids(
-    conn,
-    *,
-    tenant_id: UUID,
-    context_ids: list[UUID],
-) -> dict[UUID, dict[str, Any]]:
-    if not context_ids:
-        return {}
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select id, path, title, node_kind, department, collection_mode
-            from contexts
-            where tenant_id = %s and id = any(%s) and not is_archived
-            """,
-            (tenant_id, context_ids),
-        )
-        rows = cur.fetchall()
-    return {row["id"]: dict(row) for row in rows}
-
-
-def _load_agent_brief(
-    conn,
-    *,
-    tenant_id: UUID,
-    agent_id: UUID,
-) -> dict[str, Any] | None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select a.id, a.slug, a.name, a.department, av.executor_kind
-            from agents a
-            left join agent_versions av on av.id = a.active_version_id
-            where a.tenant_id = %s and a.id = %s
-            """,
-            (tenant_id, agent_id),
-        )
-        row = cur.fetchone()
-    return dict(row) if row else None
-
-
-def _document_existing_writer_agent_id(
-    conn,
-    *,
-    tenant_id: UUID,
-    context_id: UUID,
-    exclude_agent_id: UUID | None,
-) -> UUID | None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select distinct a.id
-            from agent_version_outputs avo
-            join agents a
-              on a.tenant_id = avo.tenant_id
-             and a.active_version_id = avo.agent_version_id
-            where avo.tenant_id = %s and avo.target_context_id = %s
-            """,
-            (tenant_id, context_id),
-        )
-        rows = cur.fetchall()
-    for row in rows:
-        agent_id = row["id"]
-        if exclude_agent_id is None or agent_id != exclude_agent_id:
-            return agent_id
-    return None
-
-
-def _is_raw_account_prospect_conversation(row: dict[str, Any]) -> bool:
-    path = str(row.get("path") or "")
-    title = str(row.get("title") or "").lower()
-    if path == "conversations/account-prospect":
-        return True
-    if "conversations" in path and "call-notes" not in path:
-        return True
-    if "account & prospect conversations" in title:
-        return True
-    return False
-
-
 def _uuid_list_from_argument(arguments: dict[str, Any], *keys: str) -> list[UUID]:
     collected: list[Any] = []
     for key in keys:
@@ -1016,42 +843,6 @@ def _uuid_list_from_argument(arguments: dict[str, Any], *keys: str) -> list[UUID
             continue
         out.append(_parse_uuid(str(raw), field="id"))
     return out
-
-
-def _count_downstream_agent_readers(conn, *, tenant_id: UUID, context_id: UUID) -> int:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select count(distinct a.id)::int as n
-            from agent_version_sources avs
-            join agents a
-              on a.tenant_id = avs.tenant_id
-             and a.active_version_id = avs.agent_version_id
-            where avs.tenant_id = %s and avs.source_context_id = %s
-            """,
-            (tenant_id, context_id),
-        )
-        row = cur.fetchone()
-    return int(row["n"]) if row else 0
-
-
-def _count_downstream_agent_dependencies(
-    conn,
-    *,
-    tenant_id: UUID,
-    upstream_agent_id: UUID,
-) -> int:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            select count(*)::int as n
-            from agent_dependencies
-            where tenant_id = %s and upstream_agent_id = %s
-            """,
-            (tenant_id, upstream_agent_id),
-        )
-        row = cur.fetchone()
-    return int(row["n"]) if row else 0
 
 
 def _fetch_context_row(conn, *, tenant_id: UUID, context_id: UUID) -> dict[str, Any]:
@@ -1145,312 +936,6 @@ def _require_agent_permission(
     )
     require_permission(effective, required)
     return brief
-
-
-def _evaluate_sme_assessment(
-    conn,
-    *,
-    auth: AuthContext,  # noqa: ARG001 — reserved for future actor-scoped SME rules
-    tool_name: str,
-    arguments: dict[str, Any],
-) -> dict[str, Any]:
-    matched_templates = _matched_templates(conn, tool_name=tool_name, arguments=arguments)
-    state: dict[str, Any] = {
-        "assessment": "neutral",
-        "advice": "",
-        "matched_templates": matched_templates,
-    }
-    action = str(arguments.get("action") or "")
-
-    if _secret_scan_arguments(arguments):
-        _upgrade_assessment(
-            state,
-            level="terrified",
-            advice=(
-                "Raw secret material was detected in prompt/markdown/body. Store credentials "
-                "in Connection Secrets via manage_secrets and bind connection_id instead of "
-                "embedding secrets in node content."
-            ),
-        )
-
-    if tool_name == "mutate_agent":
-        agent_id: UUID | None = None
-        if arguments.get("agent_id") or arguments.get("slug"):
-            try:
-                agent_id = _resolve_mutate_agent_id(conn, tenant_id=auth.tenant_id, arguments=arguments)
-            except (ValueError, NodeNotFoundError):
-                agent_id = None
-
-        agent_brief = (
-            _load_agent_brief(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
-            if agent_id
-            else None
-        )
-        agent_slug_name = " ".join(
-            str(x or "")
-            for x in (
-                arguments.get("slug"),
-                arguments.get("name"),
-                (agent_brief or {}).get("slug"),
-                (agent_brief or {}).get("name"),
-            )
-        ).lower()
-        executor_kind = str(
-            arguments.get("executor_kind")
-            or (agent_brief or {}).get("executor_kind")
-            or "llm"
-        )
-
-        if action == "delete" and (
-            (agent_brief and supervisor.is_supervisor_agent(agent_brief))
-            or arguments.get("slug") == "agent-supervisor"
-        ):
-            _upgrade_assessment(
-                state,
-                level="terrified",
-                advice=(
-                    "Agent Supervisor is a platform-managed singleton and cannot be deleted."
-                ),
-            )
-
-        if action in ("update_version", "revert", "set_connections") and (
-            (agent_brief and supervisor.is_supervisor_agent(agent_brief))
-            or arguments.get("slug") == "agent-supervisor"
-        ):
-            if action == "set_connections":
-                advice = (
-                    "Agent Supervisor watches the entire organization implicitly "
-                    "and cannot be wired to specific nodes."
-                )
-            else:
-                advice = (
-                    "Agent Supervisor configuration is platform-managed and read-only."
-                )
-            _upgrade_assessment(state, level="terrified", advice=advice)
-
-        if action in ("create", "update_version", "set_connections"):
-            output_ids = _uuid_list_from_argument(
-                arguments, "output_context_ids", "target_context_ids"
-            )
-            output_agents = _uuid_list_from_argument(arguments, "output_agent_ids", "target_agent_ids")
-            if output_ids:
-                contexts = _fetch_contexts_by_ids(
-                    conn, tenant_id=auth.tenant_id, context_ids=output_ids
-                )
-                for cid in output_ids:
-                    ctx = contexts.get(cid)
-                    if not ctx:
-                        continue
-                    if ctx["node_kind"] == "guidance":
-                        _upgrade_assessment(
-                            state,
-                            level="terrified",
-                            advice=(
-                                "Guidance contexts are human-owned (inputs = []) and must never "
-                                "be written by agents. Remove guidance outputs or retarget to a "
-                                "document/collection."
-                            ),
-                        )
-                    elif ctx["node_kind"] == "document":
-                        existing = _document_existing_writer_agent_id(
-                            conn,
-                            tenant_id=auth.tenant_id,
-                            context_id=cid,
-                            exclude_agent_id=agent_id,
-                        )
-                        if existing is not None:
-                            _upgrade_assessment(
-                                state,
-                                level="worried",
-                                advice=(
-                                    "A document context already has a different upstream writer "
-                                    "agent. Use a keyed or append_only collection as a multi-writer "
-                                    "container instead of attaching another document writer."
-                                ),
-                            )
-            if output_agents and agent_id and agent_id in output_agents:
-                _upgrade_assessment(
-                    state,
-                    level="terrified",
-                    advice="Agent outputs cannot target the same agent (self-loop).",
-                )
-
-            input_ids = _uuid_list_from_argument(
-                arguments, "source_context_ids", "input_context_ids"
-            )
-            if input_ids:
-                contexts = _fetch_contexts_by_ids(
-                    conn, tenant_id=auth.tenant_id, context_ids=input_ids
-                )
-                is_ear = "ear" in agent_slug_name
-                is_connector = executor_kind == "python_connector"
-                if not is_ear and not is_connector:
-                    for cid in input_ids:
-                        ctx = contexts.get(cid)
-                        if ctx and _is_raw_account_prospect_conversation(ctx):
-                            _upgrade_assessment(
-                                state,
-                                level="worried",
-                                advice=(
-                                    "Route raw Account & Prospect Conversations through persona-scoped "
-                                    "Ear agents (CX Ear, Product Ear, Account Ear) and keyed Call Notes "
-                                    "collections rather than feeding raw transcripts directly into "
-                                    "downstream synthesis or CRM agents."
-                                ),
-                            )
-                            break
-
-        if action == "create":
-            combined = _concat_text_fields(
-                arguments, "name", "description", "prompt"
-            ).lower()
-            if any(
-                token in combined
-                for token in ("dashboard", "pipeline forecast report", "renewal report")
-            ):
-                _upgrade_assessment(
-                    state,
-                    level="worried",
-                    advice=(
-                        "Prefer deterministic SQL reports in the Reports view "
-                        "(pipeline-forecast, upcoming-renewals) instead of agent-owned "
-                        "dashboards or report agents."
-                    ),
-                )
-
-        if action in ("create", "update_version"):
-            prompt = arguments.get("prompt")
-            if executor_kind == "llm" and prompt is not None and len(str(prompt).strip()) < 10:
-                _upgrade_assessment(
-                    state,
-                    level="terrified",
-                    advice=(
-                        "LLM agents need a clear, grounded prompt (or start from a node_templates "
-                        "template) — prompts shorter than 10 characters are not actionable."
-                    ),
-                )
-
-        if action == "patch" and arguments.get("is_enabled") is False and agent_id:
-            dep_count = _count_downstream_agent_dependencies(
-                conn,
-                tenant_id=auth.tenant_id,
-                upstream_agent_id=agent_id,
-            )
-            if dep_count > 0:
-                _upgrade_assessment(
-                    state,
-                    level="worried",
-                    advice=(
-                        f"Disabling this agent stops reactive updates for {dep_count} downstream "
-                        "agent(s) in agent_dependencies. Confirm dependents are intentionally paused."
-                    ),
-                )
-
-        if state["assessment"] in ("worried", "terrified"):
-            pass
-        elif arguments.get("template_ref") and any(
-            t["template_ref"] == str(arguments["template_ref"]) for t in matched_templates
-        ):
-            state["assessment"] = "solid"
-            state["advice"] = (
-                "Template-backed change aligns with a curated node_templates starting point."
-            )
-        elif action in ("create", "update_version", "set_connections"):
-            state["assessment"] = "good"
-            state["advice"] = "Mutation follows standard agent wiring/versioning patterns."
-        elif action in ("run", "stop", "revert", "patch", "delete"):
-            state["assessment"] = "neutral"
-            state["advice"] = "Operational agent change with no additional SME concerns."
-
-    elif tool_name == "mutate_context":
-        context_row: dict[str, Any] | None = None
-        if arguments.get("context_id") or arguments.get("path"):
-            try:
-                cid = _resolve_mutate_context_id(
-                    conn, tenant_id=auth.tenant_id, arguments=arguments
-                )
-                context_row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=cid)
-            except (ValueError, NodeNotFoundError):
-                context_row = None
-
-        node_kind = str(arguments.get("node_kind") or (context_row or {}).get("node_kind") or "")
-        collection_mode = arguments.get("collection_mode") or (context_row or {}).get(
-            "collection_mode"
-        )
-
-        if action == "set_connections" and context_row:
-            writers = arguments.get("input_agent_ids") or []
-            if context_row["node_kind"] == "guidance" and len(writers) > 0:
-                _upgrade_assessment(
-                    state,
-                    level="terrified",
-                    advice=(
-                        "Guidance contexts are strictly human-owned (inputs = []). "
-                        "Remove agent writers from guidance.set_connections."
-                    ),
-                )
-            if context_row["node_kind"] == "document" and len(writers) > 1:
-                _upgrade_assessment(
-                    state,
-                    level="worried",
-                    advice=(
-                        "Document contexts should have single-writer ownership. "
-                        "Use a collection (keyed or append_only) for multiple writers."
-                    ),
-                )
-
-        if action == "create" and node_kind == "collection" and collection_mode == "append_only":
-            title_l = str(arguments.get("title") or "").lower()
-            if any(token in title_l for token in _STATEFUL_ENTITY_TOKENS):
-                _upgrade_assessment(
-                    state,
-                    level="worried",
-                    advice=(
-                        "Stateful entity collections (accounts, opportunities, contacts, call notes, "
-                        "issues, gaps) should use collection_mode='keyed' so records update in place."
-                    ),
-                )
-
-        if action == "delete" and context_row:
-            readers = _count_downstream_agent_readers(
-                conn,
-                tenant_id=auth.tenant_id,
-                context_id=context_row["id"],
-            )
-            if readers > 0:
-                _upgrade_assessment(
-                    state,
-                    level="worried",
-                    advice=(
-                        f"{readers} downstream agent(s) read this context via agent_version_sources. "
-                        "Archiving it will break their inputs until rewired."
-                    ),
-                )
-
-        if state["assessment"] in ("worried", "terrified"):
-            pass
-        elif (
-            arguments.get("template_ref")
-            and any(
-                t["template_ref"] == str(arguments["template_ref"]) for t in matched_templates
-            )
-        ) or (
-            action == "commit_version"
-            and (context_row or {}).get("node_kind") == "guidance"
-        ):
-            state["assessment"] = "solid"
-            state["advice"] = "Human-owned guidance or template-backed context change looks sound."
-        elif action in ("create", "commit_version", "upsert_child"):
-            state["assessment"] = "good"
-            state["advice"] = "Standard context versioning or collection child mutation."
-        else:
-            state["assessment"] = "neutral"
-            state["advice"] = "Operational context/metadata change with no additional SME concerns."
-
-    if not state["advice"]:
-        state["advice"] = "No SME concerns detected for this mutation."
-
-    return state
 
 
 def _apply_sme_gate(
@@ -1600,9 +1085,7 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
             if arguments.get("input_agent_ids") or arguments.get("output_agent_ids"):
                 body.setdefault("input_agent_ids", arguments.get("input_agent_ids") or [])
                 body.setdefault("output_agent_ids", arguments.get("output_agent_ids") or [])
-            return nodes.create_context(
-                conn, auth=auth, body=body, _skip_sme_flag=True
-            )
+            return nodes.create_context(conn, auth=auth, body=body)
 
         context_id = _resolve_mutate_context_id(
             conn, tenant_id=auth.tenant_id, arguments=arguments
@@ -1623,7 +1106,6 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
                 auth=auth,
                 context_id=context_id,
                 body=body,
-                _skip_sme_flag=True,
             )
         if action == "upsert_child":
             body = _node_body_from_arguments(
@@ -1635,7 +1117,6 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
                 auth=auth,
                 collection_id=context_id,
                 body=body,
-                _skip_sme_flag=True,
             )
         if action == "revert":
             version_num = arguments.get("version_num")
@@ -1688,42 +1169,12 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
         tool_name="mutate_context",
         arguments=arguments,
     )
-    gated = _apply_sme_gate(
+    return _apply_sme_gate(
         tool_name="mutate_context",
         arguments=arguments,
         assessment_payload=assessment_payload,
         execute=_execute,
     )
-    if gated.get("applied") is True and action in (
-        "create",
-        "commit_version",
-        "upsert_child",
-        "set_connections",
-    ):
-        target_context_id: UUID | None = None
-        if action == "upsert_child":
-            target_context_id = _resolve_mutate_context_id(
-                conn, tenant_id=auth.tenant_id, arguments=arguments
-            )
-        elif action in ("commit_version", "set_connections", "create"):
-            result = gated.get("result") or {}
-            raw_ctx = result.get("context_id") or result.get("id")
-            if raw_ctx:
-                target_context_id = UUID(str(raw_ctx))
-            elif action != "create":
-                target_context_id = _resolve_mutate_context_id(
-                    conn, tenant_id=auth.tenant_id, arguments=arguments
-                )
-        if target_context_id is not None:
-            supervisor.record_sme_assessment_flag(
-                conn,
-                tenant_id=auth.tenant_id,
-                context_id=target_context_id,
-                assessment=gated["assessment"],
-                advice=gated["advice"],
-                matched_templates=gated.get("matched_templates"),
-            )
-    return gated
 
 
 def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1774,9 +1225,7 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
                 body["inputs"] = inputs
             if outputs:
                 body["outputs"] = outputs
-            return nodes.create_agent(
-                conn, auth=auth, body=body, _skip_sme_flag=True
-            )
+            return nodes.create_agent(conn, auth=auth, body=body)
 
         agent_id = _resolve_mutate_agent_id(conn, tenant_id=auth.tenant_id, arguments=arguments)
         if action == "patch":
@@ -1819,7 +1268,6 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
                 auth=auth,
                 agent_id=agent_id,
                 body=body,
-                _skip_sme_flag=True,
             )
         if action == "set_connections":
             inputs, outputs = _build_agent_wiring(
@@ -1831,7 +1279,6 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
                 agent_id=agent_id,
                 inputs=inputs,
                 outputs=outputs,
-                _skip_sme_flag=True,
             )
         if action == "run":
             return nodes.trigger_agent_run(conn, auth=auth, agent_id=agent_id)
@@ -1880,37 +1327,12 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
         tool_name="mutate_agent",
         arguments=arguments,
     )
-    resolved_agent_id: UUID | None = None
-    if action != "create":
-        resolved_agent_id = _resolve_mutate_agent_id(
-            conn, tenant_id=auth.tenant_id, arguments=arguments
-        )
-    gated = _apply_sme_gate(
+    return _apply_sme_gate(
         tool_name="mutate_agent",
         arguments=arguments,
         assessment_payload=assessment_payload,
         execute=_execute,
     )
-    if gated.get("applied") is True and action in (
-        "create",
-        "update_version",
-        "set_connections",
-    ):
-        result = gated.get("result") or {}
-        raw_agent = result.get("agent_id") or result.get("id")
-        target_agent_id = (
-            UUID(str(raw_agent)) if raw_agent else resolved_agent_id
-        )
-        if target_agent_id is not None:
-            supervisor.record_sme_assessment_flag(
-                conn,
-                tenant_id=auth.tenant_id,
-                agent_id=target_agent_id,
-                assessment=gated["assessment"],
-                advice=gated["advice"],
-                matched_templates=gated.get("matched_templates"),
-            )
-    return gated
 
 
 def _patch_crm_contact(
