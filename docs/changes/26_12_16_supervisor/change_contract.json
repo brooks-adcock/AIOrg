@@ -25,6 +25,7 @@
   ],
   "touch_list": {
     "modify": [
+      "services/api/code/aiorg/chat.py",
       "services/api/code/aiorg/seed.py",
       "services/api/code/aiorg/commit.py",
       "services/api/code/aiorg/crm.py",
@@ -33,6 +34,7 @@
       "services/api/code/aiorg/nodes.py",
       "services/api/code/aiorg/mcp_tools.py",
       "services/api/code/handlers/nodes.py",
+      "services/api/code/tests/test_chat.py",
       "services/api/code/tests/test_graph.py",
       "services/ui/code/src/lib/graph-types.ts",
       "services/ui/code/src/components/app-shell.tsx",
