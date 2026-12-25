@@ -340,7 +340,8 @@ def _mark_wave(
             tenant_id,
         ),
     )
-    for row in cur.fetchall():
+    rows = cur.fetchall()
+    for row in rows:
         cur.execute(
             """
             insert into agent_runs (
@@ -372,3 +373,12 @@ def _mark_wave(
                 int(row["max_wait_seconds"]),
             ),
         )
+    from aiorg import supervisor
+
+    supervisor.enqueue_supervisor_for_commit_if_idle(
+        cur,
+        tenant_id=tenant_id,
+        context_id=context_id,
+        parent_context_id=parent_context_id,
+        has_downstream_wave=bool(rows),
+    )

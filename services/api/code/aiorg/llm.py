@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Protocol
@@ -915,6 +916,24 @@ def _last_user_message_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+DeterministicStructuredHandler = Callable[
+    ["LlmRequest"], tuple[dict[str, Any], int, int, Decimal]
+]
+_DETERMINISTIC_STRUCTURED_HANDLERS: list[
+    tuple[Callable[["LlmRequest"], bool], DeterministicStructuredHandler]
+] = []
+
+
+def register_deterministic_structured_handler(
+    predicate: Callable[["LlmRequest"], bool],
+    handler: DeterministicStructuredHandler,
+) -> None:
+    for existing_pred, _ in _DETERMINISTIC_STRUCTURED_HANDLERS:
+        if existing_pred is predicate:
+            return
+    _DETERMINISTIC_STRUCTURED_HANDLERS.append((predicate, handler))
+
+
 def _local_deterministic_tool_choice(
     last_user_lower: str,
     available: set[str],
@@ -1114,9 +1133,17 @@ class LocalDeterministicProvider:
 
         structured: dict[str, Any] | None = None
         if request.output_schema is not None:
-            structured = _deterministic_structured_payload(request)
-            text = json.dumps(structured, indent=2)
-            output_tokens = max(output_tokens, len(text) // 4)
+            matched_handler = next(
+                (h for pred, h in _DETERMINISTIC_STRUCTURED_HANDLERS if pred(request)),
+                None,
+            )
+            if matched_handler is not None:
+                structured, input_tokens, output_tokens, cost_usd = matched_handler(request)
+                text = json.dumps(structured, indent=2)
+            else:
+                structured = _deterministic_structured_payload(request)
+                text = json.dumps(structured, indent=2)
+                output_tokens = max(output_tokens, len(text) // 4)
         else:
             last_user = _last_user_message_text(request.messages)
             text = (

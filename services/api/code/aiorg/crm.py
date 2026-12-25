@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from aiorg import blobs, commit, db, nodes
-from aiorg.auth import AuthContext
+from aiorg import blobs, commit, db
 from aiorg.jsonutil import jsonable
 from aiorg.uuid7 import uuid7
+
+if TYPE_CHECKING:
+    from aiorg.auth import AuthContext
 
 ACCOUNTS_PATH = "crm/accounts"
 OPPORTUNITIES_PATH = "crm/opportunities"
@@ -1162,6 +1164,8 @@ def require_crm_permission(
     collection: str = "accounts",
     required: str = "view",
 ) -> None:
+    from aiorg import nodes
+
     path = _CRM_COLLECTION_PATHS.get(collection)
     if path is None:
         raise ValueError(f"unknown CRM collection: {collection}")
