@@ -106,5 +106,21 @@ Decision: Record MCP tool invocations and chat turns in **`usage_events`** with 
 Background/Problem: Product MCP and the in-app assistant consume LLM and retrieval capacity that must appear on the same tenant billing ledger as graph agent runs.
 Decision Reason: Extending the single append-only ledger keeps Usage & Billing one source of truth without a parallel metering pipeline.
 
+Decision: Implement **Pattern 1 — Two-Tier Hybrid** supervision for **`Agent Supervisor`** (`specialist.agent_supervisor`): Tier A synchronous 0-token hooks upsert and auto-address `[SME …]` flags on `worried`/`terrified` vs. clean SME commits and `[Runtime]` flags on `failed`/`blocked_upstream` vs. recovery `succeeded`; Tier B reactive and manual specialist runs perform omniscient LLM audits over watched contexts, guidance, CRM, graph nodes, and open flags.
+Background/Problem: Management needs timely red flags for bad commits, runtime failures, churn, guidance drift, and governance gaps without paying LLM cost on every deterministic gate or running the supervisor redundantly on every graph mutation.
+Decision Reason: Tier A gives immediate, deduplicated flags at commit and run boundaries; Tier B concentrates semantic judgment in coalesced worker execution while sharing one SME flagging path for MCP and REST.
+
+Decision: Keep **`Agent Supervisor`** as a **non-deletable singleton** in **Operations** with **zero canvas edges** (`source_keys = []`), reject explicit wiring and delete across REST/MCP/UI, and wire the left-nav **Red Flags** page with a live supervisor status, control, and token-burn header above the org-wide flags list.
+Background/Problem: Spaghetti edges from every watched context into one supervisor misrepresent omniscient scope, invite accidental deletion, and left operators without a dedicated triage surface.
+Decision Reason: Edge-free placement signals implicit org-wide watch; API and `NodeDrawer` guardrails enforce the singleton; `RedFlagsView` centralizes triage and supervision telemetry from `GET /v1/flags`.
+
+Decision: Classify **`Agent Supervisor`** Tier B LLM usage in **`usage_events`** with `source_type = 'agent_run'`, supervisor `agent_id` / `agent_version_id`, and `metadata.category = 'supervision'` (plus `agent_slug = 'agent-supervisor'`) without schema migration.
+Background/Problem: Supervision token burn must be visible to operators and separable from customer agent work on the billing ledger.
+Decision Reason: Reusing the existing agent-run ledger row shape enables cumulative supervision totals on the Red Flags page and a future dedicated Usage & Billing line item.
+
+Decision: **Wave-settled coalescing** for reactive **`Agent Supervisor`** enqueue: fire immediately when a commit has no downstream reactive wave and no other `pending`/`running` runs; when a DAG wave is active, enqueue a single coalesced supervisor run once the last `llm` run in that wave finishes.
+Background/Problem: Enqueueing the supervisor on every commit would run it mid-wave (zero dependency edges) and re-trigger on every downstream wave commit.
+Decision Reason: One audit after wave settlement matches operator intent, avoids duplicate LLM spend, and prevents supervisor output from racing incomplete downstream LLM commits.
+
 
 

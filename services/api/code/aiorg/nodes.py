@@ -9,7 +9,7 @@ from uuid import UUID
 
 from psycopg.errors import CheckViolation, UniqueViolation
 
-from aiorg import blobs, commit, db
+from aiorg import blobs, commit, db, supervisor
 from aiorg.auth import AuthContext
 from aiorg.llm import get_llm_runtime
 from aiorg.secrets import SUPPORTED_CONNECTOR_TYPES
@@ -1453,6 +1453,23 @@ def recompute_agent_dependencies(conn, *, tenant_id: UUID) -> None:
             )
 
 
+def _is_supervisor_agent_id(conn, *, tenant_id: UUID, agent_id: UUID) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select a.slug, av.handler_ref
+            from agents a
+            left join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            """,
+            (tenant_id, agent_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        return False
+    return supervisor.is_supervisor_agent(row)
+
+
 def _context_exists(conn, *, tenant_id: UUID, context_id: UUID) -> bool:
     with conn.cursor() as cur:
         cur.execute(
@@ -1511,6 +1528,13 @@ def _validate_and_write_agent_wiring(
                 target_agent_uuid = UUID(str(target_agent_id))
                 if target_agent_uuid == agent_id:
                     raise NodeValidationError("self-loop edge is forbidden")
+                if _is_supervisor_agent_id(
+                    conn, tenant_id=tenant_id, agent_id=target_agent_uuid
+                ):
+                    raise NodeValidationError(
+                        "Agent Supervisor watches the entire organization implicitly "
+                        "and cannot be wired to specific nodes"
+                    )
             try:
                 cur.execute(
                     """
@@ -1810,7 +1834,12 @@ def _run_status_message(row: dict[str, Any]) -> str | None:
         return str(row.get("error_message") or "Running agent")
     if status == "succeeded":
         summary = row.get("change_summary")
-        return str(summary) if summary else "Completed (no output changes)"
+        if summary:
+            return str(summary)
+        err = row.get("error_message")
+        if err:
+            return str(err)
+        return "Completed (no output changes)"
     if status == "skipped_noop":
         err = row.get("error_message")
         if err and str(err).startswith("Stopped"):
@@ -2027,7 +2056,13 @@ def get_agent_detail(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, An
     }
 
 
-def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+def create_agent(
+    conn,
+    *,
+    auth: AuthContext,
+    body: dict[str, Any],
+    _skip_sme_flag: bool = False,
+) -> dict[str, Any]:
     department = str(body["department"])
     swimlane = resolve_swimlane_permissions(conn, auth=auth).get(department, "minimum")
     if swimlane != "admin" and not auth.is_admin:
@@ -2183,6 +2218,36 @@ def create_agent(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, 
             )
 
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    if not _skip_sme_flag:
+        wire_inputs = body.get("inputs") or []
+        wire_outputs = body.get("outputs") or []
+        supervisor.evaluate_and_record_sme_flag(
+            conn,
+            auth=auth,
+            tool_name="mutate_agent",
+            arguments={
+                "action": "create",
+                "agent_id": str(agent_id),
+                "name": name,
+                "slug": slug,
+                "description": str(body.get("description") or ""),
+                "prompt": prompt,
+                "executor_kind": executor_kind,
+                "template_ref": body.get("template_ref", template_defaults.get("template_ref")),
+                "source_context_ids": [
+                    i["source_context_id"] for i in wire_inputs
+                ],
+                "output_context_ids": [
+                    o["target_context_id"]
+                    for o in wire_outputs
+                    if o.get("target_context_id")
+                ],
+                "output_agent_ids": [
+                    o["target_agent_id"] for o in wire_outputs if o.get("target_agent_id")
+                ],
+            },
+            agent_id=agent_id,
+        )
     return get_agent_detail(conn, auth=auth, agent_id=agent_id)
 
 
@@ -2270,10 +2335,11 @@ def delete_agent(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            select a.id, a.department, a.active_version_id
+            select a.id, a.department, a.active_version_id, a.slug, av.handler_ref
             from agents a
+            left join agent_versions av on av.id = a.active_version_id
             where a.tenant_id = %s and a.id = %s
-            for update
+            for update of a
             """,
             (auth.tenant_id, agent_id),
         )
@@ -2288,6 +2354,11 @@ def delete_agent(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, Any]:
         agent_id=agent_id,
     )
     require_permission(effective, "admin")
+
+    if supervisor.is_supervisor_agent(agent):
+        raise NodeValidationError(
+            "Agent Supervisor is a platform-managed singleton and cannot be deleted"
+        )
 
     with conn.cursor() as cur:
         cur.execute(
@@ -2466,7 +2537,8 @@ def trigger_agent_run(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, A
     with conn.cursor() as cur:
         cur.execute(
             """
-            select a.id, a.department, a.is_enabled, a.active_version_id, av.executor_kind
+            select a.id, a.department, a.is_enabled, a.active_version_id,
+                   av.executor_kind, a.slug, av.handler_ref
             from agents a
             left join agent_versions av on av.id = a.active_version_id
             where a.tenant_id = %s and a.id = %s
@@ -2487,7 +2559,9 @@ def trigger_agent_run(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, A
 
     if not agent["is_enabled"]:
         raise NodeValidationError("agent must be enabled to run")
-    if not agent["active_version_id"] or agent["executor_kind"] != "llm":
+    if not agent["active_version_id"]:
+        raise NodeValidationError("manual run is only supported for llm agents")
+    if agent["executor_kind"] != "llm" and not supervisor.is_supervisor_agent(agent):
         raise NodeValidationError("manual run is only supported for llm agents")
 
     with conn.cursor() as cur:
@@ -2675,11 +2749,12 @@ def create_agent_version(
     auth: AuthContext,
     agent_id: UUID,
     body: dict[str, Any],
+    _skip_sme_flag: bool = False,
 ) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            select a.department, a.active_version_id,
+            select a.department, a.slug, a.active_version_id,
                    av.executor_kind, av.prompt, av.model, av.allow_internet_access,
                    av.template_ref, av.handler_ref, av.connection_id, av.config,
                    av.trigger_mode, av.debounce_seconds, av.max_wait_seconds, av.schedule_cron
@@ -2701,6 +2776,11 @@ def create_agent_version(
         agent_id=agent_id,
     )
     require_permission(effective, "edit")
+
+    if supervisor.is_supervisor_agent(row):
+        raise NodeValidationError(
+            "Agent Supervisor configuration is platform-managed and read-only"
+        )
 
     version_num = _next_version_num(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
     override_keys = (
@@ -2748,6 +2828,21 @@ def create_agent_version(
                 (auth.tenant_id, agent_id),
             )
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
+    if not _skip_sme_flag:
+        supervisor.evaluate_and_record_sme_flag(
+            conn,
+            auth=auth,
+            tool_name="mutate_agent",
+            arguments={
+                "action": "update_version",
+                "agent_id": str(agent_id),
+                "prompt": overrides.get("prompt", row.get("prompt")),
+                "model": overrides.get("model", row.get("model")),
+                "template_ref": overrides.get("template_ref", row.get("template_ref")),
+                "executor_kind": row.get("executor_kind"),
+            },
+            agent_id=agent_id,
+        )
     return {
         "agent_id": str(agent_id),
         "agent_version_id": str(new_version_id),
@@ -2823,7 +2918,13 @@ def revert_agent_version(
 ) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
-            "select department from agents where tenant_id = %s and id = %s for update",
+            """
+            select a.department, a.slug, av.handler_ref
+            from agents a
+            left join agent_versions av on av.id = a.active_version_id
+            where a.tenant_id = %s and a.id = %s
+            for update of a
+            """,
             (auth.tenant_id, agent_id),
         )
         agent = cur.fetchone()
@@ -2837,6 +2938,11 @@ def revert_agent_version(
         agent_id=agent_id,
     )
     require_permission(effective, "edit")
+
+    if supervisor.is_supervisor_agent(agent):
+        raise NodeValidationError(
+            "Agent Supervisor configuration is platform-managed and read-only"
+        )
 
     with conn.cursor() as cur:
         cur.execute(
@@ -2908,11 +3014,12 @@ def put_agent_connections(
     agent_id: UUID,
     inputs: list[dict[str, Any]],
     outputs: list[dict[str, Any]],
+    _skip_sme_flag: bool = False,
 ) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            select a.department, a.active_version_id,
+            select a.department, a.slug, a.active_version_id,
                    av.executor_kind, av.prompt, av.model, av.allow_internet_access,
                    av.template_ref, av.handler_ref, av.connection_id, av.config,
                    av.trigger_mode, av.debounce_seconds, av.max_wait_seconds, av.schedule_cron
@@ -2934,6 +3041,12 @@ def put_agent_connections(
         agent_id=agent_id,
     )
     require_permission(effective, "edit")
+
+    if supervisor.is_supervisor_agent(row):
+        raise NodeValidationError(
+            "Agent Supervisor watches the entire organization implicitly "
+            "and cannot be wired to specific nodes"
+        )
 
     version_num = _next_version_num(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
     new_version_id = _insert_agent_version_from_row(
@@ -2980,6 +3093,30 @@ def put_agent_connections(
         }
         for item in outputs
     ]
+    if not _skip_sme_flag:
+        supervisor.evaluate_and_record_sme_flag(
+            conn,
+            auth=auth,
+            tool_name="mutate_agent",
+            arguments={
+                "action": "set_connections",
+                "agent_id": str(agent_id),
+                "source_context_ids": [
+                    i["source_context_id"] for i in wired_inputs
+                ],
+                "output_context_ids": [
+                    o["target_context_id"]
+                    for o in wired_outputs
+                    if o.get("target_context_id")
+                ],
+                "output_agent_ids": [
+                    o["target_agent_id"]
+                    for o in wired_outputs
+                    if o.get("target_agent_id")
+                ],
+            },
+            agent_id=agent_id,
+        )
     return {
         "agent_id": str(agent_id),
         "active_version_id": str(new_version_id),
@@ -3541,11 +3678,22 @@ def put_context_connections(
     for agent_id in desired_writers | desired_readers:
         with conn.cursor() as cur:
             cur.execute(
-                "select id from agents where tenant_id = %s and id = %s",
+                """
+                select a.id, a.slug, av.handler_ref
+                from agents a
+                left join agent_versions av on av.id = a.active_version_id
+                where a.tenant_id = %s and a.id = %s
+                """,
                 (auth.tenant_id, agent_id),
             )
-            if not cur.fetchone():
+            agent_row = cur.fetchone()
+            if not agent_row:
                 raise NodeNotFoundError(f"agent not found: {agent_id}")
+            if supervisor.is_supervisor_agent(agent_row):
+                raise NodeValidationError(
+                    "Agent Supervisor watches the entire organization implicitly "
+                    "and cannot be wired to specific nodes"
+                )
 
     affected = (
         _agents_linked_to_context(
@@ -3753,7 +3901,13 @@ def get_context_detail(
     }
 
 
-def create_context(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str, Any]:
+def create_context(
+    conn,
+    *,
+    auth: AuthContext,
+    body: dict[str, Any],
+    _skip_sme_flag: bool = False,
+) -> dict[str, Any]:
     title = str(body["title"]).strip()
     department = str(body["department"])
     template_defaults: dict[str, Any] = {}
@@ -3877,6 +4031,31 @@ def create_context(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[str
             context_id=context_id,
             input_agent_ids=body.get("input_agent_ids") or [],
             output_agent_ids=body.get("output_agent_ids") or [],
+        )
+
+    if not _skip_sme_flag:
+        doc_markdown = ""
+        if node_kind in ("document", "guidance"):
+            raw_markdown = body.get("markdown")
+            if raw_markdown is None or not str(raw_markdown).strip():
+                doc_markdown = template_defaults.get("markdown") or f"# {title}\n"
+            else:
+                doc_markdown = str(raw_markdown)
+        supervisor.evaluate_and_record_sme_flag(
+            conn,
+            auth=auth,
+            tool_name="mutate_context",
+            arguments={
+                "action": "create",
+                "context_id": str(context_id),
+                "title": title,
+                "description": body.get("description") or "",
+                "node_kind": node_kind,
+                "collection_mode": collection_mode,
+                "markdown": doc_markdown,
+                "template_ref": body.get("template_ref"),
+            },
+            context_id=context_id,
         )
 
     return get_context_detail(conn, auth=auth, context_id=context_id)
@@ -4097,6 +4276,7 @@ def create_context_version(
     auth: AuthContext,
     context_id: UUID,
     body: dict[str, Any],
+    _skip_sme_flag: bool = False,
 ) -> dict[str, Any]:
     row = _fetch_context_row(conn, tenant_id=auth.tenant_id, context_id=context_id)
     effective = resolve_node_permission(
@@ -4127,6 +4307,21 @@ def create_context_version(
             (version_id,),
         )
         version_num = int(cur.fetchone()["version_num"])
+
+    if not _skip_sme_flag:
+        supervisor.evaluate_and_record_sme_flag(
+            conn,
+            auth=auth,
+            tool_name="mutate_context",
+            arguments={
+                "action": "commit_version",
+                "context_id": str(context_id),
+                "markdown": body.get("markdown") or "",
+                "properties": body.get("properties"),
+                "change_summary": body.get("change_summary"),
+            },
+            context_id=context_id,
+        )
 
     return {
         "context_id": str(context_id),
@@ -4356,12 +4551,35 @@ def list_collection_children(
     ]
 
 
+def _record_upsert_child_sme_flag(
+    conn,
+    *,
+    auth: AuthContext,
+    collection_id: UUID,
+    body: dict[str, Any],
+) -> None:
+    supervisor.evaluate_and_record_sme_flag(
+        conn,
+        auth=auth,
+        tool_name="mutate_context",
+        arguments={
+            "action": "upsert_child",
+            "context_id": str(collection_id),
+            "title": body.get("title"),
+            "markdown": body.get("markdown") or "",
+            "properties": body.get("properties"),
+        },
+        context_id=collection_id,
+    )
+
+
 def upsert_collection_child(
     conn,
     *,
     auth: AuthContext,
     collection_id: UUID,
     body: dict[str, Any],
+    _skip_sme_flag: bool = False,
 ) -> dict[str, Any]:
     collection = _fetch_context_row(
         conn, tenant_id=auth.tenant_id, context_id=collection_id
@@ -4416,6 +4634,10 @@ def upsert_collection_child(
             change_summary=change_summary,
             schema_ref=body.get("schema_ref") or collection.get("schema_ref"),
         )
+        if not _skip_sme_flag:
+            _record_upsert_child_sme_flag(
+                conn, auth=auth, collection_id=collection_id, body=body
+            )
         return get_context_detail(conn, auth=auth, context_id=child_id)
 
     existing_child_id: UUID | None = None
@@ -4473,6 +4695,10 @@ def upsert_collection_child(
                         f"update contexts set {', '.join(updates)} where tenant_id = %s and id = %s",
                         params,
                     )
+        if not _skip_sme_flag:
+            _record_upsert_child_sme_flag(
+                conn, auth=auth, collection_id=collection_id, body=body
+            )
         return get_context_detail(conn, auth=auth, context_id=existing_child_id)
 
     child_id, _ = commit.create_collection_child_document(
@@ -4489,4 +4715,8 @@ def upsert_collection_child(
         change_summary=change_summary,
         schema_ref=body.get("schema_ref") or collection.get("schema_ref"),
     )
+    if not _skip_sme_flag:
+        _record_upsert_child_sme_flag(
+            conn, auth=auth, collection_id=collection_id, body=body
+        )
     return get_context_detail(conn, auth=auth, context_id=child_id)

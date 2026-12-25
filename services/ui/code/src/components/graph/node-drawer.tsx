@@ -518,6 +518,15 @@ export function NodeDrawer({
     [detail],
   )
 
+  const isSupervisor = useMemo(() => {
+    if (!detail || detail.node_type !== 'agent') return false
+    return (
+      detail.slug === 'agent-supervisor' ||
+      detail.configure.handler_ref === 'specialist.agent_supervisor' ||
+      Boolean(detail.configure.read_only)
+    )
+  }, [detail])
+
   const isUnboundConnector = useMemo(() => {
     if (detail?.node_type !== 'agent') return false
     if (detail.configure.executor_kind !== 'python_connector') return false
@@ -1066,15 +1075,19 @@ export function NodeDrawer({
                           <PowerIcon className="size-4" />
                           <span>{detail.is_enabled ? 'Turn off' : 'Turn on'}</span>
                         </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem
-                          variant="destructive"
-                          disabled={busy}
-                          onSelect={() => void deleteNode()}
-                        >
-                          <Trash2Icon className="size-4" />
-                          <span>Delete node</span>
-                        </DropdownMenuItem>
+                        {!isSupervisor ? (
+                          <>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              variant="destructive"
+                              disabled={busy}
+                              onSelect={() => void deleteNode()}
+                            >
+                              <Trash2Icon className="size-4" />
+                              <span>Delete node</span>
+                            </DropdownMenuItem>
+                          </>
+                        ) : null}
                       </DropdownMenuContent>
                     </DropdownMenu>
                   ) : null}
@@ -1232,7 +1245,12 @@ export function NodeDrawer({
                         </TabsContent>
 
                         <TabsContent value="connections" className="mt-0 space-y-4">
-                          {detail.node_type === 'agent' ? (
+                          {detail.node_type === 'agent' && isSupervisor ? (
+                            <ReadOnlyNotice
+                              title="Omniscient Supervision (no explicit edges)"
+                              body="Agent Supervisor automatically monitors prompts, configurations, runs, conversations, meetings, CRM state, and guidance across the entire organization without explicit graph connections."
+                            />
+                          ) : detail.node_type === 'agent' ? (
                             <>
                               <section className="space-y-2">
                                 <h3 className="text-sm font-medium">Inputs (Upstream Contexts Read)</h3>
@@ -2026,7 +2044,9 @@ function AgentStatusTab({
   const [queuing, setQueuing] = useState(false)
   const [stopping, setStopping] = useState(false)
   const canRunNow =
-    detail.executor_kind === 'llm' &&
+    (detail.executor_kind === 'llm' ||
+      detail.slug === 'agent-supervisor' ||
+      detail.configure.handler_ref === 'specialist.agent_supervisor') &&
     (detail.effective_permission === 'edit' || detail.effective_permission === 'admin')
   const hasActiveRun = detail.status.runs.some(
     (run) => run.status === 'pending' || run.status === 'running',

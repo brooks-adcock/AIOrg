@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from aiorg import db
+from aiorg import db, supervisor
 from aiorg.auth import AuthContext, get_auth_context
 from aiorg.nodes import (
     NodeConflictError,
@@ -186,7 +186,10 @@ def list_flags_route(
                 agent_id=agent_id,
                 context_id=context_id,
             )
-        return {"flags": flags}
+            supervisor_summary = supervisor.get_supervisor_status_summary(
+                conn, auth=auth
+            )
+        return {"flags": flags, "supervisor": supervisor_summary}
 
     return _run(_call)
 

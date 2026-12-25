@@ -915,6 +915,105 @@ def _last_user_message_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _deterministic_supervisor_payload(user_text: str) -> dict[str, Any]:
+    text_lower = user_text.lower()
+    raise_flags: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add_flag(
+        *,
+        target_type: str,
+        target_key: str,
+        concern: str,
+        suggested_template_ref: str | None = None,
+    ) -> None:
+        key = (target_type, target_key, concern[:120])
+        if key in seen:
+            return
+        seen.add(key)
+        entry: dict[str, Any] = {
+            "target_type": target_type,
+            "target_key": target_key,
+            "concern": concern,
+        }
+        if suggested_template_ref:
+            entry["suggested_template_ref"] = suggested_template_ref
+        raise_flags.append(entry)
+
+    churn_signals = (
+        "cancel",
+        "churn",
+        "termination",
+        "switching to",
+        "evaluate competitor",
+    )
+    if any(signal in text_lower for signal in churn_signals):
+        target_key = "crm/accounts" if "crm/accounts" in user_text else "raw/prospect-calls"
+        _add_flag(
+            target_type="context",
+            target_key=target_key,
+            concern=(
+                "[Churn Risk] Recent conversations or CRM notes indicate cancellation, "
+                "competitive evaluation, or termination risk that needs account review."
+            ),
+        )
+
+    commitment_signals = (
+        "50% discount",
+        "custom sla",
+        "unapproved discount",
+        "promised feature",
+    )
+    if any(signal in text_lower for signal in commitment_signals):
+        target_key = "sales/sdr-enablement" if "sales/sdr-enablement" in user_text else "raw/prospect-calls"
+        _add_flag(
+            target_type="context",
+            target_key=target_key,
+            concern=(
+                "[Off-Script Commitment] Sales conversations mention unapproved pricing, SLA, "
+                "or feature commitments that may not match enablement or guidance."
+            ),
+        )
+
+    drift_signals = ("pivot", "deprecate", "pricing change", "enterprise-only")
+    guidance_present = "product/strategy" in user_text or "sales/pricing-packaging" in user_text
+    if any(signal in text_lower for signal in drift_signals):
+        if "raw/meeting-transcripts" in user_text and not guidance_present:
+            target_key = "product/strategy"
+        else:
+            target_key = "raw/meeting-transcripts"
+        _add_flag(
+            target_type="context",
+            target_key=target_key,
+            concern=(
+                "[Guidance Drift] Meeting or planning content suggests strategy or packaging "
+                "changes that may not be reflected in product strategy or pricing guidance."
+            ),
+        )
+
+    if raise_flags:
+        summary = (
+            f"Audited organization state; raised {len(raise_flags)} red flag"
+            f"{'' if len(raise_flags) == 1 else 's'}."
+        )
+    else:
+        summary = "Audited organization state; no new red flags detected."
+
+    return {
+        "summary": summary,
+        "raise_flags": raise_flags,
+        "resolve_flag_ids": [],
+    }
+
+
+def _is_supervisor_structured_request(request: LlmRequest) -> bool:
+    if request.metadata.get("agent_slug") == "agent-supervisor":
+        return True
+    schema = request.output_schema or {}
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    return isinstance(props, dict) and "raise_flags" in props
+
+
 def _local_deterministic_tool_choice(
     last_user_lower: str,
     available: set[str],
@@ -1114,9 +1213,22 @@ class LocalDeterministicProvider:
 
         structured: dict[str, Any] | None = None
         if request.output_schema is not None:
-            structured = _deterministic_structured_payload(request)
+            supervisor_request = _is_supervisor_structured_request(request)
+            if supervisor_request:
+                user_text = _last_user_message_text(request.messages)
+                structured = _deterministic_supervisor_payload(user_text)
+                input_tokens = 320
+                output_tokens = 95
+                cost_usd = _compute_cost(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    spec=spec,
+                ) or Decimal("0.002385")
+            else:
+                structured = _deterministic_structured_payload(request)
             text = json.dumps(structured, indent=2)
-            output_tokens = max(output_tokens, len(text) // 4)
+            if not supervisor_request:
+                output_tokens = max(output_tokens, len(text) // 4)
         else:
             last_user = _last_user_message_text(request.messages)
             text = (

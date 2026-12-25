@@ -1112,10 +1112,10 @@ def _ensure_canvas_stubs(
             "department": "operations",
             "executor_kind": "specialist",
             "handler_ref": "specialist.agent_supervisor",
-            "subtitle": "Flags meetings that drift from company direction",
-            "status": "pending",
+            "subtitle": "Continuously monitors prompts, configurations, runs, calls, meetings, and CRM state across the organization",
+            "status": "succeeded",
             "output_key": None,
-            "source_keys": ["meetings"],
+            "source_keys": [],
         },
     ]
     for spec in agent_specs:
@@ -1789,6 +1789,10 @@ def _ensure_stub_agent(
     config = _canvas_config(spec)
     handler_ref = _handler_ref_for_spec(spec)
     connection_id = _connection_id_for_spec(spec, connector_connections)
+    is_supervisor = (
+        spec["slug"] == "agent-supervisor"
+        or handler_ref == "specialist.agent_supervisor"
+    )
 
     with conn.cursor() as cur:
         cur.execute(
@@ -1849,6 +1853,54 @@ def _ensure_stub_agent(
                     """,
                     (tenant_id, version_id),
                 )
+            elif is_supervisor:
+                if populate_sample_data:
+                    cur.execute(
+                        "update agents set is_enabled = true where id = %s",
+                        (row["id"],),
+                    )
+                cur.execute(
+                    """
+                    update agent_versions
+                    set executor_kind = 'specialist',
+                        handler_ref = 'specialist.agent_supervisor',
+                        connection_id = null,
+                        prompt = null,
+                        model = null,
+                        allow_internet_access = false,
+                        template_ref = null,
+                        trigger_mode = 'reactive',
+                        debounce_seconds = 2,
+                        config = (config - 'canvas_output_context_id'
+                          - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
+                          || %s::jsonb
+                    where id = %s
+                    """,
+                    (db.jsonb(config), version_id),
+                )
+                cur.execute(
+                    """
+                    delete from agent_version_sources
+                    where tenant_id = %s and agent_version_id = %s
+                    """,
+                    (tenant_id, version_id),
+                )
+                cur.execute(
+                    """
+                    delete from agent_version_outputs
+                    where tenant_id = %s
+                      and (agent_version_id = %s or target_agent_id = %s)
+                    """,
+                    (tenant_id, version_id, row["id"]),
+                )
+                cur.execute(
+                    """
+                    delete from agent_dependencies
+                    where tenant_id = %s
+                      and (upstream_agent_id = %s or downstream_agent_id = %s)
+                    """,
+                    (tenant_id, row["id"], row["id"]),
+                )
             else:
                 cur.execute(
                     """
@@ -1882,7 +1934,7 @@ def _ensure_stub_agent(
             return row["id"]
 
         agent_id = row["id"] if row else uuid7()
-        is_enabled = spec["executor_kind"] == "llm"
+        is_enabled = spec["executor_kind"] == "llm" or is_supervisor
         if not row:
             cur.execute(
                 """
@@ -1929,12 +1981,14 @@ def _ensure_stub_agent(
                 ),
             )
         else:
+            trigger_mode = "reactive" if is_supervisor else "manual"
+            debounce_seconds = 2 if is_supervisor else 0
             cur.execute(
                 """
                 insert into agent_versions (
                   id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
                   connection_id, config, trigger_mode, debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, %s, %s, %s, %s, 'manual', 0, 'seed')
+                ) values (%s, %s, %s, 1, %s, %s, %s, %s, %s, %s, 'seed')
                 """,
                 (
                     version_id,
@@ -1944,6 +1998,8 @@ def _ensure_stub_agent(
                     handler_ref,
                     connection_id,
                     db.jsonb(config),
+                    trigger_mode,
+                    debounce_seconds,
                 ),
             )
 

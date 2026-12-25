@@ -43,6 +43,26 @@ AIOrg's job is to enable people to the maximum degree possible while removing qu
 4. **Hand off engineering work.** AIOrg plugs into existing external AI coding tools (such as Cursor, Claude, or ChatGPT coding tools) rather than reinventing the dev/QA cycle—assuming bugs enter from customer issues rather than internal QA tracking. A Git connector identifies the target repository (e.g., GitHub or GitLab). The handoff and where repository settings belong are open.
 5. **Feed changes back into the organization.** Merged Git pull requests (and optionally deploy signals later) close the feedback loop, triggering updates to `Product Documentation`, `Release Notes`, sales enablement, and support agents. The execution graph must remain acyclic while allowing feedback over time. The rules that prevent automatic retriggering loops are open.
 
+### Red Flags
+
+A **Red Flags** item in the left-hand menu (`view = 'flags'`, `RedFlagsView`) is the organization-wide triage surface for `node_flags`—concern records raised primarily by the omnipotent **`Agent Supervisor`** (`slug = 'agent-supervisor'`, `handler_ref = 'specialist.agent_supervisor'`) and optionally by humans.
+
+- **Agent Supervisor status card:** A top header (`data-testid="supervisor-status-card"`) shows live supervisor status (enabled/disabled, latest run state, human-readable activity summary), cumulative **supervision** token and USD cost telemetry (`run_count`, input/output/total tokens, `total_cost_usd` from `GET /v1/flags` → `supervisor`), and controls **Turn on/off**, **Run now**, **Stop**, and **Inspect in Drawer** (opens `Agent Supervisor` on the Operational Map).
+- **Org-wide flags list:** Below the card, a filterable list supports **Open | Addressed | All**, department and author filters, **Mark addressed** / **Reopen**, and **Open on Map** deep links to the flagged node’s `NodeDrawer` on the organizational graph.
+
+#### Agent Supervisor — Two-Tier Hybrid supervision
+
+`Agent Supervisor` watches the entire organization without explicit canvas wiring. It uses a **Two-Tier Hybrid** engine:
+
+1. **Tier A — Synchronous 0-token hooks:** Deterministic flag upsert and auto-resolution with no LLM spend.
+   - **SME assessment flagging:** When an agent or context mutation is committed (MCP/chat `force: true` or REST drawer saves) with SME assessment `worried` or `terrified`, upsert a deduplicated open flag on that node (`author_type = 'agent'`, `author_id = 'agent-supervisor'`, `concern` prefixed `[SME WORRIED|TERRIFIED]`, plus `suggested_template_ref` when matched). When a subsequent version or wiring commit on that node achieves `solid`, `good`, or `neutral`, auto-address open `[SME …]` supervisor flags on that node.
+   - **Runtime health flagging:** When an `agent_run` ends in `failed` or `blocked_upstream`, upsert an open `[Runtime]` flag on the affected agent; when a later run on that agent finishes `succeeded`, auto-address open `[Runtime]` supervisor flags on that node.
+2. **Tier B — Omniscient reactive and manual LLM audits:** The `specialist.agent_supervisor` worker run inspects an omniscient snapshot (recent watched context items, `guidance` docs, CRM `Accounts`/`Opportunities` projections, graph nodes, and open flags) via `LlmProvider` and structured `SUPERVISOR_OUTPUT_SCHEMA` output to raise deduplicated semantic flags and resolve obsolete ones—for example churn or competitor threats in calls and tickets, off-script commitments vs. `Pricing & Packaging`, strategic/guidance drift, renewal risk, and stories missing verification criteria. Tier B triggers reactively when watched contexts commit (conversations, call notes, issues, escalations, meetings, accounts, opportunities, PRDs, stories, enablement, or any `guidance` context) with **wave-settled coalescing** so the supervisor runs once after downstream `llm` wave runs settle rather than repeatedly mid-wave, or immediately on manual `POST /v1/agents/{supervisor_id}/run`.
+
+**Singleton guardrails:** `Agent Supervisor` is seeded in the **Operations** swimlane with **zero graph edges** (`source_keys = []`, no `agent_version_sources` / `agent_dependencies`), `is_enabled = true`, `trigger_mode = 'reactive'`, and cannot be deleted (REST `DELETE`, MCP `mutate_agent` delete) or explicitly wired (`PUT` connections targeting or from the supervisor). Its `Configure` tab is read-only platform status; `Status` exposes **Run now** / **Stop**; `Connections` shows a read-only omniscient supervision notice; **Delete node** is hidden in `NodeDrawer`.
+
+**Supervision metering:** Each Tier B LLM invocation records input/output tokens and USD cost in `usage_events` with `source_type = 'agent_run'`, `agent_id` / `agent_version_id` of the supervisor, and `metadata = {"category": "supervision", "agent_slug": "agent-supervisor"}` for dedicated telemetry on the Red Flags page and future Usage & Billing line items.
+
 ### Work for humans
 
 A proposed **For Humans** item in the left-hand menu gathers work that needs human attention from across the graph. Role-based access determines which items each person can see and which nodes they can edit.
@@ -77,5 +97,5 @@ A **Reports** section in the left-hand menu surfaces operational views built fro
 
 Metering has two product use cases to define after the graph discussion.
 
-- **AIOrg usage and billing.** Define how AIOrg measures its own usage, how external vendors and Langfuse contribute, and what users see about usage and billing in the application. MCP tool calls and in-app assistant turns already ledger to **`usage_events`** (`source_type = 'mcp_tool' | 'chat_turn'`) alongside agent runs and embeddings.
+- **AIOrg usage and billing.** Define how AIOrg measures its own usage, how external vendors and Langfuse contribute, and what users see about usage and billing in the application. MCP tool calls and in-app assistant turns already ledger to **`usage_events`** (`source_type = 'mcp_tool' | 'chat_turn'`) alongside agent runs, **`Agent Supervisor`** Tier B runs (`metadata.category = 'supervision'`), and embeddings.
 - **Customer metering.** Define how customers can use AIOrg's metering capabilities for their own usage via segmented metering streams. Account-level product usage (catching silent churn and quiet expansion) belongs here rather than in standalone product-analytics connectors, rolling directly into `Account Updater`, `Account Manager Assistant`, and the `Account Health` and `Upcoming Renewals` reports.

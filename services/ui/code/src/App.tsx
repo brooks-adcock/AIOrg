@@ -7,6 +7,7 @@ import { ChatSidebar, type ChatUiEffects } from '@/components/chat/chat-sidebar'
 import { UsersAccessView } from '@/components/access/users-access-view'
 import { AccountsView } from '@/components/crm/accounts-view'
 import { ReportsView } from '@/components/reports/reports-view'
+import { RedFlagsView } from '@/components/flags/red-flags-view'
 import { ConnectionSecretsView } from '@/components/secrets/connection-secrets-view'
 import { ContextExpandDialog } from '@/components/graph/context-expand-dialog'
 import type { GraphFlowNode } from '@/components/graph/graph-node'
@@ -99,10 +100,14 @@ export default function App() {
 
       for (const key of keys) {
         switch (key) {
+          case 'flags':
+            void queryClient.invalidateQueries({ queryKey: ['flags'] })
+            break
           case 'graph':
           case 'agents':
           case 'contexts':
             void queryClient.invalidateQueries({ queryKey: ['graph'] })
+            void queryClient.invalidateQueries({ queryKey: ['flags'] })
             break
           case 'crm':
             void queryClient.invalidateQueries({ queryKey: ['crm'] })
@@ -226,6 +231,12 @@ export default function App() {
         )
       case 'secrets':
         return <ConnectionSecretsView />
+      case 'flags':
+        return (
+          <RedFlagsView
+            onOpenNode={(node) => openNodeInDrawer(node, { ensureMap: true })}
+          />
+        )
       case 'crm':
         return <AccountsView />
       case 'reports':
@@ -260,6 +271,7 @@ export default function App() {
               if (
                 view === 'map' ||
                 view === 'secrets' ||
+                view === 'flags' ||
                 view === 'crm' ||
                 view === 'reports' ||
                 view === 'access'

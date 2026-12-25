@@ -47,7 +47,7 @@ All `4xx`/`5xx` responses return FastAPI's standard JSON error payload:
 }
 ```
 Common status codes:
-- `400 Bad Request` — Invalid payload, self-loop edge, cycle detected in `agent_dependencies`, violating context write rules (e.g. wiring an agent output to a `guidance` context), or enabling a `python_connector` whose active version has no bound `connection_id`.
+- `400 Bad Request` — Invalid payload, self-loop edge, cycle detected in `agent_dependencies`, violating context write rules (e.g. wiring an agent output to a `guidance` context), enabling a `python_connector` whose active version has no bound `connection_id`, or violating **`Agent Supervisor` platform guardrails** (`NodeValidationError` detail string): deleting the supervisor, minting/reverting its versions, wiring it as an upstream/downstream graph target, or targeting it via another agent's `target_agent_id`.
 - `401 Unauthorized` — Missing/invalid JWT or webhook signature.
 - `402 Payment Required` — Tenant usage allowance exceeded.
 - `403 Forbidden` — Insufficient RBAC permission level (`minimum`/`view`/`edit`/`admin`) or disallowed embed `Origin`.
@@ -72,7 +72,7 @@ Common status codes:
 | | `PATCH /v1/agents/{agent_id}` | `edit` (`admin` for `is_enabled`) | Update shared spine (`name`, `description`, `department`, `is_enabled`) |
 | | `DELETE /v1/agents/{agent_id}` | `admin` | Delete an agent node, detaching any upstream `target_agent_id` edges and cleaning up layout coordinates |
 | | `POST /v1/agents/{agent_id}/coedit` | `edit` | Generate a non-persisted draft (`prompt`, `model`, `allow_internet_access`, `config`) via template or chat instruction |
-| | `POST /v1/agents/{agent_id}/run` | `edit` | Enqueue an immediate manual run for an `llm` agent (`202 Accepted`) |
+| | `POST /v1/agents/{agent_id}/run` | `edit` | Enqueue an immediate manual run for an enabled `llm` agent or `Agent Supervisor` (`specialist.agent_supervisor`) (`202 Accepted`) |
 | | `POST /v1/agents/{agent_id}/stop` | `edit` | Cancel any `pending` or `running` runs on the agent (`200 OK`) |
 | | `GET /v1/agents/{agent_id}/versions` | `view` | List version history (`agent_versions`) for this agent |
 | | `POST /v1/agents/{agent_id}/versions` | `edit` | Mint and activate a new `agent_version` (cloning current inputs/outputs) |
@@ -101,7 +101,7 @@ Common status codes:
 | | `POST /v1/contexts/{context_id}/children` | `edit` | Create or keyed-upsert a child `context` (`properties` + `markdown`) inside a `collection` |
 | **Templates & Models** | `GET /v1/templates` | `view` | List global `node_templates` for the Node Creation Wizard (optional filters: `target_type`, `executor_kind`, `context_node_kind`, `target_connector_type`, `direction`) |
 | | `GET /v1/models` | `view` | List platform-curated LLM models available for `llm` agents |
-| **Red Flags** | `GET /v1/flags` | `view` | List `node_flags` across the tenant (filterable by `addressed`, `agent_id`, `context_id`) |
+| **Red Flags** | `GET /v1/flags` | `view` | List `node_flags` across the tenant (filterable by `addressed`, `agent_id`, `context_id`) plus live `Agent Supervisor` status and supervision usage telemetry |
 | | `POST /v1/flags` | `edit` | Create a new Red Flag on an `agent_id` or `context_id` |
 | | `PATCH /v1/flags/{flag_id}` | `edit` | Mark a flag addressed (`addressed = true`, sets `addressed_by` and `addressed_at`) or reopen it |
 | **Users & Access (RBAC)** | `GET /v1/rbac/me` | Authenticated | Return caller's identity, `is_admin`, group memberships, and swimlane permissions |
@@ -390,7 +390,13 @@ Returns the unified 5-tab drawer payload for an agent, connector, or specialist 
   }
 }
 ```
-*(Note: For `agent-supervisor`, `configure.read_only` is `true` because its System Prompt is platform-managed in Langfuse.)*
+#### `Agent Supervisor` platform singleton (`slug = agent-supervisor`, `handler_ref = specialist.agent_supervisor`)
+`Agent Supervisor` is seeded in the **operations** swimlane with **zero explicit canvas edges** (`source_keys = []` — no `agent_version_sources`, `agent_version_outputs`, or `agent_dependencies` rows). It watches the organization implicitly (see [`agent_runtime.md`](./agent_runtime.md) §4) rather than through graph wiring.
+
+- **`configure.read_only` is `true`** — the System Prompt is platform-managed (Langfuse / code); tenants cannot mint new `agent_versions` or revert configuration.
+- **Non-deletable:** `DELETE /v1/agents/{supervisor_id}` returns `400 Bad Request` with `detail`: `Agent Supervisor is a platform-managed singleton and cannot be deleted` (`NodeValidationError`). MCP `mutate_agent(action="delete")` on the supervisor is gated the same way (SME `terrified` assessment).
+- **Read-only versions:** `POST /v1/agents/{supervisor_id}/versions` and `POST /v1/agents/{supervisor_id}/versions/{version_id}/revert` return `400` with `detail`: `Agent Supervisor configuration is platform-managed and read-only`.
+- **No explicit wiring:** `PUT /v1/agents/{supervisor_id}/connections`, `PUT /v1/contexts/{context_id}/connections` when any listed `input_agent_ids` or `output_agent_ids` is the supervisor, and any agent `outputs[].target_agent_id = supervisor_id` written through `PUT /v1/agents/{agent_id}/connections` / internal `_validate_and_write_agent_wiring`, return `400` with `detail`: `Agent Supervisor watches the entire organization implicitly and cannot be wired to specific nodes`.
 
 #### `PATCH /v1/agents/{agent_id}`
 Updates the agent's shared node spine. Updating `is_enabled` requires `effective_permission == admin`; updating `name`, `description`, or `department` requires `effective_permission >= edit`.
@@ -410,7 +416,9 @@ Returns `400 Bad Request` (`NodeValidationError`) when the caller sets `is_enabl
 **Response `200 OK`:** Returns updated `GET /v1/agents/{agent_id}` payload.
 
 #### `POST /v1/agents/{agent_id}/run`
-Enqueues or refreshes an immediate `pending` `agent_run` on the agent's active `agent_version` with `trigger_reason = 'manual'` and `has_direct_change = true`. Intended for enabled `executor_kind = 'llm'` agents when the caller wants execution without waiting for upstream context commits. Requires `effective_permission >= edit`. Returns `400` when the agent is disabled or not an `llm` executor.
+Enqueues or refreshes an immediate `pending` `agent_run` on the agent's active `agent_version` with `trigger_reason = 'manual'` and `has_direct_change = true`. Supported when the agent is **enabled** and either `executor_kind = 'llm'` **or** the platform **`Agent Supervisor`** (`slug = agent-supervisor` / `handler_ref = specialist.agent_supervisor`). Requires `effective_permission >= edit`. Returns `400` when the agent is disabled, has no `active_version_id`, or is neither an `llm` executor nor the supervisor.
+
+On succeeded supervisor runs, `GET /v1/agents/{supervisor_id}` → `status.recent_runs[].status_message` falls back to the run's stored audit summary (`agent_runs.error_message` on success — the omniscient JSON `summary`) when `change_summary` is empty, so the drawer **Status** tab shows the latest audit outcome instead of `Completed (no output changes)`. `_run_error_message` still returns `null` for `succeeded` runs.
 
 **Response `202 Accepted`:**
 ```json
@@ -435,7 +443,7 @@ Cancels any `pending` or `running` `agent_runs` on the agent by setting `status 
 ```
 
 #### `DELETE /v1/agents/{agent_id}`
-Deletes a custom or starter agent node from the tenant graph. Requires `effective_permission == admin` on the agent.
+Deletes a custom or starter agent node from the tenant graph. Requires `effective_permission == admin` on the agent. Returns `400 Bad Request` (`NodeValidationError`) when `agent_id` is **`Agent Supervisor`** (`detail`: `Agent Supervisor is a platform-managed singleton and cannot be deleted`).
 - If any upstream agent's active version targets `agent_id` in `agent_version_outputs.target_agent_id`, mints a new active `agent_version` on that upstream agent with the edge to `agent_id` removed.
 - Nulls `context_versions.agent_version_id` and `context_versions.run_id` references so historical context commits remain intact.
 - Deletes `graph_node_positions` and `graph_edge_routes` referencing `agent_id`, deletes the `agents` row (cascading its `agent_versions`, `agent_version_sources`, `agent_version_outputs`, `agent_dependencies`, `node_flags`, and `rbac_node_permissions`), and recomputes `agent_dependencies`.
@@ -490,7 +498,7 @@ Lists all `agent_versions` for this agent ordered by `version_num DESC`, marking
 ```
 
 #### `POST /v1/agents/{agent_id}/versions`
-Mints a new immutable `agent_versions` row, copies `agent_version_sources` and `agent_version_outputs` from the previous active version, sets `agents.active_version_id = new_version_id`, and recomputes `agent_dependencies`.
+Mints a new immutable `agent_versions` row, copies `agent_version_sources` and `agent_version_outputs` from the previous active version, sets `agents.active_version_id = new_version_id`, and recomputes `agent_dependencies`. Returns `400 Bad Request` (`NodeValidationError`) for **`Agent Supervisor`** (`detail`: `Agent Supervisor configuration is platform-managed and read-only`).
 ```json
 {
   "model": "claude-sonnet-4-6",
@@ -560,7 +568,7 @@ Returns the complete historical snapshot of a specific `agent_version`, includin
 ```
 
 #### `POST /v1/agents/{agent_id}/versions/{version_id}/revert`
-Rolls the agent back to `version_id` by minting a new `agent_version` (`version_num = max + 1`) that clones `version_id`'s configuration, `agent_version_sources`, and `agent_version_outputs`, activating it as `active_version_id`, and validating `agent_dependencies` acyclicity.
+Rolls the agent back to `version_id` by minting a new `agent_version` (`version_num = max + 1`) that clones `version_id`'s configuration, `agent_version_sources`, and `agent_version_outputs`, activating it as `active_version_id`, and validating `agent_dependencies` acyclicity. Returns `400 Bad Request` (`NodeValidationError`) for **`Agent Supervisor`** (`detail`: `Agent Supervisor configuration is platform-managed and read-only`).
 **Response `201 Created`:**
 ```json
 {
@@ -574,10 +582,11 @@ Rolls the agent back to `version_id` by minting a new `agent_version` (`version_
 #### `GET /v1/agents/{agent_id}/connections` / `PUT /v1/agents/{agent_id}/connections`
 `GET` returns the active version's `inputs` (`agent_version_sources`) and `outputs` (`agent_version_outputs`).
 `PUT` rewires an agent's upstream context inputs and downstream context/agent outputs by **minting and activating a new `agent_version`** (preserving prior versions' wiring history) and validating:
-1. `read_mode` is `'full_doc'` or `'retrieval'`.
-2. `guidance` contexts cannot be in `outputs` (`400 Bad Request`).
-3. `document` contexts cannot have a second distinct writer agent (`409 Conflict`).
-4. `agent_dependencies` remains acyclic (`400 Bad Request` on cycle).
+1. **`Agent Supervisor` guardrail:** Returns `400 Bad Request` (`NodeValidationError`) when `agent_id` is the supervisor, or when any `outputs[].target_agent_id` names the supervisor (`detail`: `Agent Supervisor watches the entire organization implicitly and cannot be wired to specific nodes`).
+2. `read_mode` is `'full_doc'` or `'retrieval'`.
+3. `guidance` contexts cannot be in `outputs` (`400 Bad Request`).
+4. `document` contexts cannot have a second distinct writer agent (`409 Conflict`).
+5. `agent_dependencies` remains acyclic (`400 Bad Request` on cycle).
 
 ```json
 {
@@ -875,7 +884,7 @@ Reverts the context to historical snapshot `version_id` by appending a new head 
 
 #### `GET /v1/contexts/{context_id}/connections` / `PUT /v1/contexts/{context_id}/connections`
 `GET` returns upstream agents that write to this context (`inputs`) and downstream agents that read from this context (`outputs`).
-`PUT` updates which agents write to this context (`inputs`) and which agents read from this context (`outputs`). For every agent whose active wiring changes, mints and activates a new `agent_version` inside the same transaction and validates `guidance` zero-writer (`400`), `document` single-writer (`409`), and DAG acyclicity (`400`).
+`PUT` updates which agents write to this context (`inputs`) and which agents read from this context (`outputs`). For every agent whose active wiring changes, mints and activates a new `agent_version` inside the same transaction and validates `guidance` zero-writer (`400`), `document` single-writer (`409`), and DAG acyclicity (`400`). Returns `400 Bad Request` (`NodeValidationError`) when `input_agent_ids` or `output_agent_ids` includes **`Agent Supervisor`** (`detail`: `Agent Supervisor watches the entire organization implicitly and cannot be wired to specific nodes`).
 ```json
 {
   "input_agent_ids": ["01a25be8-..."],
@@ -1021,7 +1030,68 @@ When `reset` is `true`, clears and re-seeds dogfood data (including reactive sta
 
 #### `GET /v1/flags`
 Query parameters: `addressed` (`true` | `false`, optional), `agent_id` (optional), `context_id` (optional).
-Returns all matching `node_flags` joined with target node `title`, `node_type`, `kind`, and `department`.
+Returns all matching `node_flags` joined with target node `title`, `node_type`, `kind`, and `department`, plus a live **`supervisor`** object for the tenant's `Agent Supervisor` (used by the left-nav **Red Flags** header). When the supervisor is not seeded, `supervisor` is `null`.
+
+**Response `200 OK`:**
+```json
+{
+  "flags": [
+    {
+      "id": "01a25f00-...",
+      "agent_id": null,
+      "context_id": "01a25be8-...",
+      "concern": "[Churn Risk] Acme threatened cancellation on latest prospect call.",
+      "suggested_template_ref": null,
+      "author_type": "agent",
+      "author_id": "agent-supervisor",
+      "addressed": false,
+      "addressed_by": null,
+      "addressed_at": null,
+      "created_at": "2026-12-12T15:00:00Z",
+      "node_title": "Account & Prospect Conversations",
+      "node_type": "context",
+      "kind": "collection",
+      "department": "sales"
+    }
+  ],
+  "supervisor": {
+    "id": "01a25b10-...",
+    "slug": "agent-supervisor",
+    "name": "Agent Supervisor",
+    "description": "Continuously monitors prompts, configurations, runs, calls, meetings, and CRM state across the organization",
+    "department": "operations",
+    "is_enabled": true,
+    "status": "succeeded",
+    "effective_permission": "admin",
+    "open_flag_count": 3,
+    "addressed_flag_count": 1,
+    "latest_run": {
+      "id": "01a25df0-...",
+      "status": "succeeded",
+      "trigger_reason": "manual",
+      "summary": "Audited recent calls, meetings, CRM, and guidance; raised 1 red flag.",
+      "input_tokens": 420,
+      "output_tokens": 110,
+      "cost_usd": "0.002910",
+      "started_at": "2026-12-12T17:00:00Z",
+      "finished_at": "2026-12-12T17:00:12Z",
+      "created_at": "2026-12-12T17:00:00Z"
+    },
+    "usage": {
+      "run_count": 1,
+      "input_tokens": 420,
+      "output_tokens": 110,
+      "total_tokens": 530,
+      "total_cost_usd": "0.002910"
+    }
+  }
+}
+```
+
+- **`supervisor.status`:** Same live derivation as graph card status (`off` when disabled; otherwise `running` when any supervisor run is active, else latest run status mapped like `GET /v1/graph`).
+- **`supervisor.open_flag_count` / `addressed_flag_count`:** Tenant-wide `node_flags` totals (all authors), not supervisor-authored-only.
+- **`supervisor.latest_run.summary`:** Mirrors the succeeded run's audit text (`agent_runs.error_message` on success).
+- **`supervisor.usage`:** Cumulative `usage_events` for the tenant where `agent_id = supervisor_id` **or** `metadata->>'category' = 'supervision'` (supervision LLM metering from Tier B runs).
 
 #### `POST /v1/flags`
 Requires `effective_permission >= edit` on the target node. Exactly one of `agent_id` or `context_id` must be non-null.

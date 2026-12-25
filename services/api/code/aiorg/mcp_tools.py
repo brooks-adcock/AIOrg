@@ -10,7 +10,7 @@ from uuid import UUID
 
 import psycopg
 
-from aiorg import access_tokens, crm, db, nodes, reports, secrets
+from aiorg import access_tokens, crm, db, nodes, reports, secrets, supervisor
 from aiorg.auth import AuthContext
 from aiorg.jsonutil import jsonable
 from aiorg.metering import UsageEvent, usage_meter
@@ -1201,6 +1201,33 @@ def _evaluate_sme_assessment(
             or "llm"
         )
 
+        if action == "delete" and (
+            (agent_brief and supervisor.is_supervisor_agent(agent_brief))
+            or arguments.get("slug") == "agent-supervisor"
+        ):
+            _upgrade_assessment(
+                state,
+                level="terrified",
+                advice=(
+                    "Agent Supervisor is a platform-managed singleton and cannot be deleted."
+                ),
+            )
+
+        if action in ("update_version", "revert", "set_connections") and (
+            (agent_brief and supervisor.is_supervisor_agent(agent_brief))
+            or arguments.get("slug") == "agent-supervisor"
+        ):
+            if action == "set_connections":
+                advice = (
+                    "Agent Supervisor watches the entire organization implicitly "
+                    "and cannot be wired to specific nodes."
+                )
+            else:
+                advice = (
+                    "Agent Supervisor configuration is platform-managed and read-only."
+                )
+            _upgrade_assessment(state, level="terrified", advice=advice)
+
         if action in ("create", "update_version", "set_connections"):
             output_ids = _uuid_list_from_argument(
                 arguments, "output_context_ids", "target_context_ids"
@@ -1573,7 +1600,9 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
             if arguments.get("input_agent_ids") or arguments.get("output_agent_ids"):
                 body.setdefault("input_agent_ids", arguments.get("input_agent_ids") or [])
                 body.setdefault("output_agent_ids", arguments.get("output_agent_ids") or [])
-            return nodes.create_context(conn, auth=auth, body=body)
+            return nodes.create_context(
+                conn, auth=auth, body=body, _skip_sme_flag=True
+            )
 
         context_id = _resolve_mutate_context_id(
             conn, tenant_id=auth.tenant_id, arguments=arguments
@@ -1590,7 +1619,11 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
                 exclude={"action", "context_id", "path", "version_num", "child_key"},
             )
             return nodes.create_context_version(
-                conn, auth=auth, context_id=context_id, body=body
+                conn,
+                auth=auth,
+                context_id=context_id,
+                body=body,
+                _skip_sme_flag=True,
             )
         if action == "upsert_child":
             body = _node_body_from_arguments(
@@ -1602,6 +1635,7 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
                 auth=auth,
                 collection_id=context_id,
                 body=body,
+                _skip_sme_flag=True,
             )
         if action == "revert":
             version_num = arguments.get("version_num")
@@ -1654,12 +1688,42 @@ def _handle_mutate_context(conn, auth: AuthContext, arguments: dict[str, Any]) -
         tool_name="mutate_context",
         arguments=arguments,
     )
-    return _apply_sme_gate(
+    gated = _apply_sme_gate(
         tool_name="mutate_context",
         arguments=arguments,
         assessment_payload=assessment_payload,
         execute=_execute,
     )
+    if gated.get("applied") is True and action in (
+        "create",
+        "commit_version",
+        "upsert_child",
+        "set_connections",
+    ):
+        target_context_id: UUID | None = None
+        if action == "upsert_child":
+            target_context_id = _resolve_mutate_context_id(
+                conn, tenant_id=auth.tenant_id, arguments=arguments
+            )
+        elif action in ("commit_version", "set_connections", "create"):
+            result = gated.get("result") or {}
+            raw_ctx = result.get("context_id") or result.get("id")
+            if raw_ctx:
+                target_context_id = UUID(str(raw_ctx))
+            elif action != "create":
+                target_context_id = _resolve_mutate_context_id(
+                    conn, tenant_id=auth.tenant_id, arguments=arguments
+                )
+        if target_context_id is not None:
+            supervisor.record_sme_assessment_flag(
+                conn,
+                tenant_id=auth.tenant_id,
+                context_id=target_context_id,
+                assessment=gated["assessment"],
+                advice=gated["advice"],
+                matched_templates=gated.get("matched_templates"),
+            )
+    return gated
 
 
 def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1710,7 +1774,9 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
                 body["inputs"] = inputs
             if outputs:
                 body["outputs"] = outputs
-            return nodes.create_agent(conn, auth=auth, body=body)
+            return nodes.create_agent(
+                conn, auth=auth, body=body, _skip_sme_flag=True
+            )
 
         agent_id = _resolve_mutate_agent_id(conn, tenant_id=auth.tenant_id, arguments=arguments)
         if action == "patch":
@@ -1749,7 +1815,11 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
                 },
             )
             return nodes.create_agent_version(
-                conn, auth=auth, agent_id=agent_id, body=body
+                conn,
+                auth=auth,
+                agent_id=agent_id,
+                body=body,
+                _skip_sme_flag=True,
             )
         if action == "set_connections":
             inputs, outputs = _build_agent_wiring(
@@ -1761,6 +1831,7 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
                 agent_id=agent_id,
                 inputs=inputs,
                 outputs=outputs,
+                _skip_sme_flag=True,
             )
         if action == "run":
             return nodes.trigger_agent_run(conn, auth=auth, agent_id=agent_id)
@@ -1809,12 +1880,37 @@ def _handle_mutate_agent(conn, auth: AuthContext, arguments: dict[str, Any]) -> 
         tool_name="mutate_agent",
         arguments=arguments,
     )
-    return _apply_sme_gate(
+    resolved_agent_id: UUID | None = None
+    if action != "create":
+        resolved_agent_id = _resolve_mutate_agent_id(
+            conn, tenant_id=auth.tenant_id, arguments=arguments
+        )
+    gated = _apply_sme_gate(
         tool_name="mutate_agent",
         arguments=arguments,
         assessment_payload=assessment_payload,
         execute=_execute,
     )
+    if gated.get("applied") is True and action in (
+        "create",
+        "update_version",
+        "set_connections",
+    ):
+        result = gated.get("result") or {}
+        raw_agent = result.get("agent_id") or result.get("id")
+        target_agent_id = (
+            UUID(str(raw_agent)) if raw_agent else resolved_agent_id
+        )
+        if target_agent_id is not None:
+            supervisor.record_sme_assessment_flag(
+                conn,
+                tenant_id=auth.tenant_id,
+                agent_id=target_agent_id,
+                assessment=gated["assessment"],
+                advice=gated["advice"],
+                matched_templates=gated.get("matched_templates"),
+            )
+    return gated
 
 
 def _patch_crm_contact(

@@ -30,9 +30,9 @@ How AIOrg executes agent nodes through a polymorphic **`LlmProvider`** layer, tr
 
 - **Model `max_tokens` Resolution:** When `LlmRequest.max_tokens` is omitted, `AnthropicProvider` interrogates and caches per-model `max_tokens` from Anthropic `GET /v1/models`, while `GeminiProvider` and `BedrockConverseProvider` rely on provider/model defaults.
 - **Immediate Usage Metering:** Token counts and cost (`usage_events`, including `unit_cost_usd`) are persisted immediately after `LlmProvider.invoke()` returns—before structured output parsing or downstream commits—so even failed parses accurately meter real spend.
-- **Retries & Diagnostics:** Transient/LLM errors retry up to `MAX_RUN_ATTEMPTS = 3` (re-enqueuing the run as `pending` with backoff when no newer pending run exists). `GET /v1/agents/{agent_id}` exposes `attempt_count`, human-readable `status_message` (running activity, completion summary, or stop reason), and `error_message` for the drawer's `Status` tab.
+- **Retries & Diagnostics:** Transient/LLM errors retry up to `MAX_RUN_ATTEMPTS = 3` (re-enqueuing the run as `pending` with backoff when no newer pending run exists). `GET /v1/agents/{agent_id}` exposes `attempt_count`, human-readable `status_message` (running activity, completion summary, or stop reason), and `error_message` for the drawer's `Status` tab. For **`Agent Supervisor`** succeeded runs with no DAG output `change_summary`, `status_message` falls back to the audit summary stored on `agent_runs.error_message` (see [`api_contract.md`](./api_contract.md) §3.2).
 - **Manual Run, Stop & Disable Cancellation:**
-  - `POST /v1/agents/{agent_id}/run` (requires `edit`) enqueues an immediate `pending` run (`trigger_reason = 'manual'`).
+  - `POST /v1/agents/{agent_id}/run` (requires `edit`) enqueues an immediate `pending` run (`trigger_reason = 'manual'`) for enabled `llm` agents and for **`Agent Supervisor`** (`specialist.agent_supervisor`).
   - `POST /v1/agents/{agent_id}/stop` (requires `edit`) cancels any `pending` or `running` runs on the agent (`status = 'skipped_noop'`, `error_message = 'Stopped by user'`).
   - Disabling an agent (`PATCH /v1/agents/{agent_id}` with `is_enabled: false`, or `scripts/turn_on_some.py`) likewise cancels its `pending`/`running` runs (`Stopped (node disabled)`).
   - Cooperative cancellation checks in `executor.py` before and after `LlmProvider.invoke()` ensure stopped or disabled runs never commit downstream outputs.
@@ -73,3 +73,79 @@ The node drawer's **`Status` tab** visualizes the bucket in real time:
 - **Active Nodelets:** Count and live list of running nodelets (including which collection item or session each nodelet is currently processing, elapsed time, and Langfuse trace link when applicable).
 - **Queue / Wave State:** Pending items waiting for an available nodelet slot, or upstream wave blockers (`blocked_upstream`).
 - **Recent History:** Recent completed runs with token/duration rollups and commit links.
+
+---
+
+## 4. `Agent Supervisor` — Two-Tier Hybrid Supervision (`services/api/code/aiorg/supervisor.py`)
+
+The platform **`Agent Supervisor`** (`slug = agent-supervisor`, `handler_ref = specialist.agent_supervisor`) is a non-deletable operations specialist with **zero explicit graph edges**. It raises and resolves tenant-wide **Red Flags** (`node_flags` with `author_type = agent`, `author_id = agent-supervisor`) through a **Two-Tier Hybrid** design: synchronous **Tier A** hooks that spend **no LLM tokens**, and **Tier B** omniscient worker runs that invoke `LlmProvider` and meter supervision spend in `usage_events`.
+
+### A. Tier A — synchronous 0-token hooks (commit + run health)
+
+Tier A runs inside the same Postgres transaction semantics as the triggering mutation or terminal run state transition. Helpers live in `supervisor.py` and are wired from `nodes.py` (REST drawer commits), `mcp_tools.py` (chat/MCP `force` commits, with `_skip_sme_flag` to avoid double evaluation), and `executor.py` (terminal `agent_run` statuses).
+
+| Hook | Entry point | Behavior |
+|---|---|---|
+| **SME assessment flags on commit** | `record_sme_assessment_flag` (REST via `evaluate_and_record_sme_flag`; MCP via `record_sme_assessment_flag` after `_apply_sme_gate`) | When SME assessment is `worried` or `terrified`, upserts a deduplicated open flag on the mutated `agent_id` or `context_id` with concern `[SME {LEVEL}] {advice}` and optional `suggested_template_ref` from `matched_templates[0].template_ref`. When assessment is `solid`, `good`, or `neutral`, auto-addresses open supervisor flags on that node with concern prefix `[SME `. |
+| **Runtime health flags** | `record_run_health_flag` (includes **auto-address on success** when `status = succeeded`) | On permanent `failed`, upserts `[Runtime] Agent run failed after maximum attempts: …` on the agent. On `blocked_upstream`, upserts `[Runtime] Agent run is blocked by a failed upstream dependency.` (including agents transitioned in `executor._block_downstream_pending`). On `succeeded`, auto-addresses open `[Runtime]` supervisor flags on that agent (runtime recovery). Ignores the supervisor's own runs. |
+
+REST drawer commits after SME evaluation call **`evaluate_and_record_sme_flag`** → **`record_sme_assessment_flag`** (Tier A SME-on-commit). MCP/chat forced commits call **`record_sme_assessment_flag`** once after `_apply_sme_gate` with `_skip_sme_flag` on delegated `nodes.*` handlers to prevent double recording.
+
+Deduplication uses `upsert_supervisor_flag` / `auto_address_supervisor_flags`: at most one open supervisor-authored flag per target node per concern family (`lower(concern)` match or shared `prefix_tag` such as `[SME ` / `[Runtime]`).
+
+### B. Tier B — wave-settled reactive enqueue + specialist execution
+
+Tier B enqueues a coalesced `pending` `agent_runs` row for `agent-supervisor` (`trigger_reason = commit`, `has_direct_change = true`, `run_after = now() + debounce_seconds`) when watched organization state changes and the tenant's downstream **LLM wave is idle**.
+
+| Trigger | Function | When it fires |
+|---|---|---|
+| **Commit while idle** | `enqueue_supervisor_for_commit_if_idle` (end of `commit._mark_wave`) | The committed context (or its parent collection) is **watched** (see §4.D), `has_downstream_wave` is `false`, and there are **no** `pending`/`running` **non-supervisor** `agent_runs`. Requires supervisor `is_enabled = true` and `trigger_mode = reactive`. |
+| **Wave settled** | `enqueue_supervisor_if_wave_settled` (end of `executor.execute_agent_run` after a **non-supervisor** run finishes `succeeded` / `skipped_noop` / `failed`) | **No** `pending` or `running` `agent_runs` remain for the tenant, supervisor is enabled/reactive, and at least one `context_versions` row on a watched context (or child under a watched collection / any `node_kind = guidance`) was created **after** the watermark `coalesce(last_supervisor_run.started_at, -infinity)` (only non-`skipped_noop` supervisor runs advance the watermark). |
+| **Manual** | `POST /v1/agents/{supervisor_id}/run` | Immediate `pending` run with `trigger_reason = manual` regardless of wave state. |
+
+**Dispatch:** In `executor.py`, when the claimed run's agent is the supervisor (`executor_kind != llm` but `handler_ref = specialist.agent_supervisor`), execution bypasses LLM nodelets and calls `supervisor.execute_supervisor_run`, which:
+
+1. Builds a compact omniscient tenant snapshot (graph nodes, watched context heads, CRM projections, open `node_flags`).
+2. Invokes `LlmProvider.invoke` with `SUPERVISOR_SYSTEM_PROMPT` and structured output schema **`SUPERVISOR_OUTPUT_SCHEMA`**:
+   ```json
+   {
+     "summary": "string",
+     "raise_flags": [
+       {
+         "target_type": "agent|context",
+         "target_key": "<slug, path, UUID, or title>",
+         "concern": "string",
+         "suggested_template_ref": "string|null"
+       }
+     ],
+     "resolve_flag_ids": ["<uuid>"]
+   }
+   ```
+3. **Meters immediately** after `invoke()` via `usage_meter.record` → `usage_events` with `source_type = agent_run`, `source_id = run_id`, `agent_id = supervisor_id`, `agent_version_id` set, and `metadata = {"category": "supervision", "agent_slug": "agent-supervisor"}` for both input and output token rows.
+4. Upserts flags from `raise_flags` (resolving `target_key` to canvas-visible `agent_id` / `context_id`) and addresses UUIDs in `resolve_flag_ids`.
+5. Marks the run `succeeded` with audit `summary` on `agent_runs.error_message` (surfaced in UI `status_message` per §1.B).
+
+`LocalDeterministicProvider` (`LLM_BACKEND=local_deterministic`) recognizes supervisor invocations (`metadata.agent_slug` or `raise_flags` in `output_schema`) and returns deterministic churn/off-script/drift flags for tests without network I/O.
+
+After every Tier B terminal transition, `enqueue_supervisor_if_wave_settled` may enqueue a **follow-on** supervisor run if new watched commits landed during the wave.
+
+### C. Supervisor status telemetry (`get_supervisor_status_summary`)
+
+`GET /v1/flags` includes `supervisor` assembled by `get_supervisor_status_summary` (live `status`, flag counts, `latest_run`, cumulative `usage`). Supervision billing rollups query `usage_events` where `agent_id = supervisor_id` **or** `metadata.category = supervision`. See [`api_contract.md`](./api_contract.md) §3.4.
+
+### D. Watched context paths (`WATCHED_CONTEXT_PATHS` + guidance)
+
+Reactive Tier B enqueue treats a commit as watched when the context's `path` is in `WATCHED_CONTEXT_PATHS`, the context has `node_kind = guidance`, or (for collection children) the parent context matches either rule.
+
+Canonical watched **`path`** values:
+
+| Department / domain | `path` |
+|---|---|
+| Raw conversations & issues | `raw/prospect-calls`, `raw/customer-issues`, `raw/meeting-transcripts` |
+| Call notes | `cx/call-notes`, `product/call-notes`, `sales/call-notes` |
+| CRM | `crm/accounts`, `crm/opportunities`, `crm/contacts` |
+| Product & engineering | `product/prds`, `engineering/stories`, `engineering/bugs` |
+| Sales enablement & motions | `sales/sdr-enablement`, `sales/ae-enablement`, `sales/closed-won-handoffs`, `sales/account-actions` |
+| Guidance (any path) | all contexts with `node_kind = guidance` (e.g. Product Strategy, Pricing & Packaging, Architecture Standards) |
+
+The supervisor does **not** rely on `agent_version_sources` / `agent_version_outputs` to these nodes; seed and guardrails keep `Agent Supervisor` at **zero explicit edges** on the operational map.

@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
 
-export type AppView = 'map' | 'secrets' | 'crm' | 'reports' | 'access'
+export type AppView = 'map' | 'secrets' | 'flags' | 'crm' | 'reports' | 'access'
 
 interface NavItem {
   icon: LucideIcon
@@ -34,7 +34,7 @@ const NAV: NavEntry[] = [
     view: 'secrets',
     gate: 'secrets',
   },
-  { icon: FlagIcon, label: 'Red Flags' },
+  { icon: FlagIcon, label: 'Red Flags', view: 'flags' },
   { icon: Building2Icon, label: 'Accounts & Prospects', view: 'crm' },
   { icon: BarChart3Icon, label: 'Reports', view: 'reports' },
   { divider: true },
@@ -45,6 +45,7 @@ const NAV: NavEntry[] = [
 const SUBTITLE: Record<AppView, string> = {
   map: 'Default org graph',
   secrets: 'Connection Secrets',
+  flags: 'Red Flags',
   crm: 'Accounts & Prospects',
   reports: 'Reports',
   access: 'Users & Access',

@@ -286,7 +286,9 @@ def _check_run_still_active(
     return (True, None)
 
 
-def _block_downstream_pending(conn, *, tenant_id: UUID, agent_id: UUID, run_id: UUID) -> None:
+def _block_downstream_pending(
+    conn, *, tenant_id: UUID, agent_id: UUID, run_id: UUID
+) -> list[UUID]:
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -307,9 +309,11 @@ def _block_downstream_pending(conn, *, tenant_id: UUID, agent_id: UUID, run_id: 
             where r.tenant_id = %s
               and r.status = 'pending'
               and r.agent_id in (select agent_id from descendants)
+            returning r.agent_id
             """,
             (tenant_id, agent_id, tenant_id, run_id, tenant_id),
         )
+        return [row["agent_id"] for row in cur.fetchall()]
 
 
 def _load_version_blob(
@@ -447,6 +451,13 @@ def execute_agent_run(
     if not run.get("has_direct_change"):
         with db.connect(tenant_id=tenant_id) as conn:
             _mark_skipped_noop(conn, run_id)
+            from aiorg import supervisor
+
+            supervisor.enqueue_supervisor_if_wave_settled(
+                conn,
+                tenant_id=tenant_id,
+                finished_agent_id=agent_id,
+            )
         return {
             "status": "skipped_noop",
             "run_id": str(run_id),
@@ -465,6 +476,7 @@ def execute_agent_run(
         agent_version: dict[str, Any] = {}
         existing_children_by_parent: dict[str, list[dict[str, Any]]] = {}
 
+        is_supervisor_dispatch = False
         with db.connect(tenant_id=tenant_id) as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -493,13 +505,31 @@ def execute_agent_run(
                     raise ValueError(f"agent_version not found: {agent_version_id}")
 
             if agent_version.get("executor_kind") != "llm":
-                _mark_skipped_noop(conn, run_id)
-                return {
-                    "status": "skipped_noop",
-                    "run_id": str(run_id),
-                    "committed_version_ids": [],
-                }
+                from aiorg import supervisor
 
+                if supervisor.is_supervisor_agent(
+                    agent
+                ) or supervisor.is_supervisor_agent(agent_version):
+                    is_supervisor_dispatch = True
+                else:
+                    _mark_skipped_noop(conn, run_id)
+                    supervisor.enqueue_supervisor_if_wave_settled(
+                        conn,
+                        tenant_id=tenant_id,
+                        finished_agent_id=agent_id,
+                    )
+                    return {
+                        "status": "skipped_noop",
+                        "run_id": str(run_id),
+                        "committed_version_ids": [],
+                    }
+
+        if is_supervisor_dispatch:
+            from aiorg import supervisor
+
+            return supervisor.execute_supervisor_run(run, provider=provider)
+
+        with db.connect(tenant_id=tenant_id) as conn:
             active, stop_reason = _check_run_still_active(
                 conn,
                 tenant_id=tenant_id,
@@ -1062,6 +1092,19 @@ def execute_agent_run(
                         run_id,
                     ),
                 )
+            from aiorg import supervisor
+
+            supervisor.record_run_health_flag(
+                conn,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                status="succeeded",
+            )
+            supervisor.enqueue_supervisor_if_wave_settled(
+                conn,
+                tenant_id=tenant_id,
+                finished_agent_id=agent_id,
+            )
 
         return {
             "status": "succeeded",
@@ -1143,13 +1186,35 @@ def execute_agent_run(
                             """,
                             (human_error[:2000], run_id),
                         )
+                        blocked_ids: list[UUID] = []
                         if not has_other_pending:
-                            _block_downstream_pending(
+                            blocked_ids = _block_downstream_pending(
                                 conn,
                                 tenant_id=tenant_id,
                                 agent_id=agent_id,
                                 run_id=run_id,
                             )
+                        from aiorg import supervisor
+
+                        supervisor.record_run_health_flag(
+                            conn,
+                            tenant_id=tenant_id,
+                            agent_id=agent_id,
+                            status="failed",
+                            error_message=human_error,
+                        )
+                        for blocked_id in blocked_ids:
+                            supervisor.record_run_health_flag(
+                                conn,
+                                tenant_id=tenant_id,
+                                agent_id=blocked_id,
+                                status="blocked_upstream",
+                            )
+                        supervisor.enqueue_supervisor_if_wave_settled(
+                            conn,
+                            tenant_id=tenant_id,
+                            finished_agent_id=agent_id,
+                        )
         except Exception:
             log.exception("failed to mark run %s failure state", run_id)
         if retrying:
