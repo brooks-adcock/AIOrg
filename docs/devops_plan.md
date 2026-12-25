@@ -21,10 +21,17 @@ Settled SOC 2 choices (user, 2026-12-24):
 
 Settled tenant deletion (user, 2026-12-24): first-class private API. Flag a tenant for deletion (`purge_scheduled_at` default +30 days), then purge on schedule or immediately with an explicit override. Details in section 9.5.
 
+Settled DSAR readiness (user, 2026-12-24): individual user and CRM contact deletion and export will be a first-class API feature, designed later, alongside the tenant deletion/purge private API. Details in section 9.6.
+
 Settled remaining policy (user, 2026-12-24):
 - GitHub OIDC on `main` assumes `aiorg-provisioner` (`cdk deploy`) and `aiorg-deployer`. `aiorg-provisioning-supervisor` stays human-only.
 - Alerts: SNS email on `aiorg-prod-alerts`. No Slack on day one. Monthly `Project=aiorg` AWS Budget is $50, with alerts at 50%, 80%, and 100%.
 - Aurora PITR retention is 7 days. Approved subprocessors: Langfuse Cloud, Tavus, and Auth0.
+
+Settled $0 day-0 certification notes (user, 2026-12-24). HIPAA is out of scope. These are plan notes, not certificates. All of them live in section 13.
+- ISO/IEC 27001: application security audit log; GitHub `main` branch protection and Dependabot; Aurora PITR restore drills; ISMS scope, asset inventory, risk register, and vendor DPA records.
+- ISO/IEC 42001: Langfuse prompt/model versioning, trace-to-prompt linking, and Datasets/Evals once wired in `llm.py`, plus Postgres `agent_versions`.
+- GDPR / CCPA / ISO 27701: first-class individual user/contact deletion and export API (design later); pinned `LANGFUSE_HOST` US region; Langfuse trace retention; 7-day Aurora PITR expiry window.
 
 Architectural and policy decisions are settled. The only remaining inputs are external config and credentials in section 11.
 
@@ -211,10 +218,11 @@ CDK today: blob bucket, one UI bucket + CloudFront (no custom domain, 403/404→
 1. Fill non-secret prod config: `AWS_ACCOUNT_ID=371544405947`, `PUBLIC_API_BASE_URL=https://api.aiorg.ceptionlabs.ai`, CORS origins for the two SPA hosts.
 2. Bootstrap AIOrg IAM roles and OIDC trust. Leave `ceptionlabs-*` roles unchanged. Bootstrap CDK in the account if it is not already. Verify account CloudTrail; enable one multi-region trail if missing.
 3. Extend CDK to the topology in section 1.
-4. App: Mangum, Data API DB path, SQS worker + nodelet fan-out, Auth0 JWKS, prod CORS, Postgres-backed `/v1/embed` limiter, private tenant flag/restore/purge API, schema migrate via one-shot Data API Lambda.
-5. Complete `deploy.sh`; add verify; add PR checks and main-branch OIDC deploy (section 7).
-6. Add CloudWatch alarms, SNS email alerts, the $50 `Project=aiorg` budget, 7-day Aurora PITR, backups, and the verify audit (sections 8–9).
+4. App: Mangum, Data API DB path, SQS worker + nodelet fan-out, Auth0 JWKS, prod CORS, Postgres-backed `/v1/embed` limiter, private tenant flag/restore/purge API, schema migrate via one-shot Data API Lambda. Individual user/contact deletion and export API is a later design (section 9.6).
+5. Complete `deploy.sh`; add verify; add PR checks, Dependabot, `main` branch protection, and main-branch OIDC deploy (section 7).
+6. Add CloudWatch alarms, SNS email alerts, the $50 `Project=aiorg` budget, 7-day Aurora PITR, backups, the application security audit log, and the verify audit (sections 8–9 and 13).
 7. Enable Bedrock model access; smoke the three AIOrg hosts, one Bedrock run, idle queue at zero.
+8. Write the ISMS scope, asset inventory, risk register, and vendor DPA records. Run the first Aurora PITR restore drill and record it (section 13).
 
 This branch only iterates the plan. Implementation happens later, on another branch. A live authenticated prod cut still needs the Auth0 tenant values, Dashlane refs, and SNS alert email in section 11.
 
@@ -222,7 +230,7 @@ This branch only iterates the plan. Implementation happens later, on another bra
 
 ## 6. How to read the rest of this plan
 
-CI/CD and release flow: section 7. Monitoring, observability, and alerting: section 8. Security, backups, and disaster recovery: section 9. SOC 2 readiness: section 10. External prerequisites: section 11. Doc mismatches: section 12.
+CI/CD and release flow: section 7. Monitoring, observability, and alerting: section 8. Security, backups, and disaster recovery: section 9. SOC 2 readiness: section 10. External prerequisites: section 11. Doc mismatches: section 12. Day-0 certification notes (ISO 27001, ISO 42001, GDPR/CCPA/ISO 27701): section 13.
 
 ---
 
@@ -272,7 +280,12 @@ Jobs:
 5. **Workflow lint:** every `uses:` is a 40-character SHA; no `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
 6. **Supply chain:** `pip-audit` on API/worker/CDK requirements, `npm audit --omit=dev` (or equivalent) on UI and website lockfiles, secret scanning on the diff. Fail on high/critical findings unless a committed exception exists.
 
-Required before merge: UI lint+build, website build, API tests, `cdk synth`, supply-chain scans. Playwright stays off the required gate until a CI stack is cheap and stable. Branch protection on `main`: required status checks, no force-push, no direct push that skips the PR.
+Required before merge: UI lint+build, website build, API tests, `cdk synth`, supply-chain scans. Playwright stays off the required gate until a CI stack is cheap and stable.
+
+Settled GitHub controls (section 13):
+- Branch protection on `main`: required status checks, no force-push, no direct push that skips the PR.
+- Dependabot version updates for pip (`services/api`, `devops/prod/cdk`) and npm (`services/ui`, `services/website`).
+- Dependabot is free. Do not add a paid scanner.
 
 A PR never changes production.
 
@@ -450,6 +463,7 @@ Neither AIOrg nor Ception Labs currently defines CloudWatch alarms, SNS, AWS Bud
 
 - API, Worker, dispatcher, and migrate Lambdas emit JSON logs to CloudWatch Logs: `request_id`, `tenant_id`, `agent_id`, `agent_run_id`, `nodelet_id`, `langfuse_trace_id`, duration, error class. No secret values, no raw JWTs, no connector credentials.
 - Log retention (settled): 90 days for CloudWatch Lambda logs and API Gateway access logs. 90 days for CloudFront access logs in `aiorg-logs-prod-371544405947`. 365 days for CloudTrail and other security audit logs.
+- Application security audit log (settled, section 13): a dedicated CloudWatch log group `aiorg-prod-security-audit` with 365-day retention. Events: auth failures, RBAC changes, secret CRUD, tenant-admin actions, and the section 9.5 tenant purge event. Fields: timestamp, `tenant_id`, actor id, action, resource id, outcome, `request_id`. No secret values, no raw JWTs, no connector credentials, no prompt text.
 - API Gateway HTTP API access logs on.
 - CloudWatch metrics (default AWS metrics plus custom where needed): Lambda errors, throttles, duration, concurrent executions; SQS visible messages, age of oldest message, DLQ depth; API Gateway 4xx/5xx, latency; Aurora `ServerlessDatabaseCapacity`, CPU, connections, Data API; CloudFront 5xx; Bedrock invocation errors if the metric is available in-account.
 
@@ -518,6 +532,8 @@ RPO: Aurora PITR, typically minutes. SPA: last successful deploy plus S3 version
 
 RTO: redeploy previous SHA + Lambda previous version for app faults. Aurora restore to a new cluster, then point Data API ARNs, for data loss. DNS TTLs are Alias records.
 
+Settled restore drill (section 13): quarterly, and after any restore-path change, restore Aurora PITR to a throwaway cluster, verify Data API read of a known row, record timestamp/operator/result, then delete the throwaway cluster. Do not point production Data API ARNs at the drill cluster. The drill uses existing PITR. Temporary restore-cluster cost only; no standing extra infra.
+
 ### 9.2 Secret rotation
 
 - No secret values in git, images, or GitHub.
@@ -579,6 +595,18 @@ Idempotent. Safe to retry. Order:
 
 Deleted tenant rows remain in Aurora PITR until the 7-day backup window expires.
 
+### 9.6 Individual user and contact deletion/export (DSAR)
+
+Individual user and CRM contact deletion and export is a first-class API feature, alongside the section 9.5 tenant deletion/purge private API. Design it later. This branch does not specify routes, payloads, or authz.
+
+Day-0 intent, not a design:
+
+- Cover Auth0/`rbac_group_members` users and `crm_contacts` (email, phone, and related context).
+- Export returns that person's data. Deletion removes or irreversibly de-identifies structured rows for that person, then requests vendor deletion where the API allows it.
+- Unstructured shared artifacts, such as call transcripts and context documents, may name other people. Individual deletion may require an LLM scan of those artifacts and replacement of the target user's name and identifiers with `REDACTED`. Do not delete the entire shared transcript or context artifact for one person's request.
+- Tenant purge remains the whole-tenant path. Individual DSAR does not replace it.
+- Write a PII-free 365-day security audit event for each completed export or deletion.
+
 ---
 
 ## 10. SOC 2 readiness and controls
@@ -609,7 +637,7 @@ The settled SOC 2 and tenant-deletion choices above are architecture only. They 
 
 **1. Audit trail implementation (CC6 / CC7)**
 
-- Application audit: keep auth failures, secret CRUD, RBAC changes, and tenant-admin actions in structured logs with `tenant_id` and actor id. No secret values.
+- Application security audit log is settled in section 13: auth failures, secret CRUD, RBAC changes, and tenant-admin actions, with `tenant_id` and actor id, 365-day retention, no secret values. Implementation has not started.
 - Bootstrap must record whether the account trail already existed.
 
 **2. Public endpoint implementation (CC6 / A1)**
@@ -623,8 +651,7 @@ Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/
 **3. CI supply chain and vulnerability scanning (CC7 / CC8)**
 
 - PR checks include `pip-audit`, `npm audit`, and secret scanning (section 7.2).
-- Enable GitHub Dependabot (or equivalent) for pip and npm.
-- Branch protection on `main`: required checks, no force-push.
+- Dependabot for pip and npm, and `main` branch protection, are settled in section 13. Implementation has not started.
 
 **4. Data and LLM privacy / retention (Confidentiality)**
 
@@ -632,11 +659,13 @@ Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/
 - Approved subprocessors: Langfuse Cloud, Tavus, and Auth0. Tenant prompts and context leave AWS when those products are called. Document that in the vendor list.
 - Gemini stays off in prod until Bedrock IDs exist; local `direct` Gemini is not a prod processor.
 - Implement the section 9.5 private flag/restore/purge API, schema fields, EventBridge sweep, and 365-day PII-free audit event.
+- Individual user/contact deletion and export is a first-class API, designed later (section 9.6).
 - Default retention: keep tenant data until an operator flags the tenant for deletion. Purge then runs at `purge_scheduled_at` (default +30 days) or immediately with override.
+- GDPR/ISO 27701 day-0 notes (pinned Langfuse US host, trace retention, 7-day Aurora PITR expiry) are in section 13.
 
 ### 10.3 Honest status
 
-The plan is **not** “SOC 2 done.” IAM, encryption, tenant RLS, backups, change management, CloudTrail bootstrap, log retention, public-route throttling, tenant flag/purge, and the Langfuse Cloud / Tavus / Auth0 subprocessor set are settled on paper. Supply-chain scans and branch protection still need implementation. Implementation has not started.
+The plan is **not** “SOC 2 done.” IAM, encryption, tenant RLS, backups, change management, CloudTrail bootstrap, log retention, public-route throttling, tenant flag/purge, the Langfuse Cloud / Tavus / Auth0 subprocessor set, and the day-0 certification notes in section 13 are settled on paper. Individual DSAR API design is later. Implementation has not started.
 
 ---
 
@@ -652,7 +681,7 @@ All architectural and policy decisions in this plan are settled. This branch doe
 
 | Item | Default |
 |---|---|
-| Langfuse host | Langfuse Cloud. Traces when keys exist. |
+| Langfuse host | Pin `LANGFUSE_HOST=https://us.cloud.langfuse.com` (US, AWS `us-west-2`). Do not leave the host empty. Traces when keys exist. |
 | First production tenant slug | `dogfood` |
 | Schema migrate | One-shot Data API migrate Lambda, expand-only, gated before `:live` shift and SPA publish |
 | Lambda invoke target | Alias `:live`, never `$LATEST` |
@@ -682,10 +711,18 @@ All architectural and policy decisions in this plan are settled. This branch doe
 | Public route throttle | API Gateway route throttling + Postgres-backed `/v1/embed` limits; no AWS WAF |
 | Tenant deletion | Private API: flag (`purge_scheduled_at` default +30 days, restore allowed), then scheduled purge or immediate override |
 | Tenant purge audit | PII-free event in the 365-day security audit log |
+| Individual DSAR | First-class user/contact deletion and export API, designed later (section 9.6) |
 | Alert routing | SNS `aiorg-prod-alerts` email only; Slack not on day one |
 | Monthly budget | $50 `Project=aiorg`; alerts at 50/80/100% |
 | Aurora PITR | 7 days |
 | Subprocessors | Langfuse Cloud, Tavus, Auth0 |
+| Security audit log | CloudWatch `aiorg-prod-security-audit`, 365 days: auth failures, RBAC changes, secret CRUD, tenant-admin actions |
+| GitHub `main` | Branch protection: required checks, no force-push, PR required. Dependabot for pip and npm |
+| Aurora PITR drill | Quarterly throwaway restore; record result; delete the drill cluster |
+| ISMS records | Scope, asset inventory, risk register, vendor DPA list. Docs only |
+| Langfuse US region | `https://us.cloud.langfuse.com` |
+| Langfuse trace retention | Record the Cloud plan window in the vendor DPA record. Hobby is 30-day data access. |
+| Aurora PITR expiry | Deleted rows remain restorable for 7 days, then expire |
 
 ---
 
@@ -699,3 +736,84 @@ All architectural and policy decisions in this plan are settled. This branch doe
 - Current UI CloudFront maps 403/404 to `index.html`; this topology uses extensionless SPA rewrite and real asset 404s.
 - HTTP routes are already `/v1/...`, but `/embed` is unversioned, there is no CI guard for additive-only `/v1` or required `/v2` on breaks, and there is no SQS envelope/`schema_version` yet.
 - `docs/architecture/data_architecture.md` still describes tenant offboarding as a one-shot delete of the `tenants` row and S3 prefix. This plan replaces that with the section 9.5 flag/restore/purge API.
+- `docs/architecture/` has no ISMS scope, asset inventory, risk register, vendor DPA records, application security audit log, Dependabot, PITR restore-drill procedure, individual DSAR API, or ISO 42001 / GDPR notes. Section 13 is the plan for those day-0 certification notes. Architecture docs are not edited on this branch.
+- Prod `.env` leaves `LANGFUSE_HOST` empty. This plan pins it to `https://us.cloud.langfuse.com`.
+
+---
+
+## 13. Day-0 certification notes
+
+This section holds the $0 day-0 notes for ISO/IEC 27001, ISO/IEC 42001, and GDPR / CCPA / ISO 27701. None of these is a certificate. ISO certificates still need an operating management system and an accredited audit. HIPAA is out of scope. No WAF, paid SIEM, or paid scanner.
+
+These notes reuse the existing AWS, GitHub, Langfuse Cloud, Postgres, and docs stack. Implementation has not started.
+
+### 13.1 ISO/IEC 27001
+
+Application security audit log, GitHub `main` protection, Dependabot, PITR restore drills, and ISMS records. Subsections 13.1.1–13.1.4.
+
+#### 13.1.1 Application security audit log
+
+CloudWatch log group `aiorg-prod-security-audit`, retention 365 days.
+
+Write one structured event for each of:
+
+- Auth failure: invalid/expired JWT, wrong `org_id`, prod `dev_bypass` attempt, embed origin or key failure.
+- RBAC change: group create/rename, membership change, swimlane or node permission change, tenant-admin flag change.
+- Secret CRUD: create, rotate, delete. Record secret id and name only.
+- Tenant-admin action: user invite/deactivate, SSO setting change, tenant flag/restore, and the section 9.5 purge completion event.
+
+Each event carries timestamp, `tenant_id` when known, actor id, action, resource id, outcome, and `request_id`. Do not write secret values, raw JWTs, connector credentials, prompt text, or transcript text.
+
+Ordinary request logs stay on the 90-day Lambda/API log groups in section 8.1.
+
+#### 13.1.2 GitHub `main` protection and Dependabot
+
+- Protect `main`: require the section 7.2 checks, require a pull request, block force-push, block deletion.
+- Add `.github/dependabot.yml` for pip and npm on the paths in section 7.2.
+- Keep SHA-pinned Actions and the `pip-audit` / `npm audit` / secret-scan jobs.
+- GitHub branch protection and Dependabot are $0 on this repo.
+
+#### 13.1.3 Aurora PITR restore drills
+
+Cadence: quarterly, and after any change to the restore path.
+
+1. Restore the production cluster with PITR to a throwaway cluster in `371544405947`. Tag it `Project=aiorg` and `Purpose=pitr-drill`.
+2. Enable Data API on the throwaway cluster. Read one known non-secret row. Do not redirect production Lambdas.
+3. Record drill date, operator, restore timestamp, verification result, and deletion of the throwaway cluster in the ISMS records.
+4. Delete the throwaway cluster the same day.
+
+RPO/RTO targets stay as in section 9.1. A failed drill is an incident under section 9.4.
+
+#### 13.1.4 ISMS scope, assets, risk register, vendor DPAs
+
+Write these as docs. No new SaaS.
+
+**ISMS scope.** AIOrg production in shared account `371544405947`, region `us-east-1`: the three hosts in section 1, `AIOrgProdStack`, GitHub repo `brooks-adcock/AIOrg`, Auth0, Langfuse Cloud, Tavus, and Dashlane. Ception Labs website resources in the same account are in scope only as coexistence boundaries (section 2). Shared items: account, region, hosted zone, GitHub OIDC provider, one multi-region CloudTrail.
+
+**Asset inventory.** `Project=aiorg` AWS resources, GitHub repo and OIDC roles, Auth0 tenant/Organizations, Langfuse Cloud project, Tavus, Dashlane, Secrets Manager `aiorg/prod/*`, Aurora, blob bucket, SPA buckets, log buckets.
+
+**Risk register.** At least: shared-account blast radius, public embed/webhook abuse, tenant data leaving AWS to Langfuse/Tavus/Auth0, secret leakage, failed restore, supply-chain compromise, rolling-deploy contract break. Each risk has an owner, treatment, and the control that covers it.
+
+**Vendor DPA records.** Keep the current DPA or terms URL, data region, and subprocessors-of-subprocessor note for AWS, Auth0, Langfuse Cloud, Tavus, GitHub, and Dashlane. Record the date checked. Do not invent a signed DPA that has not been retrieved.
+
+Access reviews stay quarterly, or after each IAM widen, as in section 9.3: SSO, GitHub, and Auth0 admin membership.
+
+### 13.2 ISO/IEC 42001
+
+Once `llm.py` is wired to the Langfuse SDK:
+
+- Platform System Prompts use Langfuse immutable prompt versions, `production` labels, and per-version JSON config for model id and parameters.
+- Each generation links its trace to the prompt version and model that produced it. Store `agent_runs.langfuse_trace_id`.
+- Use Langfuse Datasets and Evaluations for prompt/model checks.
+
+Tenant prompts and models stay in Postgres `agent_versions` (`prompt`, `model`, `created_by`, `created_at`). That table is the tenant-side version record. Langfuse does not replace it.
+
+Current code does not emit Langfuse traces or fetch Langfuse prompts. System prompts still live in `EXECUTION_HARNESS` and `_COEDITOR_SYSTEM`. Protected `production` labels and Langfuse prompt audit logs are paid Langfuse features and are not required for this $0 day-0 note.
+
+### 13.3 GDPR / CCPA / ISO 27701
+
+- Individual user and CRM contact deletion and export is a first-class API, designed later (section 9.6), alongside tenant purge (section 9.5).
+- Individual deletion may require LLM scans of unstructured context, such as call transcripts and context documents, and replacement of the target user's name and identifiers with `REDACTED`. Keep the shared transcript or context artifact; do not delete it for one person's request.
+- Pin `LANGFUSE_HOST=https://us.cloud.langfuse.com`. That is the Langfuse Cloud US region (AWS `us-west-2`). `https://cloud.langfuse.com` is the EU host; do not use it for this prod cut.
+- Record Langfuse trace retention from the Cloud plan in the vendor DPA record. Hobby data access is 30 days. Tenant purge still deletes Langfuse traces where the vendor API allows it (section 9.5).
+- Deleted tenant, user, and contact rows remain in Aurora PITR until the 7-day backup window expires. After that window they are unrestorable from PITR. Document this in the privacy records.
