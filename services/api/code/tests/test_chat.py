@@ -8,7 +8,8 @@ from uuid import UUID
 import httpx
 from fastapi.testclient import TestClient
 
-from aiorg import db
+from aiorg import chat, db
+from aiorg.auth import AuthContext
 from aiorg.llm import (
     MODEL_CATALOG,
     AnthropicProvider,
@@ -722,3 +723,24 @@ def test_chat_context_saturation_recommendation() -> None:
     row = next(t for t in listed if t["id"] == thread_id)
     assert row["saturation_pct"] >= 80.0
     assert row["recommend_new_chat"] is True
+
+
+def test_chat_system_prompt_communication_and_decision_rules() -> None:
+    auth = AuthContext(
+        tenant_id=uuid7(),
+        actor_id="dev-admin",
+        tenant_slug=TENANT_SLUG,
+        mode="dev_bypass",
+    )
+    prompt = chat._build_system_prompt(
+        auth=auth,
+        ui_context={"active_view": "map"},
+        referenced_excerpt="",
+    )
+    assert "## Communication style" in prompt
+    assert "Default to 1–2 complete sentences." in prompt
+    assert "**What I understand**" in prompt
+    assert "**What I need from you**" in prompt
+    assert "**Recommendation:**" in prompt
+    assert prompt.index("## Communication style") < prompt.index("## MCP tools")
+    assert "without repeating the full card text" in prompt
