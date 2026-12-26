@@ -1,0 +1,79 @@
+{
+  "branch": "26_12_25_billing",
+  "created": "2026-12-25",
+  "goal": "Implement AIOrg Usage & Billing with Stripe (zero-PCI Hosted Checkout buy-ahead USD credit packs with volume bonuses, saved card on file via setup_future_usage/Setup mode and Customer Portal, automatic off-session reload via Stripe Invoicing, 30% gross margin usage metering and hard 402 allowance enforcement in UsageMeter, and the left-nav Usage & Billing UI view).",
+  "non_goals": [
+    "Customer CRM product-usage metering streams (deferred to a separate change after AIOrg Usage & Billing ships)",
+    "Handling raw credit card numbers or PCI-scoped card elements inside AIOrg (all payment collection and card management uses Stripe Hosted Checkout and Stripe Billing Portal)",
+    "Per-seat subscription billing (AIOrg bills strictly on metered consumption against prepaid USD credits)"
+  ],
+  "constraints": [
+    "Implementation delegees never write or modify test files; separate spec-driven test delegees write unit, integration, and Playwright E2E tests directly from the spec",
+    "Store Stripe credentials in devops/local/.env strictly as Dashlane references (STRIPE_SECRET_KEY=dl://0F713D87-D0AB-4857-B9B6-93F674253F8D/content and STRIPE_PUBLISHABLE_KEY=dl://C47BBCDF-C61B-43AD-B6BC-12723C3D7B63/content); never commit raw secret values",
+    "Prepaid balances are denominated in USD credits (tenants.credit_balance_usd, seeded to $500.00 on dogfood) and drawn down by usage_events at a 30% gross margin target (billed cost_usd = raw_cost_usd / 0.70)",
+    "Credit pack tiers offer volume bonuses: Starter $100 ($100 credits, 0% bonus), Growth $500 ($525 credits, +5% bonus), Scale $2,000 ($2,200 credits, +10% bonus), Enterprise $10,000 ($11,500 credits, +15% bonus), plus Custom Amount ($25–$100,000 with matching tier bonus)",
+    "All authenticated users can view Usage & Billing telemetry and ledger history, while mutating billing actions (buying credit packs, saving/updating payment methods, configuring auto-reload, or opening the Stripe Billing Portal) require Tenant Admin (is_admin = true)",
+    "UsageMeter.check_allowance enforces credit_balance_usd > 0 (and monthly_token_budget when set), returning 402 Payment Required on manual agent runs, chat turns, and specialist session starts, and failing pending worker runs cleanly when balance is exhausted",
+    "UI adheres strictly to docs/architecture/ui_framework.md design tokens (no raw hex or arbitrary Tailwind values)"
+  ],
+  "acceptance_checks": [
+    "Migration 011_usage_and_billing.sql applies cleanly on fresh and existing Postgres volumes, adding Stripe customer/card/auto-reload/credit_balance_usd columns to tenants, raw_cost_usd to usage_events, and the RLS-protected billing_ledger_entries table",
+    "POST /v1/seed/dogfood seeds the dogfood tenant with credit_balance_usd = 500.00 and an initial seed_grant row in billing_ledger_entries",
+    "usage_meter.record calculates billed cost_usd at a 30% gross margin over provider raw_cost_usd, decrements tenants.credit_balance_usd atomically, writes a usage_debit entry to billing_ledger_entries, and triggers off-session auto-reload invoicing when auto_reload_enabled is true and balance drops below auto_reload_threshold_usd",
+    "When tenants.credit_balance_usd <= 0, UsageMeter.check_allowance returns False and POST /v1/agents/{id}/run, POST /v1/chat/threads/{id}/messages, and POST /v1/embed/sessions return 402 Payment Required",
+    "GET /v1/billing/overview returns balance, saved card metadata, auto-reload settings, credit pack tiers, usage rollups (by source category, department, and agent), and billing ledger history for all authenticated users",
+    "Tenant Admins can call PATCH /v1/billing/settings, POST /v1/billing/checkout-session, POST /v1/billing/setup-session, POST /v1/billing/portal-session, and POST /v1/billing/auto-reload/trigger, while non-admin callers receive 403 Forbidden",
+    "POST /v1/webhooks/stripe verifies Stripe-Signature (or honors ALLOW_UNSIGNED_WEBHOOKS=1 in local dev) and idempotently processes checkout.session.completed, invoice.paid, invoice.payment_failed, and setup_intent.succeeded events to credit balances and update saved card metadata",
+    "The left-nav Usage & Billing view (view = 'billing') renders balance, spend breakdowns, credit pack purchase cards, auto-reload settings, card-on-file status, and ledger/invoice history, gated appropriately for admin vs. non-admin users"
+  ],
+  "touch_list": {
+    "modify": [
+      "devops/local/.env",
+      "services/docker-compose.dev.yml",
+      "services/db/Dockerfile.dev",
+      "services/api/code/aiorg/metering.py",
+      "services/api/code/aiorg/executor.py",
+      "services/api/code/aiorg/supervisor/runner.py",
+      "services/api/code/aiorg/chat.py",
+      "services/api/code/aiorg/nodes.py",
+      "services/api/code/aiorg/seed.py",
+      "services/api/code/handlers/nodes.py",
+      "services/api/code/handlers/chat.py",
+      "services/api/code/handlers/embed.py",
+      "services/api/code/app.py",
+      "services/api/code/tests/test_usage_meter.py",
+      "services/ui/code/src/components/app-shell.tsx",
+      "services/ui/code/src/App.tsx",
+      "docs/prd/prd.md",
+      "docs/architecture/api_contract.md",
+      "docs/architecture/auth.md",
+      "docs/architecture/data_architecture.md",
+      "docs/architecture/data_dictionary.md",
+      "docs/decisions.md"
+    ],
+    "create": [
+      "services/db/migrations/011_usage_and_billing.sql",
+      "services/api/code/aiorg/billing.py",
+      "services/api/code/handlers/billing.py",
+      "services/api/code/tests/test_billing.py",
+      "services/ui/code/src/components/billing/usage-billing-view.tsx",
+      "services/ui/code/e2e/billing.spec.ts",
+      "scripts/setup_stripe_sandbox.py",
+      "docs/changes/26_12_25_billing/prd.md",
+      "docs/changes/26_12_25_billing/approach.md",
+      "docs/changes/26_12_25_billing/plan.md",
+      "docs/changes/26_12_25_billing/notes.md",
+      "docs/changes/26_12_25_billing/decision_log.md",
+      "docs/changes/26_12_25_billing/testing_plan.md",
+      "docs/changes/26_12_25_billing/distillation.md",
+      "docs/changes/26_12_25_billing/change_contract.json"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Implementation delegees never write or edit test files; separate spec-driven test delegees write unit, integration, and Playwright E2E tests from the spec",
+    "Card numbers and CVC never touch AIOrg servers or UI; all payment collection and card management uses Stripe Hosted Checkout, Stripe Billing Portal, and off-session Stripe Invoices",
+    "Every Stripe webhook event (stripe_event_id) is processed idempotently so duplicate webhook deliveries never double-credit a tenant's balance",
+    "All UI components use semantic design tokens from services/ui/code/src/index.css and pass npm run lint (oxlint + check-tokens.mjs)"
+  ]
+}
