@@ -2,11 +2,22 @@
 
 ## Overview
 
-Deliver **AIOrg Usage & Billing** across Postgres, FastAPI (`services/api`), Stripe (`Ception Labs LLC sandbox` locally via `dl://` Dashlane keys), and React (`services/ui`):
-1. **Schema & Tenant Ledger (`011_usage_and_billing.sql`):** Extend `tenants` with Stripe customer, saved card metadata, prepaid `credit_balance_usd`, and auto-reload settings; add `raw_cost_usd` to `usage_events`; create RLS-protected `billing_ledger_entries` with idempotent `stripe_event_id` deduplication; and provide `SECURITY DEFINER` helpers for `app_user`.
-2. **30% Gross Margin Metering & Hard Allowance Gate (`aiorg/metering.py`, `aiorg/billing.py`):** Compute `cost_usd = round(raw_cost_usd / 0.70, 6)` on every metered event, atomically debit `tenants.credit_balance_usd`, record `usage_debit` ledger rows, trigger off-session auto-reload when below threshold, and enforce `UsageMeter.check_allowance` (`402 Payment Required` when `credit_balance_usd <= 0`).
-3. **Stripe Checkout, Setup, Portal, Auto-Reload Invoicing & Webhooks (`aiorg/billing.py`, `handlers/billing.py`):** Implement `/v1/billing/*` and `/v1/webhooks/stripe` against the Stripe REST API (`https://api.stripe.com/v1`) with deterministic local/test fallback when running offline tests, plus `scripts/setup_stripe_sandbox.py` to idempotently provision the credit pack catalog and portal config in the Stripe sandbox.
-4. **Role-Scoped `Usage & Billing` UI (`services/ui/code/src/components/billing/usage-billing-view.tsx`):** Wire the left-nav `Usage & Billing` view (`view = 'billing'`) with KPI cards, buy-ahead credit pack selector, auto-reload controls, card-on-file & portal actions (gated by `is_admin`), usage breakdowns, and credit ledger / invoice history.
+Deliver **Holistic AIOrg Token Metering (`10,000 AIOrg Tokens = $1.00`)**, **Customer Usage & Billing with Stripe (`services/ui`)**, and the **Ception Labs `backoffice` Control Plane (`services/backoffice` + `/v1/backoffice/*`)**:
+1. **Schema, Materialized Provider Base Costs, Margin Rules & Audit Tables (`011_usage_and_billing.sql`):**
+   - Extend `tenants` with `token_balance`, `credit_balance_usd`, Stripe customer/card metadata, auto-reload settings, default `margin_pct` override, and `docs/devops_plan.md` §9.5 deletion lifecycle columns (`status`, `flagged_for_deletion_at`, `purge_scheduled_at`, `purged_at`).
+   - Create `provider_base_costs` (materialized vendor COGS rates per provider/meter, seeded and regularly synced), `billing_margin_rules` (global category `margin_pct` defaults), and `tenant_margin_overrides` (per-tenant category `margin_pct` overrides).
+   - Extend `usage_events` with `raw_cost_usd`, `aiorg_tokens`, `margin_pct`, and `category`, and widen `source_type` to cover `'agent_run'`, `'agent_session'`, `'embedding'`, `'mcp_tool'`, `'chat_turn'`, `'document_commit'`, and `'compute'`.
+   - Create RLS-protected `billing_ledger_entries` (tracking both `amount_tokens`/`balance_after_tokens` and `amount_usd`/`balance_after_usd` with unique `stripe_event_id` deduplication) plus staff-only `backoffice_staff` and append-only `backoffice_audit_log`.
+2. **Holistic AIOrg Token Metering & `402` Allowance Gate (`aiorg/metering.py`, `llm.py`, `executor.py`, `supervisor/runner.py`, `chat.py`, `mcp_tools.py`, `commit.py`, `tavus_sdr.py`):**
+   - Replace hardcoded `_MODEL_PRICING_PER_MILLION` in `llm.py` with `provider_base_costs` lookups (with in-memory TTL cache + fallback).
+   - Record holistic `AIOrg Token` burn across normal LLM nodes, `Agent Supervisor` (`special_node`), in-app chat, MCP tools, Tavus `video_seconds`, document commits & S3/DB storage KB (`commit.py`), and execution `lambda_gb_seconds` (`compute`, including zero-LLM `python_connector` runs).
+   - Enforce `UsageMeter.check_allowance` (`token_balance > 0`, `status == 'active'`, and `monthly_token_budget` when set) with HTTP `402 Payment Required`.
+3. **Customer Stripe Billing API & `Usage & Billing` UI (`/v1/billing/*`, `/v1/webhooks/stripe`, `services/ui`):**
+   - Implement buy-ahead AIOrg Token packs (`1M`, `5.25M`, `22M`, `115M`, custom), Stripe Hosted Checkout (`payment` + `setup`), Billing Portal, off-session auto-reload invoicing, and idempotent webhook processing.
+   - Wire `'billing'` into `services/ui` displaying AIOrg Token balances, breakdowns, auto-reload controls, and Stripe pack checkout.
+4. **Ception Labs `backoffice` API & Standalone SPA (`/v1/backoffice/*`, `services/backoffice`):**
+   - Implement `aiorg/backoffice.py`, `aiorg/backoffice_auth.py`, and `handlers/backoffice.py` with disjoint staff auth (`aud: aiorg-backoffice` / `BACKOFFICE_STAFF_ALLOWLIST`), `SECURITY DEFINER` cross-tenant queries, mandatory `reason` audit logging (`backoffice_audit_log` + `aiorg-prod-security-audit`), provider base-cost sync/edit, global + per-tenant category `margin_pct` controls, USD + Token P&L, `Project=aiorg` AWS Cost Explorer / `$50` Budget insight, manual token adjustments, and §9.5 tenant flag/restore/purge execution.
+   - Create `services/backoffice/` (React 19 + Vite 8 + Tailwind v4 + shadcn/ui on port `3002`, wired into `services/docker-compose.dev.yml`) adhering strictly to `docs/architecture/ui_framework.md`.
 
 ## Delegation & Verification Rule (Hard Invariant)
 
@@ -17,112 +28,84 @@ Deliver **AIOrg Usage & Billing** across Postgres, FastAPI (`services/api`), Str
 
 ## Where the Code Goes
 
-### 1. Environment & Database Migration (`devops/local/.env`, `services/docker-compose.dev.yml`, `services/db/migrations/011_usage_and_billing.sql`)
+### 1. Environment, Compose & Database Migration (`devops/local/.env`, `services/docker-compose.dev.yml`, `services/db/migrations/011_usage_and_billing.sql`)
 - **`devops/local/.env` & `services/docker-compose.dev.yml`:**
-  - Add `STRIPE_SECRET_KEY=dl://0F713D87-D0AB-4857-B9B6-93F674253F8D/content`, `STRIPE_PUBLISHABLE_KEY=dl://C47BBCDF-C61B-43AD-B6BC-12723C3D7B63/content`, and `STRIPE_WEBHOOK_SECRET=` to `devops/local/.env` and pass them into `api` and `worker` in `services/docker-compose.dev.yml`.
+  - Add `STRIPE_SECRET_KEY=dl://0F713D87-D0AB-4857-B9B6-93F674253F8D/content`, `STRIPE_PUBLISHABLE_KEY=dl://C47BBCDF-C61B-43AD-B6BC-12723C3D7B63/content`, `STRIPE_WEBHOOK_SECRET=`, `BACKOFFICE_PORT=3002`, and `BACKOFFICE_STAFF_ALLOWLIST=brooks@ceptionlabs.ai,dev-staff`.
+  - Add `backoffice` service (`./backoffice`, port `3002:3002`) to `services/docker-compose.dev.yml` and pass Stripe + Backoffice env vars to `api` and `worker`.
 - **`services/db/migrations/011_usage_and_billing.sql` (wired into `services/db/Dockerfile.dev`):**
   - `ALTER TABLE tenants`:
-    - `stripe_customer_id text unique`
-    - `stripe_default_payment_method_id text`
-    - `payment_method_brand text`
-    - `payment_method_last4 text`
-    - `payment_method_exp_month integer`
-    - `payment_method_exp_year integer`
+    - `token_balance numeric(18, 2) not null default 0`
     - `credit_balance_usd numeric(14, 6) not null default 0`
-    - `auto_reload_enabled boolean not null default false`
-    - `auto_reload_threshold_usd numeric(14, 6) not null default 50.000000 check (auto_reload_threshold_usd >= 0)`
-    - `auto_reload_pack_id text not null default 'growth_500'`
-    - `billing_email text`
-  - `ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS raw_cost_usd numeric(12, 6) not null default 0;`
-  - `CREATE TABLE IF NOT EXISTS billing_ledger_entries`:
-    - `id uuid primary key`
+    - `default_margin_pct numeric(5, 2)` (nullable tenant-wide cost+ margin override)
+    - `stripe_customer_id text unique`, `stripe_default_payment_method_id text`, `payment_method_brand text`, `payment_method_last4 text`, `payment_method_exp_month integer`, `payment_method_exp_year integer`
+    - `auto_reload_enabled boolean not null default false`, `auto_reload_threshold_usd numeric(14, 6) not null default 50.000000`, `auto_reload_pack_id text not null default 'growth_500'`, `billing_email text`
+    - `status text not null default 'active' check (status in ('active', 'flagged_for_deletion', 'purged'))`
+    - `flagged_for_deletion_at timestamptz`, `purge_scheduled_at timestamptz`, `purged_at timestamptz`
+  - `CREATE TABLE IF NOT EXISTS provider_base_costs`:
+    - `meter_key text primary key` (e.g. `anthropic:claude-sonnet-4-6:input`, `anthropic:claude-sonnet-4-6:output`, `anthropic:claude-opus-4-6:input`, `anthropic:claude-opus-4-6:output`, `google:gemini-2.5-pro:input`, `google:gemini-2.5-pro:output`, `google:gemini-2.5-flash:input`, `google:gemini-2.5-flash:output`, `tavus:video_seconds`, `aws:lambda_gb_seconds`, `aws:document_commit`, `aws:document_kilobytes`, `aws:embedding_tokens`, `aws:aurora_data_api_request`)
+    - `provider text not null`, `meter_kind text not null`, `category text not null check (category in ('normal_node', 'special_node', 'tavus', 'document', 'compute'))`
+    - `unit text not null`, `display_unit text not null`, `display_multiplier numeric(18, 6) not null default 1`
+    - `raw_unit_cost_usd numeric(18, 10) not null check (raw_unit_cost_usd >= 0)`
+    - `source text not null default 'catalog'`, `last_synced_at timestamptz not null default now()`, `updated_at timestamptz not null default now()`
+  - `CREATE TABLE IF NOT EXISTS billing_margin_rules`:
+    - `category text primary key check (category in ('normal_node', 'special_node', 'tavus', 'document', 'compute'))`
+    - `margin_pct numeric(5, 2) not null default 30.00 check (margin_pct >= 0 and margin_pct < 100)`
+    - `updated_at timestamptz not null default now()`, `updated_by text`
+  - `CREATE TABLE IF NOT EXISTS tenant_margin_overrides`:
     - `tenant_id uuid not null references tenants(id) on delete cascade`
+    - `category text not null check (category in ('normal_node', 'special_node', 'tavus', 'document', 'compute'))`
+    - `margin_pct numeric(5, 2) not null check (margin_pct >= 0 and margin_pct < 100)`
+    - `updated_at timestamptz not null default now()`, `updated_by text`
+    - `primary key (tenant_id, category)`
+  - `ALTER TABLE usage_events`:
+    - Widen `source_type` check constraint to `('agent_run', 'agent_session', 'embedding', 'mcp_tool', 'chat_turn', 'document_commit', 'compute')`.
+    - Add `raw_cost_usd numeric(12, 6) not null default 0`, `aiorg_tokens numeric(18, 2) not null default 0`, `margin_pct numeric(5, 2) not null default 30.00`, `category text not null default 'normal_node'`.
+  - `CREATE TABLE IF NOT EXISTS billing_ledger_entries` (RLS-enabled for tenant reads):
+    - `id uuid primary key`, `tenant_id uuid not null references tenants(id) on delete cascade`
     - `entry_type text not null check (entry_type in ('seed_grant', 'checkout_purchase', 'auto_reload', 'manual_adjustment', 'usage_debit', 'refund'))`
-    - `amount_usd numeric(14, 6) not null`
-    - `paid_amount_usd numeric(14, 6) not null default 0`
-    - `bonus_pct numeric(5, 2) not null default 0`
-    - `balance_after_usd numeric(14, 6) not null`
-    - `pack_id text`
-    - `stripe_event_id text unique`
-    - `stripe_checkout_session_id text`
-    - `stripe_invoice_id text`
-    - `stripe_payment_intent_id text`
-    - `invoice_pdf_url text`
-    - `hosted_invoice_url text`
-    - `usage_event_id uuid references usage_events(id) on delete set null`
-    - `description text not null default ''`
-    - `actor_id text`
-    - `metadata jsonb not null default '{}'::jsonb`
-    - `created_at timestamptz not null default now()`
-    - Enable & force RLS (`tenant_isolation_policy`), grant `select, insert, update, delete` to `app_user`.
-  - `SECURITY DEFINER` functions (granted `EXECUTE` to `app_user`):
-    - `get_tenant_billing_state(p_tenant_id uuid)`
-    - `update_tenant_billing_settings(p_tenant_id uuid, p_auto_reload_enabled boolean, p_auto_reload_threshold_usd numeric, p_auto_reload_pack_id text, p_billing_email text, p_monthly_token_budget bigint, p_update_budget boolean)`
-    - `update_tenant_stripe_customer(p_tenant_id uuid, p_stripe_customer_id text, p_pm_id text, p_brand text, p_last4 text, p_exp_month integer, p_exp_year integer)`
-    - `apply_tenant_credit_delta(p_tenant_id uuid, p_delta_usd numeric) returns numeric`
-    - `resolve_tenant_by_stripe_customer(p_stripe_customer_id text) returns uuid`
+    - `amount_tokens numeric(18, 2) not null default 0`, `balance_after_tokens numeric(18, 2) not null default 0`
+    - `amount_usd numeric(14, 6) not null`, `paid_amount_usd numeric(14, 6) not null default 0`, `bonus_pct numeric(5, 2) not null default 0`, `balance_after_usd numeric(14, 6) not null`
+    - `pack_id text`, `stripe_event_id text unique`, `stripe_checkout_session_id text`, `stripe_invoice_id text`, `stripe_payment_intent_id text`, `invoice_pdf_url text`, `hosted_invoice_url text`
+    - `usage_event_id uuid references usage_events(id) on delete set null`, `description text not null default ''`, `actor_id text`, `metadata jsonb not null default '{}'::jsonb`, `created_at timestamptz not null default now()`
+  - `CREATE TABLE IF NOT EXISTS backoffice_staff` & `CREATE TABLE IF NOT EXISTS backoffice_audit_log`:
+    - `backoffice_staff`: `email text primary key`, `display_name text not null`, `role text not null default 'founder'`, `is_active boolean not null default true`, `created_at timestamptz not null default now()`.
+    - `backoffice_audit_log`: `id uuid primary key`, `actor_id text not null`, `action text not null`, `target_tenant_id uuid`, `resource_id text`, `reason text not null`, `before_state jsonb`, `after_state jsonb`, `ip_address text`, `request_id text`, `created_at timestamptz not null default now()`.
+  - `SECURITY DEFINER` functions for tenant billing state, atomic token/USD delta updates, Stripe webhook tenant resolution, and cross-tenant backoffice queries/mutations.
 
-### 2. Metering, 30% Margin & Allowance Enforcement (`services/api/code/aiorg/metering.py`, `seed.py`, `nodes.py`, `chat.py`, `executor.py`, `supervisor/runner.py`)
-- **`services/api/code/aiorg/metering.py`:**
-  - `GROSS_MARGIN_TARGET = Decimal("0.30")` (`COST_DIVISOR = Decimal("0.70")`).
-  - `UsageMeter.record(conn, event)`:
-    - Computes `raw_cost = (quantity * unit_cost).quantize(Decimal("0.000001"))`.
-    - Computes customer-billed `billed_cost = (raw_cost / Decimal("0.70")).quantize(Decimal("0.000001"))` when `raw_cost > 0` else `Decimal("0.000000")` (if caller passes `event.billed_cost_usd` explicitly or `raw_cost == 0`, handles cleanly).
-    - Inserts into `usage_events` (`raw_cost_usd = raw_cost`, `cost_usd = billed_cost`).
-    - When `billed_cost > 0`:
-      - Calls `select apply_tenant_credit_delta(%s, %s) as balance_after` with `(-billed_cost)`.
-      - Inserts a `usage_debit` row into `billing_ledger_entries` (`amount_usd = -billed_cost`, `balance_after_usd = balance_after`, `usage_event_id = event_id`, `description = f"{event.source_type}: {event.provider} ({event.meter_kind})"`).
-      - Invokes `billing.maybe_trigger_auto_reload_in_conn(conn, tenant_id=event.tenant_id, balance_after_usd=balance_after)` (non-blocking / safe so a reload error never aborts an in-flight agent commit).
-  - `UsageMeter.check_allowance(conn, *, tenant_id: UUID, agent_id: UUID | None = None) -> bool`:
-    - Reads `get_tenant_billing_state(tenant_id)`.
-    - If `credit_balance_usd <= 0`: returns `False`.
-    - If `monthly_token_budget is not None`: sums current calendar month's token `quantity` in `usage_events` (`where tenant_id = %s and unit = 'token' and created_at >= date_trunc('month', now())`); if `>= monthly_token_budget`, returns `False`.
-    - Returns `True`.
-- **Allowance Gate Call Sites:**
-  - `services/api/code/aiorg/nodes.py` (`trigger_agent_run`) & `handlers/nodes.py`: check `usage_meter.check_allowance`; raise `AllowanceExceededError("Prepaid credit balance exhausted. Top up credits in Usage & Billing.")` → HTTP `402 Payment Required`.
-  - `services/api/code/aiorg/chat.py` (`iter_chat_turn_events`) & `handlers/chat.py`: check `usage_meter.check_allowance` before invoking LLM; raise `PermissionError` / HTTP `402 Payment Required`.
-  - `services/api/code/aiorg/executor.py` (`execute_agent_run`) & `services/api/code/aiorg/supervisor/runner.py` (`execute_supervisor_run`): check `usage_meter.check_allowance` before invoking LLM; if `False`, mark run `failed` with `"Usage allowance exceeded (insufficient prepaid credit balance)"` without retrying.
-  - `services/api/code/aiorg/seed.py` (`seed_dogfood`): ensure `dogfood` tenant has an initial `seed_grant` ledger entry (`$500.00`) and `credit_balance_usd >= 500.00` on initial seed or `reset=True`.
+### 2. Holistic Metering, Materialized Base Costs & Allowance Gate (`aiorg/metering.py`, `llm.py`, `executor.py`, `supervisor/runner.py`, `chat.py`, `mcp_tools.py`, `commit.py`, `specialist_agents/tavus_sdr.py`)
+- **`AIORG_TOKENS_PER_USD = Decimal("10000")`.**
+- **`UsageMeter.record(conn, event)`:**
+  - Resolves `raw_unit_cost_usd` from `provider_base_costs` (if not explicitly provided on `event`) and resolves effective `margin_pct` (`tenant_margin_overrides` → `tenants.default_margin_pct` → `billing_margin_rules` → `30%`).
+  - Computes `raw_cost_usd`, `cost_usd = raw_cost_usd / (1 - margin_pct / 100)`, and `aiorg_tokens = cost_usd * 10000`.
+  - Inserts into `usage_events`, atomically decrements `tenants.token_balance` and `tenants.credit_balance_usd`, inserts a `usage_debit` row in `billing_ledger_entries`, and triggers off-session auto-reload if `auto_reload_enabled` and `credit_balance_usd < auto_reload_threshold_usd`.
+- **Holistic Call Sites:**
+  - `llm.py`: reads token unit costs from `provider_base_costs` (fallback to default catalog when DB unavailable in pure unit tests).
+  - `executor.py` & `supervisor/runner.py`: records LLM tokens (`category = 'special_node'` for supervisor, `'normal_node'` for standard LLM agents) **plus** execution `lambda_gb_seconds` (`category = 'compute'`) on every run (including `python_connector` runs).
+  - `chat.py` & `mcp_tools.py`: records LLM tokens and `lambda_gb_seconds`.
+  - `commit.py`: records `document_commit` and `document_kilobytes` (`category = 'document'`) on every context version commit.
+  - `specialist_agents/tavus_sdr.py`: records `video_seconds` (`category = 'tavus'`) using `provider_base_costs` (`tavus:video_seconds`).
+- **Hard Allowance Gate (`UsageMeter.check_allowance`):**
+  - Blocks when `tenants.status != 'active'`, `tenants.token_balance <= 0`, or monthly token budget is exceeded; wired into `nodes.py`, `handlers/nodes.py`, `chat.py`, `handlers/chat.py`, `handlers/embed.py`, `executor.py`, and `supervisor/runner.py`.
 
-### 3. Stripe Service & Billing API (`services/api/code/aiorg/billing.py`, `services/api/code/handlers/billing.py`, `scripts/setup_stripe_sandbox.py`)
-- **Credit Pack Catalog (`CREDIT_PACKS`):**
-  - `starter_100`: `paid_usd = 100`, `bonus_pct = 0`, `credit_usd = 100`
-  - `growth_500`: `paid_usd = 500`, `bonus_pct = 5`, `credit_usd = 525`
-  - `scale_2000`: `paid_usd = 2000`, `bonus_pct = 10`, `credit_usd = 2200`
-  - `enterprise_10000`: `paid_usd = 10000`, `bonus_pct = 15`, `credit_usd = 11500`
-  - `resolve_pack_or_custom(pack_id, custom_amount_usd)`: validates custom amount (`25 <= amount <= 100000`) and computes bonus (`>=10000` → 15%, `>=2000` → 10%, `>=500` → 5%, else 0%).
-- **Stripe API Client & Sandbox Provisioning:**
-  - Uses `httpx` with `Authorization: Bearer {STRIPE_SECRET_KEY}` against `https://api.stripe.com/v1` (form-encoded body for Stripe v1 POST endpoints).
-  - When `STRIPE_BACKEND=mock` (or `STRIPE_SECRET_KEY` is unset in offline test runs, or `simulate_immediate=True` is passed in non-prod dev/test mode), provides deterministic synthetic Stripe IDs (`cus_...`, `cs_test_...`, `in_test_...`, `pm_test_...`) and can immediately fulfill checkout/setup in local dogfood/E2E tests while also supporting live calls against `Ception Labs LLC sandbox` (`acct_1UqSt3AbVXpsaHi6`).
-  - `scripts/setup_stripe_sandbox.py`: Idempotently creates the `AIOrg Prepaid Credits` product, the 4 tiered Prices (`starter_100`, `growth_500`, `scale_2000`, `enterprise_10000`), and a default Stripe Billing Portal configuration in `Ception Labs LLC sandbox`.
-- **REST Endpoints (`services/api/code/handlers/billing.py`, mounted in `app.py`):**
-  - `GET /v1/billing/overview`: Authenticated (`view` for all users). Returns `billing` state (`credit_balance_usd`, `monthly_token_budget`, `stripe_customer_id`, `payment_method`, `auto_reload`), `packs`, `usage_summary` (`totals`, `by_category`, `by_department`, `by_agent`, `daily_spend`), `ledger` (recent `billing_ledger_entries`), and `is_admin`.
-  - `PATCH /v1/billing/settings`: Tenant Admin (`is_admin`). Updates `auto_reload_enabled`, `auto_reload_threshold_usd`, `auto_reload_pack_id`, `billing_email`, `monthly_token_budget`.
-  - `POST /v1/billing/checkout-session`: Tenant Admin (`is_admin`). Creates a Stripe Hosted Checkout Session (`mode="payment"`, `payment_intent_data[setup_future_usage]="off_session"`, `invoice_creation[enabled]="true"`) with `metadata` (`tenant_id`, `pack_id`, `paid_amount_usd`, `credit_amount_usd`, `bonus_pct`, `actor_id`). Supports `simulate_complete: bool = False` in non-prod so operators/E2E tests can test instant checkout completion on localhost without external webhook tunneling.
-  - `POST /v1/billing/setup-session`: Tenant Admin (`is_admin`). Creates a Stripe Hosted Checkout Session (`mode="setup"`) to save/update the tenant's default card on file (with `simulate_card` option in non-prod for local/E2E testing).
-  - `POST /v1/billing/portal-session`: Tenant Admin (`is_admin`). Creates a Stripe Billing Portal session (`/v1/billing_portal/sessions`) returning `{ portal_url }`.
-  - `POST /v1/billing/auto-reload/trigger`: Tenant Admin (`is_admin`). Triggers an off-session Stripe Invoice (`POST /v1/invoiceitems` + `POST /v1/invoices` with `auto_advance=true`, `collection_method="charge_automatically"`) against the saved card on file.
-  - `POST /v1/webhooks/stripe`: Public webhook endpoint; verifies `Stripe-Signature` (`t=...,v1=...` HMAC-SHA256 using `STRIPE_WEBHOOK_SECRET`, or allows unsigned in non-prod when `ALLOW_UNSIGNED_WEBHOOKS=1` and `STRIPE_WEBHOOK_SECRET` is empty) and idempotently processes `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, and `setup_intent.succeeded`.
-  - Preserve backward-compatible `GET /v1/usage/summary` alongside `/v1/billing/overview`.
+### 3. Customer Billing API & `Usage & Billing` View (`aiorg/billing.py`, `handlers/billing.py`, `services/ui`)
+- **REST Endpoints (`/v1/billing/*`, `/v1/webhooks/stripe`):**
+  - `GET /v1/billing/overview`: returns `billing` (`token_balance`, `credit_balance_usd`, `monthly_token_budget`, `payment_method`, `auto_reload`), `packs` (with `tokens_granted` and `credit_usd`), `usage_summary` (in `aiorg_tokens` and `cost_usd` by category, department, node, and daily burn), `ledger`, and `is_admin`.
+  - `PATCH /v1/billing/settings`, `POST /v1/billing/checkout-session`, `POST /v1/billing/setup-session`, `POST /v1/billing/portal-session`, `POST /v1/billing/auto-reload/trigger`, `POST /v1/webhooks/stripe`.
+- **Customer UI (`services/ui/code/src/components/billing/usage-billing-view.tsx`):**
+  - Displays **AIOrg Tokens** across all balance, KPI, and usage breakdown surfaces, with USD shown on Stripe pack purchase cards and invoice history.
 
-### 4. Frontend `Usage & Billing` View (`services/ui/code/src/components/billing/usage-billing-view.tsx`)
-- **`services/ui/code/src/components/app-shell.tsx` & `services/ui/code/src/App.tsx`:**
-  - Add `'billing'` to `AppView`: `export type AppView = 'map' | 'secrets' | 'flags' | 'crm' | 'reports' | 'access' | 'billing'`.
-  - Set `view: 'billing'` on `{ icon: ReceiptIcon, label: 'Usage & Billing', view: 'billing' }` in `NAV` and `SUBTITLE.billing = 'Usage & Billing'`.
-  - Render `<UsageBillingView />` when `activeView === 'billing'` and allow `ChatSidebar` `onNavigateView` to navigate to `'billing'`.
-- **`services/ui/code/src/components/billing/usage-billing-view.tsx`:**
-  - Uses semantic design tokens only (`bg-card`, `bg-background`, `bg-muted`, `text-foreground`, `text-muted-foreground`, `border-border`, `Badge`, `Button`, `Card`, `Input`, `Label`, `Tabs`).
-  - **KPI Strip:**
-    - `data-testid="billing-balance-card"`: Current Prepaid Credit Balance (`$500.00`), status badge (`Healthy` / `Low Balance` / `Depleted`), and 30% margin / metered rate note.
-    - `data-testid="billing-spend-card"`: Total Billed Spend, Total Tokens (`llm` + `chat` + `supervision`), and Tavus Video Seconds.
-    - `data-testid="billing-payment-method-card"`: Saved card on file (`Visa •••• 4242 · exp 12/2029` or `No card on file`) with `Add / Update Card` (`data-testid="billing-setup-card-btn"`) and `Stripe Billing Portal` (`data-testid="billing-portal-btn"`) buttons for admins.
-    - `data-testid="billing-autoreload-card"`: Auto-Reload status badge (`Enabled` / `Disabled`), threshold, and pack summary.
-  - **Three In-View Tabs (`Buy Credits & Settings` | `Usage Breakdown` | `Credit Ledger & Invoices`):**
-    1. **`Buy Credits & Settings` (`data-testid="billing-tab-packs"`):**
-       - Credit pack cards (`data-testid="credit-pack-starter_100"`, `credit-pack-growth_500`, `credit-pack-scale_2000`, `credit-pack-enterprise_10000`, `credit-pack-custom`) showing Pay amount, Bonus badge (`+5%`, `+10%`, `+15%`), Credited USD, and **Buy Credits** button (`data-testid="billing-buy-credits-btn"`).
-       - Auto-Reload configuration card (`data-testid="billing-autoreload-form"`) with enable toggle (`data-testid="autoreload-toggle"`), threshold input (`data-testid="autoreload-threshold-input"`), reload pack selector (`data-testid="autoreload-pack-select"`), **Save Auto-Reload Settings** button (`data-testid="autoreload-save-btn"`), and **Trigger Reload Now** button (`data-testid="autoreload-trigger-btn"`).
-       - Read-only notice for non-admin users (`data-testid="billing-readonly-notice"`).
-    2. **`Usage Breakdown` (`data-testid="billing-tab-usage"`):**
-       - Spend & volume by **Source Category** (`Agent Runs`, `Agent Supervisor`, `In-App Chat`, `MCP Tool Calls`, `Tavus Video`), **Department Swimlane**, and **Agent / Model**.
-    3. **`Credit Ledger & Invoices` (`data-testid="billing-tab-ledger"`):**
-       - Chronological table (`data-testid="billing-ledger-row"`) showing timestamp, type badge (`seed_grant`, `checkout_purchase`, `auto_reload`, `usage_debit`), description, credit delta (`+$525.00` / `-$0.0210`), resulting balance, and Stripe Invoice link when present.
+### 4. Ception Labs `backoffice` Backend & Standalone SPA (`aiorg/backoffice.py`, `aiorg/backoffice_auth.py`, `handlers/backoffice.py`, `services/backoffice/`)
+- **Backoffice REST API (`/v1/backoffice/*`):**
+  - `GET /v1/backoffice/me`: verifies staff identity (`brooks@ceptionlabs.ai` / `dev-staff`).
+  - `GET /v1/backoffice/overview`: platform-wide P&L (Prepaid Cash Collected, Unearned Token Liability, Earned Consumption Revenue, Metered COGS by provider/category, Realized Gross Profit & Margin %, Top-Down `Project=aiorg` AWS Cost Explorer & `$50` Budget summary, Net Margin, and per-tenant rollup).
+  - `GET /v1/backoffice/rates`, `PATCH /v1/backoffice/rates/{meter_key}`, `POST /v1/backoffice/rates/sync`: inspect, update, and sync materialized `provider_base_costs` (requires `reason` on PATCH).
+  - `GET /v1/backoffice/margins`, `PATCH /v1/backoffice/margins/global`, `PUT /v1/backoffice/tenants/{tenant_id}/margins`: inspect and update global category `margin_pct` (`normal_node`, `special_node`, `tavus`, `document`, `compute`) and per-tenant `margin_pct` overrides (requires `reason`).
+  - `GET /v1/backoffice/tenants`, `GET /v1/backoffice/tenants/{tenant_id}`, `POST /v1/backoffice/tenants/{tenant_id}/adjust-tokens`, `POST /v1/backoffice/tenants/{tenant_id}/flag-deletion`, `POST /v1/backoffice/tenants/{tenant_id}/restore`, `POST /v1/backoffice/tenants/{tenant_id}/purge`: tenant drilldown, manual AIOrg Token adjustments, and `docs/devops_plan.md` §9.5 flag/restore/purge lifecycle (all requiring `reason` and logging to `backoffice_audit_log` + security audit log).
+  - `GET /v1/backoffice/audit-log`: returns immutable staff audit log entries.
+- **Standalone Backoffice SPA (`services/backoffice/code/`):**
+  - React 19 + Vite 8 + Tailwind v4 + shadcn/ui on port `3002`, sharing the semantic token system (`src/index.css` + `scripts/check-tokens.mjs`).
+  - 4 primary navigation tabs:
+    1. **`P&L, Usage & AWS Cost` (`data-testid="backoffice-tab-overview"`):** Cash vs. Earned Revenue, COGS, Gross Profit, `Project=aiorg` AWS Cost Explorer service breakdown + `$50` Budget bar, and usage burn by category/provider.
+    2. **`Rates & Margins` (`data-testid="backoffice-tab-rates"`):** Materialized `provider_base_costs` table with **Sync Provider Rates** button and inline rate editing, plus Global Category Margin % cards (`normal_node`, `special_node`, `tavus`, `document`, `compute`).
+    3. **`Tenants & Lifecycle` (`data-testid="backoffice-tab-tenants"`):** Tenant table & detail drawer with per-tenant `margin_pct` overrides, manual AIOrg Token grant/debit, and §9.5 **Flag for Deletion (30d)** / **Restore** / **Immediate Purge** controls (with mandatory `reason` input).
+    4. **`Audit Log` (`data-testid="backoffice-tab-audit"`):** Append-only staff action log showing timestamp, staff actor, target tenant, action, before/after state, and `reason`.

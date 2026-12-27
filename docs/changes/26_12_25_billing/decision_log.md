@@ -5,59 +5,41 @@
 
 ## Context
 
-`usage_events` already records token and video consumption across `agent_run`, `agent_session`, `embedding`, `mcp_tool`, and `chat_turn` (including `Agent Supervisor` under `metadata.category = 'supervision'`), but `UsageMeter.check_allowance()` in `services/api/code/aiorg/metering.py` is stubbed (`return True`), `tenants` has no Stripe customer, card-on-file, or prepaid balance state, and the `Usage & Billing` left-nav button in `services/ui/code/src/components/app-shell.tsx` is unwired.
-
-Per the Ception Labs operating plan (`../CeptionLabs/business-plan/operating-plan.md`) and the Stripe implementation planner (`guide_id: iguide_61W06Eucfz2Bo6nvH41AbVXpsaHi6`), AIOrg is sold on metered consumption with buy-ahead credits at volume discounts, a 30% gross margin target (`billed_usd = raw_cost_usd / 0.70`), zero PCI footprint (Stripe Hosted Checkout + Customer Portal + saved card on file), and optional automatic off-session top-up via Stripe Invoicing.
+`usage_events` records partial usage today, `UsageMeter.check_allowance()` in `services/api/code/aiorg/metering.py` is stubbed (`return True`), `llm.py` uses a hardcoded `_MODEL_PRICING_PER_MILLION` dict, non-LLM resources (Tavus video cost, document commits/storage, and Lambda compute seconds) are not unified into token burn, the `Usage & Billing` left-nav button in `services/ui` is unwired, and Ception Labs has no internal control plane (`backoffice`) to manage rates, margins, P&L / AWS cost telemetry, or `docs/devops_plan.md` §9.5 tenant offboarding.
 
 ## Decisions Made
 
-1. **Prepaid USD Credit Balance + 30% Gross Margin Metering:**
-   - Denominate tenant balances in **USD credits** (`tenants.credit_balance_usd`) rather than provider-specific token units so Claude tokens, Gemini tokens, embeddings, and Tavus video seconds draw down a single balance.
-   - Store provider COGS in `usage_events.raw_cost_usd` and customer-billed charge in `usage_events.cost_usd = round(raw_cost_usd / 0.70, 6)` (30% gross margin).
-2. **Tiered Buy-Ahead Credit Packs with Volume Bonuses:**
-   - `starter_100`: Pay `$100` → `$100` credit (`0%` bonus)
-   - `growth_500`: Pay `$500` → `$525` credit (`+5%` bonus)
-   - `scale_2000`: Pay `$2,000` → `$2,200` credit (`+10%` bonus)
-   - `enterprise_10000`: Pay `$10,000` → `$11,500` credit (`+15%` bonus)
-   - `custom`: Custom USD purchase (`$25`–`$100,000`), earning the bonus tier corresponding to the purchase amount.
-   - Seed `dogfood` with `$500.00` initial credit balance (`seed_grant`) so local dogfooding works out of the box.
-3. **Zero-PCI Card-on-File & Off-Session Auto-Reload via Stripe Invoicing:**
-   - Manual purchases use **Stripe Hosted Checkout** (`mode="payment"`, `payment_intent_data.setup_future_usage="off_session"`, `invoice_creation.enabled=true`).
-   - Adding/replacing a card without a purchase uses **Stripe Hosted Checkout** (`mode="setup"`), and ongoing card/invoice self-service uses **Stripe Billing Portal** (`POST /v1/billing_portal/sessions`).
-   - Optional **Auto-Reload** triggers an off-session Stripe Invoice (`POST /v1/invoiceitems` + `POST /v1/invoices` with `auto_advance=true` and `collection_method="charge_automatically"`) when `credit_balance_usd` falls below `auto_reload_threshold_usd`.
-4. **Role-Scoped `Usage & Billing` Access:**
-   - All authenticated users can open `Usage & Billing` and view balance, usage breakdowns, and ledger history (`GET /v1/billing/overview`).
-   - Only Tenant Admins (`is_admin = true`) can purchase credit packs, save/replace payment methods, change auto-reload settings, or launch the Stripe Billing Portal.
-5. **Scope Boundary:**
-   - Scope this change to **AIOrg Usage & Billing with Stripe** plus the **Ception Labs Platform Admin API & UI** (employee-only access, global + per-tenant rate controls across normal nodes, special nodes, Tavus, and documents, and platform reporting for revenue, profit, cost, usage, and AWS billing insight); defer Customer CRM product-usage metering streams to a subsequent change.
-6. **DevOps Plan Integration:**
-   - Cherry-picked `docs/devops_plan.md` (`104bf21`, `af3be4b`) from `origin/2026-12-24_devop` into `26_12_25_billing`.
-
-## Open Questions (Pending)
-
-| Question | Options / Recommendation |
-|----------|--------------------------|
-| How should the Ception Labs Platform Admin UI and employee authorization (`is_platform_admin`) be structured? | Recommended: In-app Platform Admin view in `services/ui` gated by `PLATFORM_ADMIN_ALLOWLIST` + `platform_admins` table (or separate `/admin` route/app). |
-| How should global and per-tenant rate settings and document metering be modeled? | Recommended: Provider unit cost + target margin % (with explicit sell-rate override), billing documents per commit + stored KB/embeddings. |
-| Which `docs/devops_plan.md` operations should ship in Platform Admin in this change? | Recommended: Include §9.5 tenant flag/restore/purge + manual credit adjustments + §8.4 AWS Cost Explorer/Budget insight now; keep §9.6 DSAR deferred per `devops_plan.md`. |
-
-## Assumptions
-
-- Local development uses `Ception Labs LLC sandbox` (`acct_1UqSt3AbVXpsaHi6`) via Dashlane references in `devops/local/.env`, while offline unit/E2E tests can run deterministically without requiring live browser redirects to `checkout.stripe.com`.
+1. **Holistic `AIOrg Token` Currency (`10,000 AIOrg Tokens = $1.00`):**
+   - Everything a tenant consumes in AIOrg — LLM input/output/thinking/search tokens, `Agent Supervisor` runs, Tavus `video_seconds`, document commits & S3/DB storage KB, vector embeddings, and execution `lambda_gb_seconds` (including zero-LLM `python_connector` runs) — converts into **AIOrg Token** burn (`aiorg_tokens = billed_usd * 10000`) against `tenants.token_balance`.
+   - Customers in `services/ui` see **AIOrg Tokens** across all balance, node, department, and usage breakdown surfaces, and only see USD on Stripe pack purchases and invoices.
+   - Seed `dogfood` with **`5,000,000 AIOrg Tokens`** (`$500.00` value, `seed_grant`).
+2. **Materialized `provider_base_costs` + Cost+ Category `margin_pct` (No Static Sell Prices):**
+   - Because raw Bedrock, Anthropic, Gemini, and Tavus responses return token counts or seconds rather than USD cost, AIOrg materializes vendor unit rates in Postgres (`provider_base_costs`), synced regularly and editable in `backoffice` (replacing `_MODEL_PRICING_PER_MILLION` in `llm.py`).
+   - Customer pricing is strictly **cost+ margin** (`billed_usd = raw_cost_usd / (1 - margin_pct)`), configured as global default `margin_pct` (default `30%`) and per-tenant `margin_pct` overrides across 5 workload categories: `normal_node`, `special_node`, `tavus`, `document`, and `compute`.
+3. **Tiered Buy-Ahead AIOrg Token Packs & Off-Session Auto-Reload via Stripe:**
+   - `starter_100`: Pay `$100` (`0%` bonus) → `1,000,000 AIOrg Tokens`
+   - `growth_500`: Pay `$500` (`+5%` bonus) → `5,250,000 AIOrg Tokens`
+   - `scale_2000`: Pay `$2,000` (`+10%` bonus) → `22,000,000 AIOrg Tokens`
+   - `enterprise_10000`: Pay `$10,000` (`+15%` bonus) → `115,000,000 AIOrg Tokens`
+   - `custom`: Custom USD purchase (`$25`–`$100,000`), earning tier-matched bonus and `paid_usd * (1 + bonus) * 10,000` AIOrg Tokens.
+   - Zero-PCI card handling via Stripe Hosted Checkout (`payment` with `setup_future_usage="off_session"` and `setup` mode), Stripe Billing Portal, and off-session Stripe Invoicing for automatic reload.
+4. **Standalone Ception Labs `backoffice` Service (`services/backoffice`, `/v1/backoffice/*`):**
+   - Named **`backoffice`** (`services/backoffice` on `:3002` / `backoffice.aiorg.ceptionlabs.ai`, `/v1/backoffice/*`) to avoid colliding with customer `admin`, `supervisor`, or `operations`.
+   - Enforces 5 security practices: (1) separate SPA bundle & CORS origin, (2) disjoint staff token audience (`aud: aiorg-backoffice`) and `backoffice_staff` allowlist rejecting all customer tokens, (3) `SECURITY DEFINER` cross-tenant DB functions keeping `app_user` RLS intact, (4) mandatory `reason` + append-only `backoffice_audit_log` (and 365-day `aiorg-prod-security-audit` log), and (5) future edge CIDR allowlisting (`BACKOFFICE_ALLOWED_CIDRS` noted as a future todo).
+   - Provides P&L (Cash Collected, Unearned Token Liability, Earned Revenue, Metered COGS, Gross Profit), `Project=aiorg` AWS Cost Explorer & `$50` Budget insight (`docs/devops_plan.md` §8.4), provider base-cost sync/editing, global + per-tenant category `margin_pct` controls, manual token adjustments, and `docs/devops_plan.md` §9.5 tenant flag/restore/purge controls.
 
 ## Open Questions Resolved
 
 | Question | Answer |
 |----------|--------|
-| How should customer buy-ahead balances be denominated? | USD credit balance / prepaid packs with volume discounts and 30% gross margin over provider cost. |
-| Should tenants support automatic off-session top-up? | Yes — support both manual Hosted Checkout buy-ahead packs and optional off-session auto-reload via Stripe Invoicing when balance drops below a threshold. |
-| Who can access `Usage & Billing`? | All users can view usage telemetry; only Tenant Admins (`is_admin`) can buy credits, manage cards/auto-reload, or open the Stripe Portal. |
-| Should Customer CRM metering be in this change? | No — scope this change to AIOrg Usage & Billing with Stripe first. |
+| How should the internal Ception Labs admin system be named and hosted? | Named **`backoffice`** (`services/backoffice` on `:3002` / `backoffice.aiorg.ceptionlabs.ai` + `/v1/backoffice/*`) as a standalone SPA and API boundary with disjoint staff auth and audit logging; hold CIDR filtering as a future todo. |
+| How should rates, margins, and holistic costs be modeled? | Materialize vendor unit costs in `provider_base_costs` (synced regularly + editable in `backoffice`), apply global + per-tenant cost+ `margin_pct` across `normal_node`, `special_node`, `tavus`, `document`, and `compute`, and convert everything into **AIOrg Token** burn at **`10,000 AIOrg Tokens = $1.00`**. |
+| Which `docs/devops_plan.md` operations and cost metrics belong in `backoffice` now? | Include per-execution Lambda compute + S3/document metering, bottom-up vs. top-down `Project=aiorg` AWS Cost Explorer / `$50` Budget insight (§8.4), manual token adjustments, and §9.5 tenant flag/restore/purge controls; keep §9.6 individual DSAR deferred. |
 
 ## References
 
+- `docs/devops_plan.md` (§8.4, §9.5, §9.6, §13.1.1)
 - `docs/prd/prd.md` (§ Metering and billing)
 - `docs/architecture/api_contract.md`
 - `docs/architecture/data_architecture.md`
 - `../CeptionLabs/business-plan/operating-plan.md` (§2 Commercial model)
-- Stripe MCP `stripe_implementation_planner` (`guide_id: iguide_61W06Eucfz2Bo6nvH41AbVXpsaHi6`)

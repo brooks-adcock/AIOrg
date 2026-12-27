@@ -1,30 +1,32 @@
 {
   "branch": "26_12_25_billing",
   "created": "2026-12-25",
-  "goal": "Implement AIOrg Usage & Billing with Stripe (zero-PCI Hosted Checkout buy-ahead USD credit packs with volume bonuses, saved card on file via setup_future_usage/Setup mode and Customer Portal, automatic off-session reload via Stripe Invoicing, 30% gross margin usage metering and hard 402 allowance enforcement in UsageMeter, and the left-nav Usage & Billing UI view).",
+  "goal": "Implement holistic AIOrg Token metering (10,000 AIOrg Tokens = $1.00 across LLM nodes, Agent Supervisor, Tavus video, document commits/storage/embeddings, and Lambda compute seconds), customer Usage & Billing with Stripe in services/ui, and the standalone Ception Labs backoffice service (services/backoffice on :3002 + /v1/backoffice/*) for materialized provider base-cost sync, global and per-tenant cost+ margin controls, USD + Token P&L and AWS Cost Explorer/Budget insight, manual token adjustments, and devops_plan.md §9.5 tenant flag/restore/purge lifecycle.",
   "non_goals": [
-    "Customer CRM product-usage metering streams (deferred to a separate change after AIOrg Usage & Billing ships)",
+    "Customer CRM product-usage metering streams (deferred to a separate change)",
+    "Individual user and CRM contact DSAR export and LLM transcript redaction (deferred per docs/devops_plan.md §9.6)",
+    "Enforcing production CIDR filtering on /v1/backoffice/* (noted as a future todo when prod VPN/static egress is provisioned)",
     "Handling raw credit card numbers or PCI-scoped card elements inside AIOrg (all payment collection and card management uses Stripe Hosted Checkout and Stripe Billing Portal)",
-    "Per-seat subscription billing (AIOrg bills strictly on metered consumption against prepaid USD credits)"
+    "Per-seat subscription billing or static per-tenant sell_unit_price_usd overrides (AIOrg bills strictly on metered AIOrg Token consumption using materialized provider base costs + cost+ margin %)"
   ],
   "constraints": [
     "Implementation delegees never write or modify test files; separate spec-driven test delegees write unit, integration, and Playwright E2E tests directly from the spec",
     "Store Stripe credentials in devops/local/.env strictly as Dashlane references (STRIPE_SECRET_KEY=dl://0F713D87-D0AB-4857-B9B6-93F674253F8D/content and STRIPE_PUBLISHABLE_KEY=dl://C47BBCDF-C61B-43AD-B6BC-12723C3D7B63/content); never commit raw secret values",
-    "Prepaid balances are denominated in USD credits (tenants.credit_balance_usd, seeded to $500.00 on dogfood) and drawn down by usage_events at a 30% gross margin target (billed cost_usd = raw_cost_usd / 0.70)",
-    "Credit pack tiers offer volume bonuses: Starter $100 ($100 credits, 0% bonus), Growth $500 ($525 credits, +5% bonus), Scale $2,000 ($2,200 credits, +10% bonus), Enterprise $10,000 ($11,500 credits, +15% bonus), plus Custom Amount ($25–$100,000 with matching tier bonus)",
-    "All authenticated users can view Usage & Billing telemetry and ledger history, while mutating billing actions (buying credit packs, saving/updating payment methods, configuring auto-reload, or opening the Stripe Billing Portal) require Tenant Admin (is_admin = true)",
-    "UsageMeter.check_allowance enforces credit_balance_usd > 0 (and monthly_token_budget when set), returning 402 Payment Required on manual agent runs, chat turns, and specialist session starts, and failing pending worker runs cleanly when balance is exhausted",
-    "UI adheres strictly to docs/architecture/ui_framework.md design tokens (no raw hex or arbitrary Tailwind values)"
+    "Prepaid customer balances are denominated in AIOrg Tokens at 10,000 AIOrg Tokens = $1.00 (tenants.token_balance, seeded to 5,000,000 AIOrg Tokens / $500.00 on dogfood) and drawn down holistically across normal_node, special_node, tavus, document, and compute events using materialized provider_base_costs and cost+ margin_pct (billed cost_usd = raw_cost_usd / (1 - margin_pct / 100), aiorg_tokens = cost_usd * 10000)",
+    "Token pack tiers offer volume bonuses: Starter $100 (1,000,000 AIOrg Tokens, 0% bonus), Growth $500 (5,250,000 AIOrg Tokens, +5% bonus), Scale $2,000 (22,000,000 AIOrg Tokens, +10% bonus), Enterprise $10,000 (115,000,000 AIOrg Tokens, +15% bonus), plus Custom Amount ($25–$100,000 with tier-matched bonus)",
+    "Customer UI (services/ui) displays AIOrg Tokens across all balance and usage surfaces (showing USD only on Stripe pack purchases and invoices); all authenticated tenant users can view Usage & Billing telemetry, while mutating billing actions require Tenant Admin (is_admin = true)",
+    "Ception Labs backoffice (services/backoffice on :3002 and /v1/backoffice/*) is isolated from customer auth, rejecting all customer tokens (app, PAT, MCP) and requiring a verified backoffice_staff principal plus a non-empty reason on every mutating request recorded in backoffice_audit_log",
+    "Both services/ui and services/backoffice adhere strictly to docs/architecture/ui_framework.md semantic design tokens (passing oxlint + check-tokens.mjs)"
   ],
   "acceptance_checks": [
-    "Migration 011_usage_and_billing.sql applies cleanly on fresh and existing Postgres volumes, adding Stripe customer/card/auto-reload/credit_balance_usd columns to tenants, raw_cost_usd to usage_events, and the RLS-protected billing_ledger_entries table",
-    "POST /v1/seed/dogfood seeds the dogfood tenant with credit_balance_usd = 500.00 and an initial seed_grant row in billing_ledger_entries",
-    "usage_meter.record calculates billed cost_usd at a 30% gross margin over provider raw_cost_usd, decrements tenants.credit_balance_usd atomically, writes a usage_debit entry to billing_ledger_entries, and triggers off-session auto-reload invoicing when auto_reload_enabled is true and balance drops below auto_reload_threshold_usd",
-    "When tenants.credit_balance_usd <= 0, UsageMeter.check_allowance returns False and POST /v1/agents/{id}/run, POST /v1/chat/threads/{id}/messages, and POST /v1/embed/sessions return 402 Payment Required",
-    "GET /v1/billing/overview returns balance, saved card metadata, auto-reload settings, credit pack tiers, usage rollups (by source category, department, and agent), and billing ledger history for all authenticated users",
-    "Tenant Admins can call PATCH /v1/billing/settings, POST /v1/billing/checkout-session, POST /v1/billing/setup-session, POST /v1/billing/portal-session, and POST /v1/billing/auto-reload/trigger, while non-admin callers receive 403 Forbidden",
-    "POST /v1/webhooks/stripe verifies Stripe-Signature (or honors ALLOW_UNSIGNED_WEBHOOKS=1 in local dev) and idempotently processes checkout.session.completed, invoice.paid, invoice.payment_failed, and setup_intent.succeeded events to credit balances and update saved card metadata",
-    "The left-nav Usage & Billing view (view = 'billing') renders balance, spend breakdowns, credit pack purchase cards, auto-reload settings, card-on-file status, and ledger/invoice history, gated appropriately for admin vs. non-admin users"
+    "Migration 011_usage_and_billing.sql applies cleanly on fresh and existing Postgres volumes, adding token_balance, credit_balance_usd, Stripe customer/card/auto-reload, default_margin_pct, and §9.5 deletion status columns to tenants, creating provider_base_costs, billing_margin_rules, tenant_margin_overrides, billing_ledger_entries, backoffice_staff, and backoffice_audit_log, and extending usage_events with raw_cost_usd, aiorg_tokens, margin_pct, and category",
+    "POST /v1/seed/dogfood seeds the dogfood tenant with token_balance = 5000000 (credit_balance_usd = 500.00) and an initial seed_grant row in billing_ledger_entries",
+    "UsageMeter.record resolves raw_unit_cost_usd from provider_base_costs and effective margin_pct (tenant_margin_overrides -> tenants.default_margin_pct -> billing_margin_rules -> 30%), records holistic AIOrg Token burn across LLM runs, Agent Supervisor, chat, MCP tools, Tavus video_seconds, document commits/kilobytes, and execution lambda_gb_seconds, decrements tenants.token_balance atomically, writes a usage_debit ledger entry, and triggers off-session auto-reload invoicing when below threshold",
+    "When tenants.token_balance <= 0 or tenants.status != 'active', UsageMeter.check_allowance returns False and POST /v1/agents/{id}/run, POST /v1/chat/threads/{id}/messages, and POST /v1/embed/sessions return 402 Payment Required",
+    "GET /v1/billing/overview returns AIOrg Token balance, saved card metadata, auto-reload settings, token pack tiers, usage rollups in AIOrg Tokens, and ledger history for all authenticated tenant users, while PATCH /v1/billing/settings, POST /v1/billing/checkout-session, POST /v1/billing/setup-session, POST /v1/billing/portal-session, and POST /v1/billing/auto-reload/trigger enforce Tenant Admin (is_admin = true)",
+    "POST /v1/webhooks/stripe verifies Stripe-Signature (or honors ALLOW_UNSIGNED_WEBHOOKS=1 in local dev) and idempotently processes checkout.session.completed, invoice.paid, invoice.payment_failed, and setup_intent.succeeded events",
+    "/v1/backoffice/* rejects customer tokens with 401/403, serves platform P&L + Project=aiorg AWS Cost Explorer/Budget insight, syncs and edits provider_base_costs, updates global and per-tenant category margin_pct overrides, executes manual token adjustments and §9.5 tenant flag/restore/purge operations, and records every mutation with a mandatory reason in backoffice_audit_log",
+    "The customer Usage & Billing view in services/ui (:3000) and the standalone Ception Labs Backoffice SPA in services/backoffice (:3002) pass lint/build and Playwright E2E verification"
   ],
   "touch_list": {
     "modify": [
@@ -32,9 +34,13 @@
       "services/docker-compose.dev.yml",
       "services/db/Dockerfile.dev",
       "services/api/code/aiorg/metering.py",
+      "services/api/code/aiorg/llm.py",
       "services/api/code/aiorg/executor.py",
       "services/api/code/aiorg/supervisor/runner.py",
       "services/api/code/aiorg/chat.py",
+      "services/api/code/aiorg/mcp_tools.py",
+      "services/api/code/aiorg/commit.py",
+      "services/api/code/specialist_agents/tavus_sdr.py",
       "services/api/code/aiorg/nodes.py",
       "services/api/code/aiorg/seed.py",
       "services/api/code/handlers/nodes.py",
@@ -49,15 +55,30 @@
       "docs/architecture/auth.md",
       "docs/architecture/data_architecture.md",
       "docs/architecture/data_dictionary.md",
+      "docs/devops_plan.md",
       "docs/decisions.md"
     ],
     "create": [
       "services/db/migrations/011_usage_and_billing.sql",
       "services/api/code/aiorg/billing.py",
+      "services/api/code/aiorg/backoffice_auth.py",
+      "services/api/code/aiorg/backoffice.py",
       "services/api/code/handlers/billing.py",
+      "services/api/code/handlers/backoffice.py",
       "services/api/code/tests/test_billing.py",
+      "services/api/code/tests/test_backoffice.py",
       "services/ui/code/src/components/billing/usage-billing-view.tsx",
       "services/ui/code/e2e/billing.spec.ts",
+      "services/backoffice/Dockerfile.dev",
+      "services/backoffice/start.sh",
+      "services/backoffice/code/package.json",
+      "services/backoffice/code/tsconfig.json",
+      "services/backoffice/code/vite.config.ts",
+      "services/backoffice/code/index.html",
+      "services/backoffice/code/scripts/check-tokens.mjs",
+      "services/backoffice/code/src/index.css",
+      "services/backoffice/code/src/main.tsx",
+      "services/backoffice/code/src/App.tsx",
       "scripts/setup_stripe_sandbox.py",
       "docs/changes/26_12_25_billing/prd.md",
       "docs/changes/26_12_25_billing/approach.md",
@@ -74,6 +95,7 @@
     "Implementation delegees never write or edit test files; separate spec-driven test delegees write unit, integration, and Playwright E2E tests from the spec",
     "Card numbers and CVC never touch AIOrg servers or UI; all payment collection and card management uses Stripe Hosted Checkout, Stripe Billing Portal, and off-session Stripe Invoices",
     "Every Stripe webhook event (stripe_event_id) is processed idempotently so duplicate webhook deliveries never double-credit a tenant's balance",
-    "All UI components use semantic design tokens from services/ui/code/src/index.css and pass npm run lint (oxlint + check-tokens.mjs)"
+    "Customer tokens are unconditionally rejected by /v1/backoffice/*, and every mutating backoffice action requires a non-empty reason persisted in backoffice_audit_log",
+    "All UI components in services/ui and services/backoffice use semantic design tokens and pass npm run lint (oxlint + check-tokens.mjs)"
   ]
 }
