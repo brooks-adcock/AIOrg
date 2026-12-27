@@ -4,13 +4,13 @@
 
 1. **Cherry-Picked DevOps Plan:** `104bf21` and `af3be4b` from `origin/2026-12-24_devop` (`docs/devops_plan.md`) are on `26_12_25_billing`.
 2. **Holistic `AIOrg Token` Economy (`10,000 AIOrg Tokens = $1.00`):**
-   - Customers buy and hold **AIOrg Tokens** (`tenants.token_balance`, seeded to `5,000,000 AIOrg Tokens` = `$500.00` on `dogfood`).
-   - All resource usage — LLM tokens (`normal_node`, `special_node`), Tavus `video_seconds` (`tavus`), document commits & S3/DB storage KB + embeddings (`document`), and Lambda/worker compute duration (`compute`: `lambda_gb_seconds`, including `python_connector` runs) — calculates `raw_cost_usd` from materialized `provider_base_costs`, applies cost+ `margin_pct` (`billed_usd = raw_cost_usd / (1 - margin_pct)`), and debits `aiorg_tokens = billed_usd * 10000`.
+   - Customers buy and hold **AIOrg Tokens** (`tenants.token_balance`, seeded to `5,000,000 AIOrg Tokens` on `dogfood`; no redundant USD balance columns).
+   - All resource usage — LLM tokens (`agent_run`, `chat_turn`, `mcp_tool`), Tavus `video_seconds` (`agent_session`), document commits & S3/DB storage KB + embeddings (`document_commit`, `embedding`), and Lambda/worker compute duration (`compute`: `lambda_gb_seconds`, including `python_connector` runs) — calculates `raw_cost_usd` from materialized `provider_base_costs`, applies the tenant's effective cost+ `margin_pct` (`coalesce(tenants.margin_pct, platform_billing_settings.default_margin_pct, 30.00)`), and debits `aiorg_tokens = cost_usd * 10000`.
    - Customer UI (`services/ui`) shows **AIOrg Tokens** on all usage/balance surfaces and USD only on Stripe pack purchases and invoices.
 3. **Ception Labs `backoffice` (`services/backoffice` on `:3002`, `/v1/backoffice/*`):**
    - Standalone SPA + API prefix restricted strictly to authorized Ception Labs staff (`BACKOFFICE_STAFF_ALLOWLIST` + `backoffice_staff` table, disjoint `aud: aiorg-backoffice`).
    - Materialized `provider_base_costs` table with regular + on-demand sync (`POST /v1/backoffice/rates/sync`) and inline editing.
-   - Global default `margin_pct` (default `30%`) and per-tenant `margin_pct` overrides across `normal_node`, `special_node`, `tavus`, `document`, and `compute`.
+   - Single global default margin (`platform_billing_settings.default_margin_pct = 30.00`) and nullable per-tenant override (`tenants.margin_pct`).
    - Full USD + AIOrg Token P&L, bottom-up COGS vs. top-down `Project=aiorg` AWS Cost Explorer & `$50` Budget insight (`docs/devops_plan.md` §8.4), manual token adjustments, `docs/devops_plan.md` §9.5 tenant flag/restore/purge lifecycle, and append-only `backoffice_audit_log` with mandatory `reason`.
 
 ## Future Todos (Out of Scope for This Change)
