@@ -2,26 +2,15 @@
 @import "tw-animate-css";
 
 /* ============================================================================
-   AIOrg design tokens — the ONLY source of color, radius, and spacing scale.
-   Rules for humans and agents:
-   - Never write a raw hex / rgb / oklch color in a component. Use a token.
-   - Never use arbitrary Tailwind VALUES (hardcoded colors or pixel/rem sizes
-     in square brackets). Arbitrary variant selectors and var() token refs are
-     fine. The token lint enforces this.
-   - To rebrand, change --brand below; everything keyed to --primary follows.
-   - Domain tokens (--node-*, --status-*) mirror the data model (node_kind,
-     agent_runs.status). Use them on the canvas, never ad-hoc colors.
-   See services/ui/AGENTS.md and docs/architecture/ui_framework.md.
+   Ception Labs Backoffice design tokens — the ONLY source of color, radius,
+   and spacing scale. Never write raw colors or arbitrary values in components.
    ========================================================================== */
 
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --chat-sidebar-width: 24rem;
-  --context-dialog-height: 90vh;
   --radius: 0.625rem;
 
-  /* Swappable brand accent (placeholder: indigo). Change these two to rebrand. */
   --brand: oklch(0.55 0.2 272);
   --brand-foreground: oklch(0.985 0 0);
 
@@ -40,26 +29,11 @@
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
   --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
   --ring: var(--brand);
 
-  /* Data-viz categorical ramp (see dataviz guidance; validated placeholders). */
-  --chart-1: oklch(0.55 0.2 272);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-
-  /* Graph node kinds (contexts.node_kind + executor_kind) */
-  --node-document: oklch(0.6 0.118 220);
-  --node-guidance: oklch(0.58 0.12 140);
-  --node-collection: oklch(0.65 0.12 180);
-  --node-agent-llm: var(--brand);
-  --node-agent-specialist: oklch(0.62 0.14 320);
-  --node-connector: oklch(0.7 0.17 70);
-
-  /* Run statuses (agent_runs.status) */
   --status-pending: oklch(0.72 0.14 85);
   --status-running: oklch(0.6 0.16 240);
   --status-succeeded: oklch(0.62 0.16 150);
@@ -76,14 +50,6 @@
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
   --sidebar-ring: var(--brand);
-
-  /* Canvas surface for the graph editor */
-  --canvas: oklch(0.985 0 0);
-  --canvas-grid: oklch(0.9 0 0);
-
-  --lane-band-a: oklch(0.95 0.004 265 / 55%);
-  --lane-band-b: oklch(0.915 0.006 265 / 45%);
-  --lane-border: oklch(0.86 0.005 265 / 70%);
 }
 
 .dark {
@@ -105,22 +71,10 @@
   --accent: oklch(0.269 0.004 265);
   --accent-foreground: oklch(0.985 0 0);
   --destructive: oklch(0.704 0.191 22.216);
+  --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: var(--brand);
-
-  --chart-1: oklch(0.62 0.19 272);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-
-  --node-document: oklch(0.68 0.12 220);
-  --node-guidance: oklch(0.74 0.12 140);
-  --node-collection: oklch(0.72 0.12 180);
-  --node-agent-llm: var(--brand);
-  --node-agent-specialist: oklch(0.72 0.12 320);
-  --node-connector: oklch(0.75 0.16 70);
 
   --status-pending: oklch(0.78 0.14 85);
   --status-running: oklch(0.68 0.16 240);
@@ -138,13 +92,6 @@
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: var(--brand);
-
-  --canvas: oklch(0.14 0.004 265);
-  --canvas-grid: oklch(0.28 0.004 265);
-
-  --lane-band-a: oklch(0.22 0.006 265 / 55%);
-  --lane-band-b: oklch(0.175 0.006 265 / 45%);
-  --lane-border: oklch(1 0 0 / 12%);
 }
 
 @theme inline {
@@ -168,24 +115,12 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-brand: var(--brand);
   --color-brand-foreground: var(--brand-foreground);
-
-  --color-chart-1: var(--chart-1);
-  --color-chart-2: var(--chart-2);
-  --color-chart-3: var(--chart-3);
-  --color-chart-4: var(--chart-4);
-  --color-chart-5: var(--chart-5);
-
-  --color-node-document: var(--node-document);
-  --color-node-guidance: var(--node-guidance);
-  --color-node-collection: var(--node-collection);
-  --color-node-agent-llm: var(--node-agent-llm);
-  --color-node-agent-specialist: var(--node-agent-specialist);
-  --color-node-connector: var(--node-connector);
 
   --color-status-pending: var(--status-pending);
   --color-status-running: var(--status-running);
@@ -194,13 +129,6 @@
   --color-status-failed: var(--status-failed);
   --color-status-blocked: var(--status-blocked);
   --color-status-off: var(--status-off);
-
-  --color-canvas: var(--canvas);
-  --color-canvas-grid: var(--canvas-grid);
-
-  --color-lane-band-a: var(--lane-band-a);
-  --color-lane-band-b: var(--lane-band-b);
-  --color-lane-border: var(--lane-border);
 
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
@@ -212,45 +140,12 @@
   --color-sidebar-ring: var(--sidebar-ring);
 }
 
-/* Selected edges paint at z-index 1000, above the label layer unless handles are raised. */
-.react-flow__edgelabel-renderer {
-  z-index: 1001;
-}
-
-.react-flow__nodes {
-  z-index: 1002;
-}
-
-.react-flow__edge-routedStep .react-flow__edge-interaction {
-  pointer-events: none;
-}
-
-.react-flow__edge-routedStep .react-flow__edge-path {
-  transition: stroke 120ms ease, stroke-width 120ms ease;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .react-flow__edge.animated path {
-    animation: none;
-  }
-}
-
-.react-flow__edges > svg:has([data-edge-active="true"]) {
-  z-index: 1000 !important;
-}
-
-.react-flow__viewport-portal {
-  z-index: -1;
-  pointer-events: none;
-}
-
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground;
-    font-synthesis-weight: none;
-    text-rendering: optimizeLegibility;
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 }

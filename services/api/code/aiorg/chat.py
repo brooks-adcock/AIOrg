@@ -856,28 +856,16 @@ def iter_chat_turn_events(
                 },
             ),
         )
-        elapsed = max(0.01, time.monotonic() - turn_started)
-        gb_seconds = max(
-            Decimal("0.01"),
-            Decimal(str(elapsed)).quantize(Decimal("0.001")),
-        )
-        usage_meter.record(
+        usage_meter.record_compute(
             conn,
-            UsageEvent(
-                tenant_id=auth.tenant_id,
-                provider="aws",
-                meter_kind="lambda_gb_seconds",
-                meter_key="aws:lambda_gb_seconds",
-                quantity=gb_seconds,
-                unit="gb_second",
-                source_type="compute",
-                source_id=assistant_msg_id,
-                metadata={
-                    "thread_id": str(thread_id),
-                    "model": active_model,
-                    "origin": "chat_turn",
-                },
-            ),
+            tenant_id=auth.tenant_id,
+            source_id=assistant_msg_id,
+            duration_seconds=time.monotonic() - turn_started,
+            metadata={
+                "thread_id": str(thread_id),
+                "model": active_model,
+                "origin": "chat_turn",
+            },
         )
 
     serialized_assistant = _message_dict(

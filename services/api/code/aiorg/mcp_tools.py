@@ -1812,23 +1812,11 @@ def record_mcp_tool_usage(
             metadata=meta,
         ),
     )
-    elapsed = max(0.01, float(duration_seconds or 0.0))
-    gb_seconds = max(
-        Decimal("0.01"),
-        Decimal(str(elapsed)).quantize(Decimal("0.001")),
-    )
-    usage_meter.record(
+    usage_meter.record_compute(
         conn,
-        UsageEvent(
-            tenant_id=auth.tenant_id,
-            source_type="compute",
-            provider="aws",
-            meter_kind="lambda_gb_seconds",
-            meter_key="aws:lambda_gb_seconds",
-            quantity=gb_seconds,
-            unit="gb_second",
-            metadata={"tool": tool_name, "ok": ok, "origin": "mcp_tool"},
-        ),
+        tenant_id=auth.tenant_id,
+        duration_seconds=float(duration_seconds or 0.0),
+        metadata={"tool": tool_name, "ok": ok, "origin": "mcp_tool"},
     )
 
 

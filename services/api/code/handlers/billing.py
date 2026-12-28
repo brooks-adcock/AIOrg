@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from aiorg import billing, db
@@ -18,6 +18,7 @@ class BillingSettingsPatchBody(BaseModel):
     auto_reload_threshold_tokens: float | None = None
     auto_reload_pack_id: str | None = None
     billing_email: str | None = None
+    clear_billing_email: bool = False
     monthly_token_budget: int | None = None
     clear_monthly_token_budget: bool = False
 
@@ -50,9 +51,10 @@ def _http_from_billing_error(exc: Exception) -> HTTPException:
     raise exc
 
 
-def _require_admin(auth: AuthContext) -> None:
+def _require_admin(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
     if not auth.is_admin:
         raise HTTPException(status_code=403, detail="admin required")
+    return auth
 
 
 @router.get("/v1/billing/overview")
@@ -70,9 +72,8 @@ def billing_overview_route(
 @router.patch("/v1/billing/settings")
 def billing_settings_patch_route(
     body: BillingSettingsPatchBody,
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(_require_admin),
 ) -> dict[str, Any]:
-    _require_admin(auth)
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
             return billing.update_billing_settings(
@@ -82,6 +83,7 @@ def billing_settings_patch_route(
                 auto_reload_threshold_tokens=body.auto_reload_threshold_tokens,
                 auto_reload_pack_id=body.auto_reload_pack_id,
                 billing_email=body.billing_email,
+                clear_billing_email=body.clear_billing_email,
                 monthly_token_budget=body.monthly_token_budget,
                 clear_monthly_token_budget=body.clear_monthly_token_budget,
             )
@@ -92,9 +94,8 @@ def billing_settings_patch_route(
 @router.post("/v1/billing/checkout-session")
 def billing_checkout_session_route(
     body: CheckoutSessionBody,
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(_require_admin),
 ) -> dict[str, Any]:
-    _require_admin(auth)
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
             return billing.create_checkout_session(
@@ -111,10 +112,9 @@ def billing_checkout_session_route(
 
 @router.post("/v1/billing/setup-session")
 def billing_setup_session_route(
-    body: SetupSessionBody,
-    auth: AuthContext = Depends(get_auth_context),
+    body: SetupSessionBody = Body(default_factory=SetupSessionBody),
+    auth: AuthContext = Depends(_require_admin),
 ) -> dict[str, Any]:
-    _require_admin(auth)
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
             return billing.create_setup_session(
@@ -129,10 +129,9 @@ def billing_setup_session_route(
 
 @router.post("/v1/billing/portal-session")
 def billing_portal_session_route(
-    body: PortalSessionBody,
-    auth: AuthContext = Depends(get_auth_context),
+    body: PortalSessionBody = Body(default_factory=PortalSessionBody),
+    auth: AuthContext = Depends(_require_admin),
 ) -> dict[str, Any]:
-    _require_admin(auth)
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
             return billing.create_portal_session(
@@ -146,9 +145,8 @@ def billing_portal_session_route(
 
 @router.post("/v1/billing/auto-reload/trigger")
 def billing_auto_reload_trigger_route(
-    auth: AuthContext = Depends(get_auth_context),
+    auth: AuthContext = Depends(_require_admin),
 ) -> dict[str, Any]:
-    _require_admin(auth)
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
             return billing.trigger_auto_reload(
@@ -171,9 +169,5 @@ async def stripe_webhook_route(
         return billing.process_stripe_webhook(body, stripe_signature)
     except PermissionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise _http_from_billing_error(exc) from exc

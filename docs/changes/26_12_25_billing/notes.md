@@ -13,6 +13,15 @@
    - Single global default margin (`platform_billing_settings.default_margin_pct = 30.00`) and nullable per-tenant override (`tenants.margin_pct`).
    - Full USD + AIOrg Token P&L, bottom-up COGS vs. top-down `Project=aiorg` AWS Cost Explorer & `$50` Budget insight (`docs/devops_plan.md` §8.4), manual token adjustments, `docs/devops_plan.md` §9.5 tenant flag/restore/purge lifecycle, and append-only `backoffice_audit_log` with mandatory `reason`.
 
+## What's Done
+
+- All 5 phases of `plan.md` shipped and verified (`107` backend pytest tests passing, `services/ui` and `services/backoffice` `oxlint` + `check-tokens.mjs` + Vite builds clean, and `4/4` Playwright E2E tests in `e2e/billing.spec.ts` passing against live `:3000`, `:3002`, `:8888`).
+- Full code-quality review fixes and decompositions applied (`011`/`012` SQL split, `aiorg/billing/` package, post-commit `db.after_commit` auto-reload, unified `metering.get_provider_base_cost` & `record_compute`, decomposed Customer Billing & Backoffice UIs with all analytics/detail panels wired).
+
+## What's Next
+
+— (Open PR to `main` via `/change_wrap`; deferred follow-ups tracked under Future Todos below.)
+
 ## Future Todos (Out of Scope for This Change)
 
 - **Backoffice Edge/Ingress CIDR Filtering (`BACKOFFICE_ALLOWED_CIDRS` / VPN / Zero-Trust Proxy):** Hold CIDR enforcement for now; enforce when production VPN / static egress IP is provisioned.

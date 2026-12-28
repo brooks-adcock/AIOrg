@@ -282,10 +282,11 @@ def test_billing_rbac_view_all_admin_manage() -> None:
       clear_budget = client.patch(
         "/v1/billing/settings",
         headers=admin,
-        json={"clear_monthly_token_budget": True},
+        json={"clear_monthly_token_budget": True, "clear_billing_email": True},
       )
       assert clear_budget.status_code == 200, clear_budget.text
       assert clear_budget.json()["billing"]["monthly_token_budget"] is None
+      assert clear_budget.json()["billing"]["billing_email"] is None
     finally:
       monkeypatch.undo()
   finally:
@@ -319,12 +320,12 @@ def test_stripe_checkout_setup_portal_sessions(monkeypatch: pytest.MonkeyPatch) 
     assert custom.status_code == 200, custom.text
     assert custom.json()["pack"]["tokens_granted"] == 7875000.0
 
-    setup = client.post("/v1/billing/setup-session", headers=admin, json={})
+    setup = client.post("/v1/billing/setup-session", headers=admin)
     assert setup.status_code == 200, setup.text
     assert setup.json()["session_id"] == "cs_pytest"
     assert setup.json()["url"].startswith("https://checkout.stripe.com/")
 
-    portal = client.post("/v1/billing/portal-session", headers=admin, json={})
+    portal = client.post("/v1/billing/portal-session", headers=admin)
     assert portal.status_code == 200, portal.text
     assert portal.json()["url"].startswith("https://billing.stripe.com/")
   finally:
@@ -596,6 +597,9 @@ def test_auto_reload_threshold_crossing_and_fault_isolation(monkeypatch: pytest.
           source_id=uuid7(),
         ),
       )
+      assert not stripe_calls, "auto-reload must not call Stripe before the usage transaction commits"
+
+    with db.connect(admin=True) as conn:
       with conn.cursor() as cur:
         cur.execute("select token_balance from tenants where id = %s", (tenant_id,))
         balance_after = Decimal(str(cur.fetchone()["token_balance"]))
@@ -617,6 +621,36 @@ def test_auto_reload_threshold_crossing_and_fault_isolation(monkeypatch: pytest.
     assert "auto_reload" in entry_types
     auto_row = next(row for row in ledger_rows if row["entry_type"] == "auto_reload")
     assert Decimal(str(auto_row["amount_tokens"])) == Decimal("1000000")
+
+    # Rolled-back usage transaction must NOT invoke Stripe auto-reload.
+    stripe_calls.clear()
+    with pytest.raises(RuntimeError, match="forced rollback"):
+      with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+          cur.execute(
+            """
+            update tenants
+            set auto_reload_enabled = true,
+                auto_reload_threshold_tokens = 5000000,
+                token_balance = 5000000.00
+            where id = %s
+            """,
+            (tenant_id,),
+          )
+        usage_meter.record(
+          conn,
+          UsageEvent(
+            tenant_id=tenant_id,
+            provider="aws",
+            meter_kind="document_commit",
+            quantity=Decimal("1"),
+            unit="commit",
+            source_type="document_commit",
+            source_id=uuid7(),
+          ),
+        )
+        raise RuntimeError("forced rollback")
+    assert not stripe_calls
 
     def stripe_always_fail(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
       raise RuntimeError("card declined")

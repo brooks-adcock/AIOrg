@@ -7,6 +7,13 @@
 
 `usage_events` records partial usage today, `UsageMeter.check_allowance()` in `services/api/code/aiorg/metering.py` is stubbed (`return True`), `llm.py` uses a hardcoded `_MODEL_PRICING_PER_MILLION` dict, non-LLM resources (Tavus video cost, document commits/storage, and Lambda compute seconds) are not unified into token burn, the `Usage & Billing` left-nav button in `services/ui` is unwired, and Ception Labs has no internal control plane (`backoffice`) to manage rates, margins, P&L / AWS cost telemetry, or `docs/devops_plan.md` §9.5 tenant offboarding.
 
+## Code Quality Review Refinements (2026-12-27)
+
+1. **Post-Commit Auto-Reload via `db.after_commit`:** Moved off-session Stripe auto-reload out of `UsageMeter.record`'s open transaction into a post-commit hook (`db.after_commit`) running on a fresh `db.connect(tenant_id=...)` connection so Stripe I/O never holds `tenants FOR UPDATE` locks and rolled-back transactions never trigger charges.
+2. **Single Rate Cache & Unified Compute Metering:** Removed duplicate `_LLM_RATE_CACHE` from `llm.py` in favor of `metering.get_provider_base_cost`, consolidated `lambda_gb_seconds` metering into `UsageMeter.record_compute` (including non-LLM `python_connector` runs), and replaced `get_margin_settings`'s full tenant usage scan with `backoffice_list_tenant_margin_overrides()`.
+3. **Security & Contract Fixes:** Switched `process_stripe_webhook` tenant lookup off `admin=True` to regular `app_user` (`SECURITY DEFINER`), added `app.current_tenant_id` guard to `update_tenant_stripe_metadata`, preserved Auth0 trailing-slash `iss` in `backoffice_auth.py`, isolated `purge_tenant` secret/S3 cleanup with warning logs, normalized empty Stripe IDs to `NULL`, added `clear_billing_email` and optional JSON bodies on setup/portal session routes, and fixed `backoffice_list_tenants()` revenue/COGS totals.
+4. **File Decomposition (<1k lines):** Split `011_usage_and_billing.sql` into `011_usage_and_billing.sql` + `012_backoffice_functions.sql`, `aiorg/billing.py` into `aiorg/billing/{packs,stripe_client,service,webhooks,__init__}.py`, `usage-billing-view.tsx` into 6 billing UI modules, and `services/backoffice/code/src/App.tsx` into `App.tsx` + `lib/` + `components/ui/primitives.tsx` + `tabs/` while wiring all previously dropped UI panels.
+
 ## Architecture Review Refinements (2026-12-27)
 
 1. **Pre-Stream `402` Allowance Gate on Chat Turns (`F1`):**

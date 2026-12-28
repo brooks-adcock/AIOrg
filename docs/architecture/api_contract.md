@@ -1415,11 +1415,11 @@ Session-authenticated tenant routes (same `get_auth_context` as other `/v1/*` ex
 
 | Route | Auth | Notes |
 |---|---|---|
-| `GET /v1/billing/overview` | Any authenticated user in tenant | `billing` (`token_balance`, `monthly_token_budget`, saved `payment_method`, `auto_reload`), catalog `packs` (`tokens_granted`, `paid_usd`), `usage_summary` (burn in `aiorg_tokens` by source, department, node, daily), `ledger`, `is_admin` |
-| `PATCH /v1/billing/settings` | Tenant Admin | `auto_reload_enabled`, `auto_reload_threshold_tokens`, `auto_reload_pack_id`, `billing_email` |
-| `POST /v1/billing/checkout-session` | Tenant Admin | Body `{ "pack_id": "growth_500" }` or `{ "pack_id": "custom", "amount_usd": number }` ($25–$100,000) → `{ "url": "<stripe_checkout_url>" }` |
-| `POST /v1/billing/setup-session` | Tenant Admin | Save/replace default payment method via Hosted Checkout `setup` |
-| `POST /v1/billing/portal-session` | Tenant Admin | Stripe Customer Portal URL |
+| `GET /v1/billing/overview` | Any authenticated user in tenant | `billing` (`token_balance`, `monthly_token_budget`, saved `payment_method`, `auto_reload_enabled`, `auto_reload_threshold_tokens`, `auto_reload_pack_id`), `packs` (`catalog`, `custom_limits`), `usage_summary` (burn in `aiorg_tokens` by source, department, node, daily), `ledger`, `is_admin` |
+| `PATCH /v1/billing/settings` | Tenant Admin | `auto_reload_enabled`, `auto_reload_threshold_tokens`, `auto_reload_pack_id`, `billing_email`, `clear_billing_email`, `monthly_token_budget`, `clear_monthly_token_budget` |
+| `POST /v1/billing/checkout-session` | Tenant Admin | Body `{ "pack_id": "growth_500" }` or `{ "pack_id": "custom", "custom_amount_usd": number }` ($25–$100,000) → `{ "session_id": "...", "url": "<stripe_checkout_url>", "pack": ... }` |
+| `POST /v1/billing/setup-session` | Tenant Admin | Optional JSON body (`success_url`, `cancel_url`); save/replace default payment method via Hosted Checkout `setup` |
+| `POST /v1/billing/portal-session` | Tenant Admin | Optional JSON body (`return_url`); Stripe Customer Portal URL |
 | `POST /v1/billing/auto-reload/trigger` | Tenant Admin | Off-session invoice when auto-reload is enabled and a card is on file |
 | `POST /v1/webhooks/stripe` | `Stripe-Signature` | Processes `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `setup_intent.succeeded`; credits `billing_ledger_entries` idempotently |
 

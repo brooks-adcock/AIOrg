@@ -869,9 +869,9 @@ Cross-tenant lookups run on a connection **without** `app.current_tenant_id` set
 
 All resolver functions `SET search_path = public`.
 
-### 3.2 Additive migration: `services/db/migrations/011_usage_and_billing.sql`
+### 3.2 Additive migrations: `011_usage_and_billing.sql` & `012_backoffice_functions.sql`
 
-Shipped in change `26_12_25_billing`. Extends `tenants` and `usage_events`, adds platform billing catalog tables, tenant-visible ledger, backoffice staff/audit tables, widens `agent_runs.status`, updates `claim_ready_agent_runs`, and installs billing + backoffice `SECURITY DEFINER` helpers (granted `EXECUTE` to `app_user` where noted).
+Shipped in change `26_12_25_billing`. `011_usage_and_billing.sql` extends `tenants` and `usage_events`, adds platform billing catalog tables, tenant-visible ledger, backoffice staff/audit tables, widens `agent_runs.status`, updates `claim_ready_agent_runs`, and installs tenant billing `SECURITY DEFINER` helpers; `012_backoffice_functions.sql` installs the cross-tenant `backoffice_*` `SECURITY DEFINER` RPCs (granted `EXECUTE` to `app_user` where noted).
 
 #### `tenants` — AIOrg Token balance, margin, Stripe, auto-reload, §9.5 lifecycle
 

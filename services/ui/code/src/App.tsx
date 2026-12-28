@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
 
 import { OAuthConsentDialog } from '@/components/access/oauth-consent-dialog'
 import { AppShell, type AppView } from '@/components/app-shell'
@@ -48,9 +49,39 @@ function selectedNodeFromFlow(node: GraphFlowNode): SelectedGraphNode {
   }
 }
 
+function initialAppView(): AppView {
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/billing')) {
+    return 'billing'
+  }
+  return 'map'
+}
+
 export default function App() {
   const queryClient = useQueryClient()
-  const [activeView, setActiveView] = useState<AppView>('map')
+  const [activeView, setActiveView] = useState<AppView>(initialAppView)
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const checkout = params.get('checkout')
+    const setup = params.get('setup')
+    if (!checkout && !setup) return
+
+    if (checkout === 'success') {
+      toast.success('Stripe checkout completed. Token balance will refresh shortly.')
+      void queryClient.invalidateQueries({ queryKey: ['billing'] })
+    } else if (checkout === 'cancel') {
+      toast.info('Stripe checkout was cancelled.')
+    }
+
+    if (setup === 'success') {
+      toast.success('Payment method saved.')
+      void queryClient.invalidateQueries({ queryKey: ['billing'] })
+    } else if (setup === 'cancel') {
+      toast.info('Card setup was cancelled.')
+    }
+
+    window.history.replaceState({}, '', window.location.pathname === '/billing' ? '/billing' : '/')
+  }, [queryClient])
   const [chatOpen, setChatOpen] = useState(false)
   const [drawerRefreshNonce, setDrawerRefreshNonce] = useState(0)
   const [focusNodeRequest, setFocusNodeRequest] = useState<{ id: string; nonce: number } | null>(

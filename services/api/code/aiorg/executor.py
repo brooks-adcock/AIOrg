@@ -15,7 +15,7 @@ import httpx
 import psycopg
 
 from aiorg import blobs, commit, crm, db, supervisor
-from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, _model_spec, get_llm_provider
+from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, get_llm_provider
 from aiorg.metering import AllowanceExceededError, UsageEvent, usage_meter
 from aiorg.uuid7 import uuid7
 
@@ -35,9 +35,6 @@ def record_run_llm_usage(
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """Record LLM token usage in usage_events and accumulate totals on agent_runs."""
-    spec = _model_spec(resp.model)
-    in_unit_cost = Decimal(str(spec.input_cost_per_million)) / Decimal("1000000")
-    out_unit_cost = Decimal(str(spec.output_cost_per_million)) / Decimal("1000000")
     event_meta = dict(metadata or {})
     event_meta.setdefault("model", resp.model)
     if resp.input_tokens > 0:
@@ -53,7 +50,6 @@ def record_run_llm_usage(
                 source_id=run_id,
                 agent_id=agent_id,
                 agent_version_id=agent_version_id,
-                unit_cost_usd=in_unit_cost,
                 metadata=event_meta,
             ),
         )
@@ -70,7 +66,6 @@ def record_run_llm_usage(
                 source_id=run_id,
                 agent_id=agent_id,
                 agent_version_id=agent_version_id,
-                unit_cost_usd=out_unit_cost,
                 metadata=event_meta,
             ),
         )
@@ -95,39 +90,6 @@ def record_run_llm_usage(
                 run_id,
             ),
         )
-
-
-def record_compute_usage(
-    conn,
-    *,
-    tenant_id: UUID,
-    source_id: UUID | None,
-    duration_seconds: float,
-    memory_gb: Decimal = Decimal("1.0"),
-    agent_id: UUID | None = None,
-    agent_version_id: UUID | None = None,
-    metadata: dict[str, Any] | None = None,
-) -> UUID:
-    gb_seconds = max(
-        Decimal("0.01"),
-        (Decimal(str(max(duration_seconds, 0.0))) * memory_gb).quantize(Decimal("0.001")),
-    )
-    return usage_meter.record(
-        conn,
-        UsageEvent(
-            tenant_id=tenant_id,
-            provider="aws",
-            meter_kind="lambda_gb_seconds",
-            meter_key="aws:lambda_gb_seconds",
-            quantity=gb_seconds,
-            unit="gb_second",
-            source_type="compute",
-            source_id=source_id,
-            agent_id=agent_id,
-            agent_version_id=agent_version_id,
-            metadata=dict(metadata or {}),
-        ),
-    )
 
 
 def _finalize_run_supervision(
@@ -651,6 +613,18 @@ def execute_agent_run(
                 if specialist_runner is None and supervisor.is_supervisor_agent(agent):
                     specialist_runner = supervisor.execute_supervisor_run
                 if specialist_runner is None:
+                    usage_meter.record_compute(
+                        conn,
+                        tenant_id=tenant_id,
+                        source_id=run_id,
+                        duration_seconds=time.monotonic() - run_started,
+                        agent_id=agent_id,
+                        agent_version_id=agent_version_id,
+                        metadata={
+                            "executor_kind": str(agent_version.get("executor_kind") or "non_llm"),
+                            "agent_slug": str(agent.get("slug") or ""),
+                        },
+                    )
                     _mark_skipped_noop(conn, run_id)
                     _finalize_run_supervision(
                         conn, tenant_id=tenant_id, agent_id=agent_id
@@ -1175,7 +1149,7 @@ def execute_agent_run(
                         """,
                         (run_id, tenant_id, committed_version_ids),
                     )
-                record_compute_usage(
+                usage_meter.record_compute(
                     conn,
                     tenant_id=tenant_id,
                     source_id=run_id,

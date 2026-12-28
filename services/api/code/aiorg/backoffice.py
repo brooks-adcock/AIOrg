@@ -12,8 +12,10 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID
 
-from aiorg import blobs, db, llm, metering, secrets
+from aiorg import blobs, db, metering, secrets
 from aiorg.backoffice_auth import BackofficeStaffContext
+
+logger = logging.getLogger(__name__)
 _security_audit_log = logging.getLogger("aiorg.security_audit")
 
 _AWS_ACCOUNT_ID = os.environ.get("AWS_ACCOUNT_ID", "371544405947")
@@ -344,7 +346,6 @@ def update_provider_rate(
         raise LookupError(f"provider rate not found: {meter_key}")
 
     metering.invalidate_rate_cache()
-    llm.refresh_llm_rate_cache()
     after_state = _jsonb_result(after_row)
     record_audit_event(
         conn,
@@ -388,7 +389,6 @@ def sync_provider_rates(
         count += 1
 
     metering.invalidate_rate_cache()
-    llm.refresh_llm_rate_cache()
     record_audit_event(
         conn,
         staff=staff,
@@ -410,24 +410,16 @@ def get_margin_settings(conn) -> dict[str, Any]:
         )
         global_row = cur.fetchone()
 
-    tenants = list_tenants(conn)
-    overrides = [
-        {
-            "tenant_id": t.get("tenant_id"),
-            "slug": t.get("slug"),
-            "name": t.get("name"),
-            "margin_pct": t.get("margin_pct"),
-            "effective_margin_pct": t.get("effective_margin_pct"),
-        }
-        for t in tenants
-        if t.get("margin_pct") is not None
-    ]
+    overrides = _call_jsonb(
+        conn,
+        "select backoffice_list_tenant_margin_overrides() as overrides",
+    )
     global_settings = _row_to_dict(global_row) if global_row else {}
     return {
         "default_margin_pct": global_settings.get("default_margin_pct"),
         "updated_at": global_settings.get("updated_at"),
         "updated_by": global_settings.get("updated_by"),
-        "tenant_margin_overrides": overrides,
+        "tenant_margin_overrides": overrides if isinstance(overrides, list) else [],
     }
 
 
@@ -670,14 +662,22 @@ def purge_tenant(
 
     vault = secrets.get_secret_vault()
     deleted_secrets_count = 0
-    for ref in secret_refs:
-        if not ref:
-            continue
-        try:
-            vault.delete_secret(conn, tenant_id=tenant_id, secret_ref=str(ref))
-            deleted_secrets_count += 1
-        except Exception:  # noqa: BLE001 — best-effort purge
-            pass
+    if secret_refs:
+        with db.connect(tenant_id=tenant_id) as tenant_conn:
+            for ref in secret_refs:
+                if not ref:
+                    continue
+                try:
+                    with tenant_conn.transaction():
+                        vault.delete_secret(tenant_conn, tenant_id=tenant_id, secret_ref=str(ref))
+                    deleted_secrets_count += 1
+                except Exception:
+                    logger.warning(
+                        "purge_tenant failed to delete secret %s for tenant %s",
+                        ref,
+                        tenant_id,
+                        exc_info=True,
+                    )
 
     s3 = blobs._s3_client()
     deleted_blobs_count = 0
@@ -691,8 +691,14 @@ def purge_tenant(
         try:
             s3.delete_object(Bucket=bucket, Key=key)
             deleted_blobs_count += 1
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            logger.warning(
+                "purge_tenant failed to delete S3 object s3://%s/%s for tenant %s",
+                bucket,
+                key,
+                tenant_id,
+                exc_info=True,
+            )
 
     purge_result = _call_jsonb(
         conn,

@@ -654,7 +654,15 @@ def test_backoffice_tenant_flag_restore_purge_and_token_adjustments() -> None:
 
         tenants_list = client.get("/v1/backoffice/tenants", headers=staff)
         assert tenants_list.status_code == 200, tenants_list.text
-        assert any(str(row.get("tenant_id", row.get("id"))) == str(tenant_id) for row in tenants_list.json()["tenants"])
+        dogfood_row = next(
+            (row for row in tenants_list.json()["tenants"] if str(row.get("tenant_id", row.get("id"))) == str(tenant_id)),
+            None,
+        )
+        assert dogfood_row is not None
+        assert "total_earned_revenue_usd" in dogfood_row
+        assert "total_metered_cogs_usd" in dogfood_row
+        assert float(dogfood_row["total_earned_revenue_usd"]) >= 0
+        assert float(dogfood_row["total_metered_cogs_usd"]) >= 0
 
         with db.connect(admin=True) as conn:
             temp_tenant_id = _create_throwaway_purge_tenant(conn)

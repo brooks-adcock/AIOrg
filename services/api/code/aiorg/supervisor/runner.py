@@ -597,7 +597,6 @@ def execute_supervisor_run(
     from aiorg.executor import (
         _check_run_still_active,
         _parse_llm_payload,
-        record_compute_usage,
         record_run_llm_usage,
     )
 
@@ -690,7 +689,7 @@ def execute_supervisor_run(
                 "agent_slug": SUPERVISOR_SLUG,
             },
         )
-        record_compute_usage(
+        usage_meter.record_compute(
             conn,
             tenant_id=tenant_id,
             source_id=run_id,

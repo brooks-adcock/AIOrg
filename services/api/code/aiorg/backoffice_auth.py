@@ -119,7 +119,7 @@ def _verify_backoffice_jwt(token: str) -> str:
             signing_key.key,
             algorithms=["RS256"],
             audience=audience,
-            issuer=_auth0_issuer().rstrip("/"),
+            issuer=_auth0_issuer(),
         )
     except jwt.InvalidAudienceError as exc:
         raise HTTPException(

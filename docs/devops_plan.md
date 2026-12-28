@@ -266,7 +266,7 @@ One-time setup is still human: IAM bootstrap, CDK bootstrap, CloudTrail verify/e
 | `services/api` | `pytest` under `services/api/code/tests/` (graph, CRM, LLM runtime, secrets, seed, usage meter, and related). Tests expect local Postgres and `AUTH_MODE=dev_bypass`. |
 | `services/worker` | Thin poll loop over shared `aiorg` code. No separate worker test suite. |
 | `devops/prod/cdk` | `cdk synth` / `cdk diff`. `deploy.sh` currently only `cdk deploy`. |
-| Schema | Numbered SQL in `services/db/migrations/` (`001`–`011`, including `011_usage_and_billing.sql`). Local Compose applies them at initdb. Prod has no migrate path yet. |
+| Schema | Numbered SQL in `services/db/migrations/` (`001`–`012`, including `011_usage_and_billing.sql` and `012_backoffice_functions.sql`). Local Compose applies them at initdb. Prod has no migrate path yet. |
 | `services/backoffice` | `npm ci`, `npm run lint`, `npm run build` (same Tailwind/shadcn bar as `services/ui`). Playwright when wired. |
 
 ### 7.2 Pull requests (never deploy)
@@ -567,7 +567,7 @@ Settled restore drill (section 13): quarterly, and after any restore-path change
 
 Tenant offboarding is a first-class product operation, not a manual runbook. **Shipped (`26_12_25_billing`)** on the Ception Labs backoffice boundary: staff-only **`POST /v1/backoffice/tenants/{tenant_id}/flag-deletion`**, **`POST .../restore`**, and **`POST .../purge`** (each requires a mandatory `reason`, `backoffice_audit_log` row, and `aiorg-prod-security-audit` event). Customer tenant JWTs, embed keys, PATs/MCP tokens, and Stripe callers cannot invoke these routes (`require_backoffice_staff`, `aud: aiorg-backoffice`).
 
-Schema migration `011_usage_and_billing.sql` adds `tenants.status` (`active` | `flagged_for_deletion` | `purged`), `flagged_for_deletion_at`, `purge_scheduled_at`, and `purged_at`, plus `SECURITY DEFINER` helpers `backoffice_flag_tenant_for_deletion`, `backoffice_restore_tenant`, `backoffice_list_tenant_purge_artifacts`, and `backoffice_mark_tenant_purged`.
+Schema migrations `011_usage_and_billing.sql` and `012_backoffice_functions.sql` add `tenants.status` (`active` | `flagged_for_deletion` | `purged`), `flagged_for_deletion_at`, `purge_scheduled_at`, and `purged_at`, plus `SECURITY DEFINER` helpers `backoffice_flag_tenant_for_deletion`, `backoffice_restore_tenant`, `backoffice_list_tenant_purge_artifacts`, and `backoffice_mark_tenant_purged`.
 
 **Flag for deletion**
 

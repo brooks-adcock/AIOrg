@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -13,7 +12,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from aiorg.metering import get_provider_base_cost, invalidate_rate_cache
+from aiorg.metering import get_provider_base_cost
 
 
 def _app_env() -> str:
@@ -161,45 +160,20 @@ def _map_bedrock_model(model_id: str) -> str:
     return _bedrock_model_map().get(model_id, model_id)
 
 
-_LLM_RATE_CACHE: dict[str, tuple[float, float, float]] = {}
-_LLM_RATE_CACHE_TTL_SECONDS = 30.0
 _MILLION = Decimal("1000000")
 
 
-def _per_million_from_meter_key(conn, meter_key: str, fallback_per_million: float) -> float:
-    raw = get_provider_base_cost(conn, meter_key)
+def _per_million_from_meter_key(meter_key: str, fallback_per_million: float) -> float:
+    raw = get_provider_base_cost(None, meter_key)
     if raw is None:
         return fallback_per_million
     return float((raw * _MILLION).quantize(Decimal("0.000001")))
 
 
 def _llm_rates_per_million(model_id: str, catalog_provider: str) -> tuple[float, float]:
-    cache_key = f"{catalog_provider}:{model_id}"
-    now = time.monotonic()
-    cached = _LLM_RATE_CACHE.get(cache_key)
-    if cached is not None and cached[2] > now:
-        return cached[0], cached[1]
-
-    in_key = f"{catalog_provider}:{model_id}:input"
-    out_key = f"{catalog_provider}:{model_id}:output"
-    try:
-        from aiorg import db
-
-        with db.connect() as conn:
-            in_rate = _per_million_from_meter_key(conn, in_key, 1.0)
-            out_rate = _per_million_from_meter_key(conn, out_key, 5.0)
-    except Exception:
-        in_rate = _per_million_from_meter_key(None, in_key, 1.0)
-        out_rate = _per_million_from_meter_key(None, out_key, 5.0)
-
-    _LLM_RATE_CACHE[cache_key] = (in_rate, out_rate, now + _LLM_RATE_CACHE_TTL_SECONDS)
+    in_rate = _per_million_from_meter_key(f"{catalog_provider}:{model_id}:input", 1.0)
+    out_rate = _per_million_from_meter_key(f"{catalog_provider}:{model_id}:output", 5.0)
     return in_rate, out_rate
-
-
-def refresh_llm_rate_cache() -> None:
-    """Drop cached LLM catalog rates (e.g. after backoffice rate edits)."""
-    _LLM_RATE_CACHE.clear()
-    invalidate_rate_cache()
 
 
 def _model_spec(model_id: str) -> ModelSpec:

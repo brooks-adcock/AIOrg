@@ -167,13 +167,22 @@ DEFAULT_PROVIDER_BASE_COSTS: dict[str, dict[str, Any]] = {
 
 _rate_cache: dict[str, tuple[Decimal | None, float]] = {}
 
+_FIXED_METER_KEYS: dict[str, str] = {
+    "video_seconds": "tavus:video_seconds",
+    "lambda_gb_seconds": "aws:lambda_gb_seconds",
+    "document_commit": "aws:document_commit",
+    "document_kilobytes": "aws:document_kilobytes",
+    "embedding_tokens": "aws:embedding_tokens",
+    "aurora_data_api_request": "aws:aurora_data_api_request",
+}
+
 
 class AllowanceExceededError(PermissionError):
     """Raised when a tenant has no remaining AIOrg Token allowance."""
 
 
 def invalidate_rate_cache() -> None:
-    """Clear the in-memory provider base cost TTL cache."""
+    """Clear the single in-memory provider base cost TTL cache."""
     _rate_cache.clear()
 
 
@@ -184,31 +193,33 @@ def _catalog_raw_unit_cost(meter_key: str) -> Decimal | None:
     return Decimal(str(row["raw_unit_cost_usd"]))
 
 
+def _query_provider_base_cost(conn, meter_key: str) -> Decimal | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select raw_unit_cost_usd from provider_base_costs where meter_key = %s",
+            (meter_key,),
+        )
+        row = cur.fetchone()
+    if row is not None:
+        return Decimal(str(row["raw_unit_cost_usd"]))
+    return _catalog_raw_unit_cost(meter_key)
+
+
 def get_provider_base_cost(conn, meter_key: str) -> Decimal | None:
-    """Resolve raw vendor unit cost for a meter key (catalog fallback when DB absent)."""
+    """Resolve raw vendor unit cost for a meter key (DB TTL cache + catalog fallback)."""
     now = time.monotonic()
     cached = _rate_cache.get(meter_key)
     if cached is not None and cached[1] > now:
         return cached[0]
 
     resolved: Decimal | None
-    if conn is None:
-        resolved = _catalog_raw_unit_cost(meter_key)
+    if conn is not None:
+        resolved = _query_provider_base_cost(conn, meter_key)
     else:
-        resolved = None
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                select raw_unit_cost_usd
-                from provider_base_costs
-                where meter_key = %s
-                """,
-                (meter_key,),
-            )
-            row = cur.fetchone()
-        if row is not None:
-            resolved = Decimal(str(row["raw_unit_cost_usd"]))
-        else:
+        try:
+            with db.connect() as read_conn:
+                resolved = _query_provider_base_cost(read_conn, meter_key)
+        except Exception:
             resolved = _catalog_raw_unit_cost(meter_key)
 
     _rate_cache[meter_key] = (resolved, now + _RATE_CACHE_TTL_SECONDS)
@@ -232,25 +243,13 @@ def resolve_meter_key(
     metadata: dict[str, Any] | None = None,
 ) -> str | None:
     meta = metadata or {}
-    if meter_kind == "llm_input_tokens":
+    if meter_kind in ("llm_input_tokens", "llm_output_tokens"):
         model = meta.get("model")
         if model:
             canonical = _catalog_provider_for_model(provider, str(model))
-            return f"{canonical}:{model}:input"
-    if meter_kind == "llm_output_tokens":
-        model = meta.get("model")
-        if model:
-            canonical = _catalog_provider_for_model(provider, str(model))
-            return f"{canonical}:{model}:output"
-    fixed_keys = {
-        "video_seconds": "tavus:video_seconds",
-        "lambda_gb_seconds": "aws:lambda_gb_seconds",
-        "document_commit": "aws:document_commit",
-        "document_kilobytes": "aws:document_kilobytes",
-        "embedding_tokens": "aws:embedding_tokens",
-        "aurora_data_api_request": "aws:aurora_data_api_request",
-    }
-    return fixed_keys.get(meter_kind)
+            direction = "input" if meter_kind == "llm_input_tokens" else "output"
+            return f"{canonical}:{model}:{direction}"
+    return _FIXED_METER_KEYS.get(meter_kind)
 
 
 def _resolve_raw_unit_cost(conn, event: UsageEvent) -> tuple[Decimal, str | None]:
@@ -272,26 +271,24 @@ def _resolve_raw_unit_cost(conn, event: UsageEvent) -> tuple[Decimal, str | None
     return Decimal("0"), meter_key
 
 
-def _effective_margin_pct(billing_row: dict[str, Any] | None) -> Decimal:
-    if billing_row is None:
-        return DEFAULT_MARGIN_PCT
-    effective = billing_row.get("effective_margin_pct")
-    if effective is not None:
-        return Decimal(str(effective))
-    tenant_margin = billing_row.get("margin_pct")
-    if tenant_margin is not None:
-        return Decimal(str(tenant_margin))
-    default_margin = billing_row.get("default_margin_pct")
-    if default_margin is not None:
-        return Decimal(str(default_margin))
-    return DEFAULT_MARGIN_PCT
-
-
 def _margin_divisor(effective_margin_pct: Decimal) -> Decimal:
     divisor = Decimal("1") - (effective_margin_pct / Decimal("100"))
     if divisor <= 0:
         return Decimal("1")
     return divisor
+
+
+def _run_post_commit_auto_reload(tenant_id: UUID) -> None:
+    try:
+        from aiorg import billing
+
+        billing.run_post_commit_auto_reload(tenant_id=tenant_id)
+    except Exception:
+        log.warning(
+            "post-commit auto-reload failed for tenant %s",
+            tenant_id,
+            exc_info=True,
+        )
 
 
 @dataclass
@@ -323,14 +320,9 @@ class UsageMeter:
     ) -> bool:
         del agent_id
         with conn.cursor() as cur:
-            cur.execute(
-                "select * from get_tenant_billing_state(%s)",
-                (tenant_id,),
-            )
+            cur.execute("select * from get_tenant_billing_state(%s)", (tenant_id,))
             row = cur.fetchone()
-        if row is None:
-            return False
-        if row["status"] != "active":
+        if row is None or row["status"] != "active":
             return False
         if Decimal(str(row["token_balance"])) <= 0:
             return False
@@ -364,6 +356,39 @@ class UsageMeter:
                 "Usage allowance exceeded: insufficient AIOrg Token balance or inactive tenant.",
             )
 
+    def record_compute(
+        self,
+        conn,
+        *,
+        tenant_id: UUID,
+        duration_seconds: float,
+        source_id: UUID | None = None,
+        memory_gb: Decimal = Decimal("1.0"),
+        agent_id: UUID | None = None,
+        agent_version_id: UUID | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> UUID:
+        gb_seconds = max(
+            Decimal("0.01"),
+            (Decimal(str(max(duration_seconds, 0.0))) * memory_gb).quantize(Decimal("0.001")),
+        )
+        return self.record(
+            conn,
+            UsageEvent(
+                tenant_id=tenant_id,
+                provider="aws",
+                meter_kind="lambda_gb_seconds",
+                meter_key="aws:lambda_gb_seconds",
+                quantity=gb_seconds,
+                unit="gb_second",
+                source_type="compute",
+                source_id=source_id,
+                agent_id=agent_id,
+                agent_version_id=agent_version_id,
+                metadata=dict(metadata or {}),
+            ),
+        )
+
     def record(self, conn, event: UsageEvent) -> UUID:
         event_id = uuid7()
         quantity = Decimal(str(event.quantity))
@@ -371,12 +396,15 @@ class UsageMeter:
 
         with conn.cursor() as cur:
             cur.execute(
-                "select * from get_tenant_billing_state(%s)",
+                "select get_tenant_effective_margin(%s) as effective_margin_pct",
                 (event.tenant_id,),
             )
-            billing_row = cur.fetchone()
-
-        effective_margin_pct = _effective_margin_pct(billing_row)
+            margin_row = cur.fetchone()
+        effective_margin_pct = (
+            Decimal(str(margin_row["effective_margin_pct"]))
+            if margin_row and margin_row.get("effective_margin_pct") is not None
+            else DEFAULT_MARGIN_PCT
+        )
         margin_divisor = _margin_divisor(effective_margin_pct)
 
         raw_cost_usd = (quantity * raw_unit_cost).quantize(Decimal("0.000001"))
@@ -446,42 +474,22 @@ class UsageMeter:
                         db.jsonb(event.metadata),
                     ),
                 )
-            if delta_row is not None and billing_row is not None:
-                self._maybe_trigger_auto_reload(
-                    conn,
-                    tenant_id=event.tenant_id,
-                    prev_balance=Decimal(str(delta_row["previous_balance_tokens"])),
-                    new_balance=Decimal(str(delta_row["balance_after_tokens"])),
-                    state=billing_row,
-                )
+            if delta_row is not None and _should_trigger_auto_reload(delta_row):
+                tenant_id = event.tenant_id
+                db.after_commit(conn, lambda tid=tenant_id: _run_post_commit_auto_reload(tid))
 
         return event_id
 
-    def _maybe_trigger_auto_reload(
-        self,
-        conn,
-        *,
-        tenant_id: UUID,
-        prev_balance: Decimal,
-        new_balance: Decimal,
-        state: dict[str, Any],
-    ) -> None:
-        try:
-            from aiorg import billing
 
-            billing.trigger_auto_reload_if_needed(
-                conn,
-                tenant_id=tenant_id,
-                prev_balance=prev_balance,
-                new_balance=new_balance,
-                state=state,
-            )
-        except Exception:
-            log.warning(
-                "auto-reload trigger failed for tenant %s",
-                tenant_id,
-                exc_info=True,
-            )
+def _should_trigger_auto_reload(delta_row: dict[str, Any]) -> bool:
+    if not delta_row.get("auto_reload_enabled"):
+        return False
+    if not delta_row.get("stripe_customer_id") or not delta_row.get("stripe_default_payment_method_id"):
+        return False
+    prev_balance = Decimal(str(delta_row.get("previous_balance_tokens") or 0))
+    new_balance = Decimal(str(delta_row.get("balance_after_tokens") or 0))
+    threshold = Decimal(str(delta_row.get("auto_reload_threshold_tokens") or 0))
+    return prev_balance >= threshold and new_balance < threshold
 
 
 usage_meter = UsageMeter()
