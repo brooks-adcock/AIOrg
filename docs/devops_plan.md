@@ -1,15 +1,16 @@
 # DevOps plan
 
-Status: policy-complete draft, 2026-12-24. Grounded in AIOrg and `brooks-adcock/CeptionLabsOperational`. This branch (`2026-12-24_devop`) is for authoring and iterating this plan only. Do not implement code or infrastructure here. Architectural and policy decisions are settled. Remaining inputs are the external prerequisites in section 11.
+Status: execution-ready plan, 2026-12-28. Grounded in AIOrg and `brooks-adcock/CeptionLabsOperational`. Application code on `main` ships Auth0 JWKS + Organizations + Enterprise SSO (`26_12_27_auth0`), AIOrg Token billing + Stripe + Ception Labs Backoffice + tenant flag/restore/purge API (`26_12_25_billing`), MCP + OAuth 2.1 (`26_12_16_mcp`), Agent Supervisor (`26_12_16_supervisor`), and structured security audit logging (`aiorg/security_audit.py`). Architectural and policy decisions are settled. Remaining work is AWS/CDK/deploy automation (sections 3–5, 7) plus the narrowed external prerequisites in section 11.
 
-Settled in `docs/decisions.md`: React/Vite SPA on S3 + CloudFront; Python Lambda + SQS + EventBridge; Aurora PostgreSQL 17 Serverless v2 (`MinCapacity=0`); MinIO locally; AWS CDK (Python) in `devops/prod/`; FastAPI + Mangum/API Gateway; Auth0 later; Bedrock Converse + Langfuse; agent nodes as buckets of parallel nodelets.
+Settled in `docs/decisions.md`: React/Vite SPA on S3 + CloudFront; Python Lambda + SQS + EventBridge; Aurora PostgreSQL 17 Serverless v2 (`MinCapacity=0`); MinIO locally; AWS CDK (Python) in `devops/prod/`; FastAPI + Mangum/API Gateway; Auth0 in prod (`AUTH_MODE=auth0`); Bedrock Converse + Langfuse; agent nodes as buckets of parallel nodelets.
 
 Settled from the user and the Ception Labs reference: production account `371544405947`, region `us-east-1`, coexisting with existing `ceptionlabs.ai` resources; IAM supervisor / provisioner / deployer split; high devops bar; near-zero idle cost.
 
-Settled three-subdomain topology (user confirmed 2026-12-24):
+Settled four-subdomain topology (user confirmed 2026-12-24; backoffice host added on `main`):
 
 - `aiorg.ceptionlabs.ai` → `services/website` (CloudFront + S3)
 - `app.aiorg.ceptionlabs.ai` → `services/ui` (CloudFront + S3)
+- `backoffice.aiorg.ceptionlabs.ai` → `services/backoffice` (CloudFront + S3)
 - `api.aiorg.ceptionlabs.ai` → `services/api` (API Gateway HTTP API + FastAPI/Mangum Lambda)
 
 Release rule (user, 2026-12-24): a push or merge to `main` goes live. Section 7 is that pipeline.
@@ -26,7 +27,7 @@ Settled DSAR readiness (user, 2026-12-24): individual user and CRM contact delet
 Settled remaining policy (user, 2026-12-24):
 - GitHub OIDC on `main` assumes `aiorg-provisioner` (`cdk deploy`) and `aiorg-deployer`. `aiorg-provisioning-supervisor` stays human-only.
 - Alerts: SNS email on `aiorg-prod-alerts`. No Slack on day one. Monthly `Project=aiorg` AWS Budget is $50, with alerts at 50%, 80%, and 100%.
-- Aurora PITR retention is 7 days. Approved subprocessors: Langfuse Cloud, Tavus, and Auth0.
+- Aurora PITR retention is 7 days. Approved subprocessors: Langfuse Cloud, Tavus, Auth0, and Stripe.
 
 Settled $0 day-0 certification notes (user, 2026-12-24). HIPAA is out of scope. These are plan notes, not certificates. All of them live in section 13.
 - ISO/IEC 27001: application security audit log; GitHub `main` branch protection and Dependabot; Aurora PITR restore drills; ISMS scope, asset inventory, risk register, and vendor DPA records.
@@ -55,10 +56,18 @@ Internet
   |     CloudFront (OAC) --> S3  aiorg-website-prod-371544405947
   |     services/website static build
   |     embed JS calls api.aiorg.ceptionlabs.ai
+  |     ordered behavior /api/form_request (POST, OPTIONS; caching off)
+  |           --> Lambda aiorg-website-form-lambda (Function URL + CloudFront OAC, :live, outside VPC)
+  |           --> HTTPS POST https://api.aiorg.ceptionlabs.ai/v1/contexts/{id}/children (customer PAT)
   |
   +-- app.aiorg.ceptionlabs.ai
   |     CloudFront (OAC) --> S3  aiorg-ui-prod-371544405947
   |     services/ui static build
+  |     browser calls api.aiorg.ceptionlabs.ai
+  |
+  +-- backoffice.aiorg.ceptionlabs.ai
+  |     CloudFront (OAC) --> S3  aiorg-backoffice-prod-371544405947
+  |     services/backoffice static build
   |     browser calls api.aiorg.ceptionlabs.ai
   |
   +-- api.aiorg.ceptionlabs.ai
@@ -99,27 +108,29 @@ No idle ECS/EC2 workers. Compute is $0 when no requests and no queue messages.
 | `backoffice.aiorg.ceptionlabs.ai` | Ception Labs control plane (`services/backoffice`) | New CloudFront + private S3 (prod); local dev `:3002` |
 | `api.aiorg.ceptionlabs.ai` | Control plane (`services/api`) | API Gateway custom domain |
 
-DNS: Route 53 Alias `A`/`AAAA` in zone `Z0411450L3O9VYZQHN6J`. ACM certificates in `us-east-1` (required for CloudFront; same region as the API). One AIOrg cert can cover `aiorg.ceptionlabs.ai`, `app.aiorg.ceptionlabs.ai`, and `api.aiorg.ceptionlabs.ai`. Do not add those names to the existing `ceptionlabs.ai` apex cert.
+DNS: Route 53 Alias `A`/`AAAA` in zone `Z0411450L3O9VYZQHN6J`. ACM certificates in `us-east-1` (required for CloudFront; same region as the API). One AIOrg cert covers all four AIOrg hosts: `aiorg.ceptionlabs.ai`, `app.aiorg.ceptionlabs.ai`, `backoffice.aiorg.ceptionlabs.ai`, and `api.aiorg.ceptionlabs.ai`. Do not add those names to the existing `ceptionlabs.ai` apex cert.
 
-Static hosting (website and UI), matching the Ception Labs bar:
+Static hosting (website, UI, and backoffice SPAs), matching the Ception Labs bar:
 
 - Private buckets, Block Public Access all on, SSE-S3, OAC only, TLS-only bucket policy.
 - CloudFront HTTPS redirect, minimum TLS 1.2 (`TLSv1.2_2021`), `http2and3`, security headers policy (HSTS, CSP, `nosniff`, `DENY`, Referrer-Policy, Permissions-Policy).
 - SPA routing via CloudFront Function on extensionless URIs. Missing `.js`/`.css` return real 404. Do not map distribution-wide 403/404 to `200 /index.html`.
 - Hashed `assets/` cached immutable; `index.html` revalidated. Invalidate only when files change.
 
-`PUBLIC_API_BASE_URL=https://api.aiorg.ceptionlabs.ai`. UI and website builds set `VITE_API_BASE_URL` to that value. API CORS allows `https://aiorg.ceptionlabs.ai` and `https://app.aiorg.ceptionlabs.ai`. Tavus webhooks target `PUBLIC_API_BASE_URL`.
+`PUBLIC_API_BASE_URL=https://api.aiorg.ceptionlabs.ai` and `PUBLIC_UI_BASE_URL=https://app.aiorg.ceptionlabs.ai` (Auth0 invitations, Stripe Checkout/Billing Portal return URLs, MCP OAuth 2.1 consent redirects). UI, backoffice, and website builds set `VITE_API_BASE_URL=https://api.aiorg.ceptionlabs.ai`. API CORS allows `https://aiorg.ceptionlabs.ai`, `https://app.aiorg.ceptionlabs.ai`, and `https://backoffice.aiorg.ceptionlabs.ai` (matching `services/api/code/app.py`). Tavus and Stripe webhooks target `PUBLIC_API_BASE_URL`.
+
+**Website form intake (dogfood as external customer).** AIOrg dogfoods AIOrg strictly as an external customer would; `services/api` contains zero dogfood-specific form endpoints. Locally, `services/website/code/vite-plugin-forms.ts` serves `POST /api/form_request` on the website origin, reading `FORM_REQUEST_API_KEY` (a standard `aiorg_pat_...` Personal API Key), `FORM_REQUEST_CONTEXT_ID` (the dogfood `Account & Prospect Conversations` collection id), and `FORM_REQUEST_API_URL`, and calling the public REST API `POST /v1/contexts/{context_id}/children`. In production, `aiorg.ceptionlabs.ai` CloudFront adds an ordered behavior for `/api/form_request` (caching disabled, `POST`/`OPTIONS`) forwarding to website-owned proxy Lambda `aiorg-website-form-lambda` (Lambda Function URL + CloudFront OAC, outside the VPC, `:live` alias). That Lambda reads `FORM_REQUEST_API_KEY` (from Secrets Manager `aiorg/prod/*`), `FORM_REQUEST_CONTEXT_ID`, and `FORM_REQUEST_API_URL=https://api.aiorg.ceptionlabs.ai` and posts to `https://api.aiorg.ceptionlabs.ai/v1/contexts/{id}/children`—identical to a customer's own website backend.
 
 ### 1.2 API Gateway + API Lambda
 
 - HTTP API → one Python 3.12 Lambda running the existing FastAPI app through Mangum.
 - No always-on uvicorn process in AWS. Local stays uvicorn on `:8888`.
-- Lambda is not attached to the Aurora VPC. Outbound HTTPS to Data API, S3, Secrets Manager, Bedrock, Auth0 JWKS, Tavus, Langfuse.
+- Lambda is not attached to the Aurora VPC. Outbound HTTPS to Data API, S3, Secrets Manager, Bedrock, Stripe, Auth0 Management API + JWKS, Tavus, and Langfuse.
 - API Gateway integrates with the API Lambda alias `live`, never `$LATEST`.
 - Auth: `AUTH_MODE=auth0` in prod. Fail closed if `dev_bypass`.
 - Secrets vault: `SECRET_BACKEND=aws_secrets_manager`, prefix `aiorg/prod`.
 - Embed routes stay on the same API (`/v1/embed`, `/embed` static helper as today).
-- Public-route protection (settled): API Gateway HTTP API account/stage throttle plus route-level throttle on `/v1/embed/*` and `/v1/webhooks/tavus`. `/v1/embed` also uses a Postgres-backed limiter keyed by surface and client IP, using `agent_surfaces.rate_limit_config`. The current in-memory token bucket is not enough on Lambda. No AWS WAF in this cut.
+- Public-route protection (settled): API Gateway HTTP API account/stage throttle plus route-level throttle on `/v1/embed/*`, `/v1/webhooks/tavus`, and `/v1/webhooks/stripe` (Stripe verified with `STRIPE_WEBHOOK_SECRET` HMAC; fail-closed when `ALLOW_UNSIGNED_WEBHOOKS=0`). Also public: `/mcp` (stateless Streamable HTTP MCP server), `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, and `/v1/oauth/*` (`register`, `authorize`, `token`). `/v1/embed` also uses a Postgres-backed limiter keyed by surface and client IP, using `agent_surfaces.rate_limit_config`. The current in-memory token bucket is not enough on Lambda. No AWS WAF in this cut.
 
 ### 1.3 SQS / EventBridge + Worker Lambda (horizontal node fan-out)
 
@@ -157,6 +168,7 @@ Postgres remains the wave source of truth (`agent_runs`, diamond joins, `max_con
 |---|---|
 | `aiorg-website-prod-371544405947` | `services/website` build |
 | `aiorg-ui-prod-371544405947` | `services/ui` build |
+| `aiorg-backoffice-prod-371544405947` | `services/backoffice` build |
 | `aiorg-blobs-prod-371544405947` | Context blobs `<tenant_id>/blobs/<sha256>.zst` (existing CDK blob bucket, named stably) |
 | `aiorg-logs-prod-371544405947` | CloudFront access logs, 90-day expiry |
 | Account CloudTrail bucket (human bootstrap; not an AIOrg app bucket) | Multi-region CloudTrail logs, 365-day retention |
@@ -171,15 +183,16 @@ Human and CI roles (AIOrg-specific names; do not reuse `ceptionlabs-*`):
 |---|---|---|
 | `aiorg-provisioning-supervisor` | SSO `AWSReservedSSO_*` only. GitHub cannot assume it. | `Get/Put/ListRolePolicy` on provisioner and deployer only. Deny boundary/trust/attach. No infra. |
 | `aiorg-provisioner` | SSO locally; GitHub OIDC `repo:brooks-adcock/AIOrg:ref:refs/heads/main` | `cdk deploy` for `Project=aiorg` resources, including DNS, ACM, alarms, and Lambda configuration. Deny public-access weakening and IAM escalation beyond the committed runtime roles. |
-| `aiorg-deployer` | SSO locally; GitHub OIDC `repo:brooks-adcock/AIOrg:ref:refs/heads/main` | After migrate: publish immutable Lambda versions, shift `:live` aliases (CodeDeploy), publish website/UI objects, invalidate `/index.html`, run smoke. No IAM, no DNS, no `cdk deploy`, no Ception Labs resources. |
+| `aiorg-deployer` | SSO locally; GitHub OIDC `repo:brooks-adcock/AIOrg:ref:refs/heads/main` | After migrate: publish immutable Lambda versions, shift `:live` aliases (CodeDeploy), publish website/UI/backoffice objects, invalidate `/index.html`, run smoke. No IAM, no DNS, no `cdk deploy`, no Ception Labs resources. |
 
 Runtime roles (assumed by Lambda, not by humans):
 
 | Role | Used by | Allows |
 |---|---|---|
-| `aiorg-api-lambda` | API Lambda | Data API on the AIOrg cluster, blob bucket prefix, Secrets Manager `aiorg/prod/*`, Bedrock invoke on the two Claude profiles, SQS send to the run queue |
+| `aiorg-api-lambda` | API Lambda | Data API on the AIOrg cluster, blob bucket prefix, Secrets Manager `aiorg/prod/*`, Bedrock invoke on the two Claude profiles, SQS send to the run queue, `ce:GetCostAndUsage` and `budgets:ViewBudget` (Backoffice `/v1/backoffice/overview` and `/v1/backoffice/aws-billing`, section 8.4) |
 | `aiorg-worker-lambda` | Worker + dispatcher Lambdas | Same data plane, plus SQS receive/delete on the run queue and DLQ send |
 | `aiorg-scheduler` | EventBridge Scheduler | Invoke dispatcher / send to the run queue only |
+| `aiorg-website-form-lambda` | Website `/api/form_request` proxy | Read `FORM_REQUEST_API_KEY` under Secrets Manager `aiorg/prod/*` only. No DB/Data API or S3. Outbound HTTPS to public `https://api.aiorg.ceptionlabs.ai` only. |
 
 Trust: humans via SSO `AWSReservedSSO_*`; GitHub OIDC only for provisioner and deployer, `aud=sts.amazonaws.com`, `sub` pinned to `main`. Supervisor trust stays SSO-only. Deny AIOrg role chaining. No long-lived IAM user keys. No GitHub static AWS secrets. GitHub never runs Dashlane.
 
@@ -197,35 +210,34 @@ AIOrg adds its own buckets, distributions, cert, Lambdas, Aurora, SQS, and roles
 
 ## 3. What exists today vs this topology
 
-Local Compose already splits website `:3001`, customer UI `:3000`, Ception Labs backoffice `:3002` (`services/backoffice`, `BACKOFFICE_PORT=3002`), API `:8888`, worker, Postgres, MinIO. `devops/local/.env` carries Stripe Dashlane refs (`STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`) and `BACKOFFICE_STAFF_ALLOWLIST`; edge **`BACKOFFICE_ALLOWED_CIDRS`** allowlisting remains a future todo.
+**Application layer (shipped on `main`).** Local Compose splits website `:3001`, customer UI `:3000`, Ception Labs backoffice `:3002` (`services/backoffice`, `BACKOFFICE_PORT=3002`), API `:8888`, worker, Postgres, MinIO. The FastAPI app ships Auth0 JWT verification, Organizations, Enterprise SSO, Stripe billing + webhooks, MCP Streamable HTTP + OAuth 2.1 discovery and token endpoints, Backoffice staff routes (tenant lifecycle, AWS Cost Explorer insight when credentials allow), Agent Supervisor, in-memory embed rate limiter today (`aiorg/ratelimit.py`; prod still needs Postgres-backed limits per section 1.2), tenant flag/restore/purge, and `emit_security_audit` for Auth0/onboarding/backoffice paths. Website early-access forms dogfood via `vite-plugin-forms.ts` `POST /api/form_request` on the website origin—no API form-specific routes. `devops/local/.env` carries Stripe Dashlane refs and `BACKOFFICE_STAFF_ALLOWLIST`; edge **`BACKOFFICE_ALLOWED_CIDRS`** allowlisting remains a future todo.
 
-CDK today: blob bucket, one UI bucket + CloudFront (no custom domain, 403/404→`index.html`), isolated VPC, Aurora + Data API, SQS + DLQ. Missing: website distribution, custom domains, API/Worker/dispatcher Lambdas, API Gateway, EventBridge, Bedrock IAM, Data API client, Mangum, Auth0, nodelet fan-out.
+**Infrastructure gap (still to build).** CDK today (`devops/prod/cdk/stacks/aiorg_stack.py`): blob bucket, one UI bucket + CloudFront (no custom domain, 403/404→`index.html`), isolated VPC, Aurora + Data API, SQS + DLQ. Missing vs section 1: website and backoffice buckets + distributions (OAC, extensionless SPA rewrite), website `/api/form_request` proxy Lambda + CloudFront ordered behavior, custom domains and four-host ACM, API/Worker/dispatcher/migrate/website-form Lambdas with `:live` aliases and CodeDeploy, API Gateway + route throttles, EventBridge scheduler (due runs + tenant purge sweep), Bedrock IAM on runtime roles, Mangum handler wiring, `aws_secrets_manager` runtime adapter, and alarms/budget/SNS.
 
-`deploy.sh` today: resolve env, `cdk deploy`. It does not build or publish the two SPAs.
+`deploy.sh` today: resolve env, `cdk deploy`. It does not build or publish the three SPAs, shift Lambda aliases, migrate, or verify the four hosts.
 
 ---
 
 ## 4. Devops bar and cost (apply to this topology)
 
-- Deploy command: `./devops/prod/deploy.sh` — resolve `dl://` refs, `npm ci` + build website and UI, CDK deploy, publish assets, record outputs.
+- Deploy command: `./devops/prod/deploy.sh` — resolve `dl://` refs, `npm ci` + build website, UI, and backoffice, CDK deploy, publish assets, record outputs.
 - Supervisor widens provisioner/deployer policies; routine deploys never use account admin.
 - `--dry-run` and post-provision verify. Path-filtered GitHub Actions on `main` with OIDC.
 - Near-$0 idle: CloudFront + S3, Lambda, SQS, Aurora min 0, Data API, no NAT, no idle workers, no AWS WAF. Variable cost is Bedrock tokens, capped per tenant. Public abuse control is API Gateway throttling plus Postgres-backed `/v1/embed` limits.
 
 ---
 
-## 5. Build order (not started)
+## 5. Build order (2026-12-28)
 
-1. Fill non-secret prod config: `AWS_ACCOUNT_ID=371544405947`, `PUBLIC_API_BASE_URL=https://api.aiorg.ceptionlabs.ai`, CORS origins for the two SPA hosts.
-2. Bootstrap AIOrg IAM roles and OIDC trust. Leave `ceptionlabs-*` roles unchanged. Bootstrap CDK in the account if it is not already. Verify account CloudTrail; enable one multi-region trail if missing.
-3. Extend CDK to the topology in section 1.
-4. App: Mangum, Data API DB path, SQS worker + nodelet fan-out, Auth0 JWKS, prod CORS, Postgres-backed `/v1/embed` limiter, private tenant flag/restore/purge API, schema migrate via one-shot Data API Lambda. Individual user/contact deletion and export API is a later design (section 9.6).
-5. Complete `deploy.sh`; add verify; add PR checks, Dependabot, `main` branch protection, and main-branch OIDC deploy (section 7).
-6. Add CloudWatch alarms, SNS email alerts, the $50 `Project=aiorg` budget, 7-day Aurora PITR, backups, the application security audit log, and the verify audit (sections 8–9 and 13).
-7. Enable Bedrock model access; smoke the three AIOrg hosts, one Bedrock run, idle queue at zero.
-8. Write the ISMS scope, asset inventory, risk register, and vendor DPA records. Run the first Aurora PITR restore drill and record it (section 13).
+Application features in the intro status line are on `main`. Remaining work is infrastructure, deploy automation, and cutover (section 11).
 
-This branch only iterates the plan. Implementation happens later, on another branch. A live authenticated prod cut still needs the Auth0 tenant values, Dashlane refs, and SNS alert email in section 11.
+1. **Confirm prod config** in `devops/prod/.env`: `AWS_ACCOUNT_ID=371544405947`, `PUBLIC_API_BASE_URL`, `PUBLIC_UI_BASE_URL`, `ALERT_EMAIL`, `LANGFUSE_HOST`, Auth0 and Stripe `dl://` refs (populated). Populate `FORM_REQUEST_API_KEY` and `FORM_REQUEST_CONTEXT_ID` once the prod dogfood tenant is seeded.
+2. **Human one-time bootstrap:** AIOrg IAM roles + OIDC trust, CDK bootstrap if needed, CloudTrail verify/enable in `371544405947`, initial Dashlane → Secrets Manager sync (`aiorg/prod/*`).
+3. **Extend CDK** (`devops/prod/cdk/stacks/aiorg_stack.py`) to the full section 1 topology: three SPA buckets + CloudFront distributions with OAC and extensionless SPA rewrite, website `/api/form_request` proxy Lambda, API/Worker/dispatcher/migrate Lambdas with `:live` aliases and CodeDeploy, API Gateway + custom domain + route throttles, EventBridge scheduler for due runs and scheduled tenant purge sweep, ACM cert + Route 53 records, CloudWatch alarms + SNS `aiorg-prod-alerts` + $50 `Project=aiorg` AWS Budget, 7-day Aurora PITR + deletion protection.
+4. **Application AWS runtime adapters:** Mangum handler entrypoint, RDS Data API adapter in `aiorg/db.py` + one-shot migrate Lambda runner (`ADMIN_DATABASE_URL` / Data API), SQS Worker + nodelet fan-out + EventBridge dispatcher/purge-sweep handler, `aws_secrets_manager` runtime wiring for platform and connector secrets, website `/api/form_request` Lambda handler, Postgres-backed `/v1/embed` rate limiter at runtime, and remaining `emit_security_audit` call sites (secret CRUD, embed). Individual user/contact deletion and export API is a later design (section 9.6).
+5. **Complete** `devops/prod/deploy.sh` + post-deploy `--verify`; add `.github/workflows/pr-checks.yml`, `.github/workflows/deploy.yml`, `.github/dependabot.yml`, and `main` branch protection.
+6. **Enable Bedrock model access** (`us.anthropic.claude-sonnet-4-6`, `us.anthropic.claude-opus-4-6`); run initial deploy, seed prod `dogfood` tenant + run `scripts/setup_auth0.py` against prod DB + wire `FORM_REQUEST_API_KEY` / `FORM_REQUEST_CONTEXT_ID`; smoke all four AIOrg hosts, one Bedrock run, and idle queue at zero.
+7. **Write** ISMS scope, asset inventory, risk register, and vendor DPA records; run and record the first Aurora PITR restore drill (section 13).
 
 ---
 
@@ -247,8 +259,9 @@ AIOrg has no `.github/` workflows today. Ception Labs deploys the static site on
 
 After a successful `deploy.yml` run on `main`:
 
-- `https://aiorg.ceptionlabs.ai` serves that commit’s website build
+- `https://aiorg.ceptionlabs.ai` serves that commit’s website build (including `/api/form_request` via `aiorg-website-form-lambda`)
 - `https://app.aiorg.ceptionlabs.ai` serves that commit’s UI build
+- `https://backoffice.aiorg.ceptionlabs.ai` serves that commit’s backoffice build
 - `https://api.aiorg.ceptionlabs.ai` runs that commit’s API Lambda `:live` alias, against the migrated schema
 - Worker, dispatcher, and migrate Lambdas run that commit’s code on their `:live` aliases
 - CDK resources in `devops/prod/` match that commit
@@ -277,16 +290,17 @@ Jobs:
 
 1. **UI:** `npm ci` in `services/ui/code`, `npm run lint`, `npm run build`.
 2. **Website:** `npm ci` in `services/website/code`, `npm run build`.
-3. **API tests:** Postgres 17 + `pgvector`, apply `services/db/migrations/`, `pytest` in `services/api/code` with `LLM_BACKEND=local_deterministic`, `AUTH_MODE=dev_bypass`, `APP_ENV=local`. No Bedrock, no Dashlane, no AWS.
-4. **CDK:** `cdk synth`. `cdk diff` is optional and must not deploy.
-5. **Workflow lint:** every `uses:` is a 40-character SHA; no `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
-6. **Supply chain:** `pip-audit` on API/worker/CDK requirements, `npm audit --omit=dev` (or equivalent) on UI and website lockfiles, secret scanning on the diff. Fail on high/critical findings unless a committed exception exists.
+3. **Backoffice:** `npm ci` in `services/backoffice/code`, `npm run lint`, `npm run build`.
+4. **API tests:** Postgres 17 + `pgvector`, apply `services/db/migrations/`, `pytest` in `services/api/code` with `LLM_BACKEND=local_deterministic`, `AUTH_MODE=dev_bypass`, `APP_ENV=local`. No Bedrock, no Dashlane, no AWS.
+5. **CDK:** `cdk synth`. `cdk diff` is optional and must not deploy.
+6. **Workflow lint:** every `uses:` is a 40-character SHA; no `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
+7. **Supply chain:** `pip-audit` on API/worker/CDK requirements, `npm audit --omit=dev` (or equivalent) on UI, website, and backoffice lockfiles, secret scanning on the diff. Fail on high/critical findings unless a committed exception exists.
 
-Required before merge: UI lint+build, website build, API tests, `cdk synth`, supply-chain scans. Playwright stays off the required gate until a CI stack is cheap and stable.
+Required before merge: UI lint+build, website build, backoffice lint+build, API tests, `cdk synth`, supply-chain scans. Playwright stays off the required gate until a CI stack is cheap and stable.
 
 Settled GitHub controls (section 13):
 - Branch protection on `main`: required status checks, no force-push, no direct push that skips the PR.
-- Dependabot version updates for pip (`services/api`, `devops/prod/cdk`) and npm (`services/ui`, `services/website`).
+- Dependabot version updates for pip (`services/api`, `devops/prod/cdk`) and npm (`services/ui`, `services/website`, `services/backoffice`).
 - Dependabot is free. Do not add a paid scanner.
 
 A PR never changes production.
@@ -366,7 +380,7 @@ Migrate runs **before** any `:live` shift. During migrate and during the rolling
 
 #### Frontend 4-stage atomic swap
 
-For `services/ui` → `app.aiorg.ceptionlabs.ai` and `services/website` → `aiorg.ceptionlabs.ai`:
+For all three SPAs — `services/ui` → `app.aiorg.ceptionlabs.ai`, `services/backoffice` → `backoffice.aiorg.ceptionlabs.ai`, and `services/website` → `aiorg.ceptionlabs.ai`:
 
 1. Upload new hashed `assets/*` with `Cache-Control: public, max-age=31536000, immutable`.
 2. Upload `index.html` (and other root files) with `Cache-Control: public, max-age=0, must-revalidate` (`no-cache`).
@@ -382,9 +396,9 @@ Rolling deploy only works if `N-1` and `N` speak compatible contracts. During a 
 **HTTP**
 
 - Control-plane, embed, and webhook routes live under a version prefix. Current prefix is `/v1/...`.
-- `/healthz` stays at the root for load-balancer and smoke checks. `/v1/health` may remain as the versioned twin.
+- `/healthz` stays at the root for load-balancer and smoke checks. `/v1/health` may remain as the versioned twin. `/mcp` and `/.well-known/oauth-*` are standards-defined root paths (alongside `/healthz` and `/embed/aiorg-sdr.js`) and are explicitly allowed by the route-prefix check; they are not control-plane `/v1` routes.
 - Within `/v1`, changes are additive only: new optional fields, new routes, wider enums. Do not rename, remove, or change the meaning of an existing request or response field.
-- A breaking request/response change requires a new prefix (`/v2/...`). Serve `/v1` and `/v2` together until every client has rolled forward: UI, website embed, Tavus webhooks, and any MCP caller.
+- A breaking request/response change requires a new prefix (`/v2/...`). Serve `/v1` and `/v2` together until every client has rolled forward: UI, website embed, Tavus and Stripe webhooks, and any MCP/OAuth caller.
 - SPA and embed builds pin the API version they call. An old hashed UI bundle left in S3 continues to call `/v1` after a frontend deploy.
 - CI fails a PR that adds an unversioned control-plane route or that makes a breaking `/v1` change without a `/v2` path.
 
@@ -424,8 +438,8 @@ Postgres remains the wave source of truth. The envelope only identifies the work
 2. **Infra (`aiorg-provisioner`).** Assume provisioner with OIDC. Run `cdk deploy AIOrgProdStack --require-approval never`. Reconcile VPC, Aurora, SQS, API Gateway, Lambda configuration, aliases, event-source mappings, DNS, ACM, CloudFront, alarms, budgets, and CodeDeploy deployment groups. CDK must not move `:live` to new application code in this step.
 3. **Schema (`aiorg-deployer`).** Invoke the migrate Lambda on its current `:live` (or a dedicated migrate version). Apply pending expand-only SQL over the RDS Data API. Record `schema_migrations`. Idempotent. Fail closed.
 4. **Backend rolling shift (`aiorg-deployer`).** Publish immutable version `N` for API, Worker, dispatcher, and migrate. Start CodeDeploy linear (or canary) shift of each `:live` alias from `N-1` to `N`. In-flight API requests and nodelets finish on `N-1`. New API requests and SQS batches shift to `N`. Wait for the shift to complete or roll back.
-5. **Frontends (`aiorg-deployer`).** Build UI and website with `VITE_API_BASE_URL=https://api.aiorg.ceptionlabs.ai`. Run the 4-stage atomic swap in section 7.5. Leave previous hashed assets in place.
-6. **Verify.** `GET https://api.aiorg.ceptionlabs.ai/healthz` (also `/v1/health`) returns 200 on the new `:live`. Both SPA hosts return 200 with security headers. Missing `/assets/does-not-exist.js` returns 404. Optional infra verify: Data API on, NAT count 0, buckets private, event sources on `:live`.
+5. **Frontends (`aiorg-deployer`).** Build UI, backoffice, and website with `VITE_API_BASE_URL=https://api.aiorg.ceptionlabs.ai`. Run the 4-stage atomic swap in section 7.5 for each SPA distribution. Leave previous hashed assets in place.
+6. **Verify.** `GET https://api.aiorg.ceptionlabs.ai/healthz` (also `/v1/health`) returns 200 on the new `:live`. All three SPA hosts (`aiorg`, `app`, `backoffice`) return 200 with security headers. Missing `/assets/does-not-exist.js` returns 404 on each SPA. Optional: `POST https://aiorg.ceptionlabs.ai/api/form_request` returns 503 when `FORM_REQUEST_*` is unset, or 201 when dogfood intake is wired. Optional infra verify: Data API on, NAT count 0, buckets private, event sources on `:live`.
 
 If `cdk deploy` fails, CloudFormation rolls that stack update back. Later steps do not run. If migrate fails, `:live` stays on `N-1`. If the CodeDeploy shift alarms, `:live` returns to `N-1`. If SPA publish or smoke fails, restore the previous `index.html` from S3 versions, invalidate `/index.html`, and shift Lambda `:live` back to `N-1` if it already moved. Schema stays forward.
 
@@ -448,7 +462,7 @@ CI OIDC credentials can read only what the assumed role allows. Deployer may inv
 
 | Layer | Rollback |
 |---|---|
-| Website / UI | Restore previous `index.html` from S3 versions. Hashed assets from both builds remain. Invalidate `/index.html`. |
+| Website / UI / Backoffice | Restore previous `index.html` from S3 versions on the affected distribution(s). Hashed assets from prior builds remain. Invalidate `/index.html`. |
 | API / Worker Lambda | Point `:live` back to version `N-1`. CodeDeploy does this automatically on alarm. In-flight `N` invokes finish; new traffic returns to `N-1`. |
 | Schema | No automatic down migration. Patch forward, or Aurora PITR if the migration cannot be repaired. |
 | Infra | CloudFormation rollback on failed `cdk deploy`. Do not touch the Ception Labs stack. |
@@ -487,7 +501,7 @@ All alarms publish to one SNS topic `aiorg-prod-alerts`.
 | Aurora capacity | `ServerlessDatabaseCapacity` at max ACU (2) for 15 minutes |
 | Aurora Data API | Data API 5xx / throttle if the metric is present; otherwise Lambda errors whose message is Data API |
 | Migrate failure | Migrate Lambda Errors ≥ 1 |
-| CloudFront 5xx | 5xx rate > 1% for 10 minutes on either AIOrg distribution |
+| CloudFront 5xx | 5xx rate > 1% for 10 minutes on any of the three AIOrg SPA distributions |
 
 OK actions notify recovery on the same topic. Missing data on idle Lambda/SQS is `notBreaching` so scale-to-zero does not page.
 
@@ -525,7 +539,7 @@ The email address is still an external input (section 11). Until it is provided,
 | Store | Plan |
 |---|---|
 | Aurora | Automated backups + PITR. Retention 7 days (settled). `deletionProtection=true`. Removal policy `SNAPSHOT` (already in CDK). Storage encrypted. Manual snapshot before a risky migration. |
-| SPA buckets (website, UI) | Enable versioning. Expire noncurrent versions after 30 days. Abort incomplete multipart uploads after 7 days. Matches Ception Labs rollback. Current AIOrg UI bucket is unversioned and `DESTROY`. |
+| SPA buckets (website, UI, backoffice) | Enable versioning. Expire noncurrent versions after 30 days. Abort incomplete multipart uploads after 7 days. Matches Ception Labs rollback. Current AIOrg UI bucket is unversioned and `DESTROY`. |
 | Blob bucket | Keep versioning off: objects are immutable and content-addressed by sha256. `RETAIN` on stack delete. Lifecycle: none in POC. |
 | Logs bucket | CloudFront/access logs: 90-day expiry. Not a restore source. |
 | CloudTrail bucket | 365-day retention. Versioning, Block Public Access, SSE. Account-level; created at human bootstrap if missing. |
@@ -540,7 +554,7 @@ Settled restore drill (section 13): quarterly, and after any restore-path change
 ### 9.2 Secret rotation
 
 - No secret values in git, images, or GitHub.
-- Dashlane holds human-managed vendor keys. A local SSO sync copies them into Secrets Manager `aiorg/prod`. Lambdas read Secrets Manager at runtime.
+- Dashlane holds human-managed vendor keys (Tavus, Langfuse, Auth0, Stripe, form-request PAT, and the rest). A local SSO sync copies them into Secrets Manager `aiorg/prod`. Lambdas read Secrets Manager at runtime.
 - GitHub Actions never resolves `dl://` refs and never receives secret values.
 - Rotate Aurora admin secret on a schedule (Secrets Manager rotation Lambda) only after the Data API client uses the secret ARN, not a copied password.
 - Connector secrets rotate through the Connection Secrets API (`PATCH /v1/secrets`), not by editing Lambda env.
@@ -553,7 +567,7 @@ Settled restore drill (section 13): quarterly, and after any restore-path change
 - IAM: permissions boundaries, `Project=aiorg` ABAC, deny role chaining, CloudTrail `SourceIdentity`. Quarterly (or after each IAM widen) diff live inline policies against committed JSON.
 - GitHub: OIDC only, `main` only, no long-lived AWS keys.
 - Prod fail-closed: reject `dev_bypass`, `local_vault`, non-Bedrock LLM.
-- CORS allowlist is exactly `https://aiorg.ceptionlabs.ai` and `https://app.aiorg.ceptionlabs.ai`.
+- CORS allowlist is exactly `https://aiorg.ceptionlabs.ai`, `https://app.aiorg.ceptionlabs.ai`, and `https://backoffice.aiorg.ceptionlabs.ai`.
 
 ### 9.4 Incident workflow (POC)
 
@@ -651,7 +665,7 @@ Tenant purge (`backoffice_mark_tenant_purged`) deletes `tenant_sso_connections`,
 
 ### 10.1 SOC 2 readiness map
 
-This is a readiness map, not a SOC 2 report or attestation. Ception Labs already treats the three-role IAM split, OIDC, access logs, and `--verify` as SOC 2 CC6/CC7 controls for the static site. AIOrg inherits that bar and adds API, tenant, and LLM controls. Neither repo currently implements an account CloudTrail trail, Dependabot, or the tenant deletion/purge API. AWS WAF is skipped in this cut.
+This is a readiness map, not a SOC 2 report or attestation. Ception Labs already treats the three-role IAM split, OIDC, access logs, and `--verify` as SOC 2 CC6/CC7 controls for the static site. AIOrg inherits that bar and adds API, tenant, and LLM controls. Neither repo currently implements an account CloudTrail trail or Dependabot. Tenant flag/restore/purge is shipped in application code (`26_12_25_billing`); prod still needs the EventBridge scheduled purge sweep. AWS WAF is skipped in this cut.
 
 #### 10.1.1 What the plan already covers
 
@@ -662,18 +676,18 @@ These are plan controls. Current CDK and app code implement only part of them (s
 | Security (CC6) | No long-lived AWS keys. Humans use SSO; GitHub uses OIDC on `main` only. `aiorg-provisioning-supervisor` is human-only and can only widen provisioner/deployer policies. Permissions boundaries, `Project=aiorg` ABAC, deny role chaining, CloudTrail `SourceIdentity`. |
 | Security (CC6) | Aurora in an isolated VPC, 0 NAT, not public. Lambdas reach it only through the HTTPS Data API. S3 Block Public Access, CloudFront OAC, TLS-only bucket policies. |
 | Security / Confidentiality | TLS 1.2+ at CloudFront and API Gateway. HTTPS Data API. Aurora storage encryption. S3 SSE-S3. SQS SSE. Secrets Manager (AWS KMS at rest) for runtime secrets. No secret values in git, images, or GitHub. |
-| Security | Prod fail-closed: reject `dev_bypass`, `local_vault`, unsigned webhooks, non-Bedrock LLM. Auth0 JWKS in prod. Postgres RLS via `app_user` and `app.current_tenant_id`. Embed uses `embed_key` + origin allowlist. Tavus webhook uses HMAC-SHA256. |
+| Security | Prod fail-closed: reject `dev_bypass`, `local_vault`, unsigned webhooks, non-Bedrock LLM. Auth0 JWKS in prod. Postgres RLS via `app_user` and `app.current_tenant_id`. Embed uses `embed_key` + origin allowlist. Tavus and Stripe webhooks use HMAC verification when `ALLOW_UNSIGNED_WEBHOOKS=0`. MCP OAuth 2.1 + PAT auth for `/mcp` and `/v1/*`. |
 | Availability (A1) | Scale-to-zero serverless, DLQ, alarms, Aurora PITR 7 days, deletion protection, rolling `:live` deploy with alarm rollback. |
 | Processing integrity | PR checks, immutable Lambda versions, expand/contract schema, versioned `/v1` API and planned `schema_version` envelopes, content-addressed blobs, append-only context versions. |
 | Change management (CC8) | Push to `main` goes live only after required checks. GitHub OIDC on `main` assumes `aiorg-provisioner` and `aiorg-deployer`. SHA-pinned Actions. Supervisor cannot change infra. |
 | Audit trail (CC6 / CC7) | Settled: human bootstrap verifies CloudTrail in `371544405947` and enables one multi-region management-event trail if missing. Trail bucket: versioning, Block Public Access, SSE, 365-day retention. Do not create a second trail. |
 | Log retention (CC7) | Settled: 90 days for CloudWatch and access logs; 365 days for CloudTrail/security audit logs. |
-| Public endpoint abuse (CC6 / A1) | Settled: API Gateway route throttling on public embed and webhook routes, plus Postgres-backed `/v1/embed` limits. No AWS WAF in this cut. Tavus HMAC; prod unsigned webhooks forbidden. |
+| Public endpoint abuse (CC6 / A1) | Settled: API Gateway route throttling on public embed and webhook routes (`/v1/embed/*`, `/v1/webhooks/tavus`, `/v1/webhooks/stripe`), plus Postgres-backed `/v1/embed` limits. Public MCP (`/mcp`) and OAuth discovery/token routes. No AWS WAF in this cut. Tavus and Stripe HMAC; prod unsigned webhooks forbidden. |
 | Confidentiality / disposal | Settled: first-class private API to flag a tenant for deletion (default purge in 30 days, restore allowed) and purge on schedule or immediately with override. Purge deletes S3 `<tenant_id>/`, subprocessor traces where possible, and Postgres tenant rows, then writes a PII-free 365-day audit event. |
 
 #### 10.1.2 Remaining SOC 2 work
 
-The settled SOC 2 and tenant-deletion choices above are architecture only. They are not implemented yet. Remaining SOC 2 work:
+Application-layer controls above are largely shipped on `main`. Remaining SOC 2 work is mostly account bootstrap, CI, and prod wiring:
 
 **1. Audit trail implementation (CC6 / CC7)**
 
@@ -682,10 +696,10 @@ The settled SOC 2 and tenant-deletion choices above are architecture only. They 
 
 **2. Public endpoint implementation (CC6 / A1)**
 
-Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/sessions/{id}/complete`, `/v1/webhooks/tavus`, and static `/embed`.
+Public routes today (shipped on `main`): `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/sessions/{id}/complete`, `/v1/webhooks/tavus`, `/v1/webhooks/stripe`, `/mcp`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/v1/oauth/*` (`register`, `authorize`, `token`), and static `/embed`.
 
-- Replace the in-memory embed token bucket with the Postgres-backed limiter.
-- Prod `ALLOW_UNSIGNED_WEBHOOKS` must be `0`. Empty `TAVUS_WEBHOOK_SECRET` must fail closed.
+- Replace the in-memory embed token bucket (`aiorg/ratelimit.py`) with the Postgres-backed limiter.
+- Prod `ALLOW_UNSIGNED_WEBHOOKS` must be `0`. Empty `TAVUS_WEBHOOK_SECRET` or `STRIPE_WEBHOOK_SECRET` must fail closed.
 - Keep `tenants.max_concurrent_runs` and `monthly_token_budget` as spend caps after a request is accepted.
 
 **3. CI supply chain and vulnerability scanning (CC7 / CC8)**
@@ -696,7 +710,7 @@ Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/
 **4. Data and LLM privacy / retention (Confidentiality)**
 
 - Prod LLM path is Bedrock Converse. AWS does not use Bedrock inputs/outputs to train foundation models. Confirm the account Bedrock data-retention setting at provision time.
-- Approved subprocessors: Langfuse Cloud, Tavus, and Auth0. Tenant prompts and context leave AWS when those products are called. Document that in the vendor list.
+- Approved subprocessors: Langfuse Cloud, Tavus, Auth0, and Stripe. Tenant prompts and context leave AWS when those products are called. Document that in the vendor list.
 - Gemini stays off in prod until Bedrock IDs exist; local `direct` Gemini is not a prod processor.
 - Wire prod **EventBridge scheduled purge sweep** (schema + backoffice immediate purge shipped; account-wide scheduler enqueue still open).
 - Individual user/contact deletion and export is a first-class API, designed later (section 9.6).
@@ -705,17 +719,19 @@ Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/
 
 #### 10.1.3 Honest status
 
-The plan is **not** “SOC 2 done.” IAM, encryption, tenant RLS, backups, change management, CloudTrail bootstrap, log retention, public-route throttling, tenant flag/purge, the Langfuse Cloud / Tavus / Auth0 subprocessor set, and the day-0 certification notes in section 13 are settled on paper. Individual DSAR API design is later. Implementation has not started.
+The plan is **not** “SOC 2 done.” IAM, encryption, tenant RLS, backups, change management, CloudTrail bootstrap, log retention, public-route throttling, tenant flag/purge (app shipped), the Langfuse Cloud / Tavus / Auth0 / Stripe subprocessor set, and the day-0 certification notes in section 13 are settled on paper. Application auth, billing, MCP, and audit logging are on `main`. Individual DSAR API design is later. AWS prod infra, CloudTrail, Dependabot, branch protection, and scheduled purge sweep enqueue remain open.
 
 ---
 
 ## 11. External prerequisites
 
-All architectural and policy decisions in this plan are settled. This branch does not implement. A live authenticated prod cut still needs these external inputs. Do not invent values.
+All architectural and policy decisions in this plan are settled. `devops/prod/.env` already holds Auth0 tenant values, `ALERT_EMAIL`, `LANGFUSE_HOST=https://us.cloud.langfuse.com`, and Dashlane `dl://` refs for Langfuse, Tavus, Stripe (sandbox), and Auth0 Management API. A live prod cut still needs only:
 
-1. **Auth0 tenant values:** domain, API audience, first Organization `org_id`.
-2. **Dashlane `dl://` paths** for prod Tavus, Langfuse, Auth0, and remaining secrets.
-3. **SNS alert email address** for `aiorg-prod-alerts`.
+1. **AWS human bootstrap and Bedrock model access** in account `371544405947` (section 5 steps 2–3, 6).
+2. **`FORM_REQUEST_API_KEY`** (`dl://` ref to a prod dogfood Personal API Key) and **`FORM_REQUEST_CONTEXT_ID`** after the first prod dogfood tenant seed (website `/api/form_request` proxy).
+3. **Stripe live-mode keys + webhook registration** at `https://api.aiorg.ceptionlabs.ai/v1/webhooks/stripe`, and **Tavus prod webhook registration** at `https://api.aiorg.ceptionlabs.ai/v1/webhooks/tavus`, at live cutover (sandbox keys may stay in Dashlane until then).
+
+Do not invent values beyond what is already in `devops/prod/.env` or the defaults table below.
 
 ### 11.1 Implementation defaults (do not ask unless overriding)
 
@@ -735,7 +751,7 @@ All architectural and policy decisions in this plan are settled. This branch doe
 | Gemini in prod | Claude-only until Bedrock IDs exist |
 | Bucket / IAM names | As in sections 1.6 and 1.7 |
 | Dispatch | EventBridge every minute → dispatcher Lambda → SQS |
-| PR required checks | UI lint+build, website build, API pytest, `cdk synth`, supply-chain scans |
+| PR required checks | UI lint+build, website build, backoffice lint+build, API pytest, `cdk synth`, supply-chain scans |
 | Playwright on PR | Not required yet |
 | CI deploy roles | Settled: GitHub OIDC on `main` assumes `aiorg-provisioner` for `cdk deploy` and `aiorg-deployer` for migrate, Lambda `:live` shift, SPAs, smoke. Supervisor stays human-only. |
 | Release rule | Push to `main` goes live via `.github/workflows/deploy.yml` |
@@ -755,7 +771,7 @@ All architectural and policy decisions in this plan are settled. This branch doe
 | Alert routing | SNS `aiorg-prod-alerts` email only; Slack not on day one |
 | Monthly budget | $50 `Project=aiorg`; alerts at 50/80/100% |
 | Aurora PITR | 7 days |
-| Subprocessors | Langfuse Cloud, Tavus, Auth0 |
+| Subprocessors | Langfuse Cloud, Tavus, Auth0, Stripe |
 | Security audit log | CloudWatch `aiorg-prod-security-audit`, 365 days: auth failures, RBAC changes, secret CRUD, tenant-admin actions |
 | GitHub `main` | Branch protection: required checks, no force-push, PR required. Dependabot for pip and npm |
 | Aurora PITR drill | Quarterly throwaway restore; record result; delete the drill cluster |
@@ -776,7 +792,6 @@ All architectural and policy decisions in this plan are settled. This branch doe
 - Current UI CloudFront maps 403/404 to `index.html`; this topology uses extensionless SPA rewrite and real asset 404s.
 - HTTP routes are already `/v1/...`, but `/embed` is unversioned, there is no CI guard for additive-only `/v1` or required `/v2` on breaks, and there is no SQS envelope/`schema_version` yet.
 - `docs/architecture/` has no ISMS scope, asset inventory, risk register, vendor DPA records, application security audit log, Dependabot, PITR restore-drill procedure, individual DSAR API, or ISO 42001 / GDPR notes. Section 13 is the plan for those day-0 certification notes. Architecture docs are not edited on this branch.
-- Prod `.env` leaves `LANGFUSE_HOST` empty. This plan pins it to `https://us.cloud.langfuse.com`.
 
 ---
 
@@ -784,7 +799,7 @@ All architectural and policy decisions in this plan are settled. This branch doe
 
 This section holds the $0 day-0 notes for ISO/IEC 27001, ISO/IEC 42001, and GDPR / CCPA / ISO 27701. None of these is a certificate. ISO certificates still need an operating management system and an accredited audit. HIPAA is out of scope. No WAF, paid SIEM, or paid scanner.
 
-These notes reuse the existing AWS, GitHub, Langfuse Cloud, Postgres, and docs stack. Implementation has not started.
+These notes reuse the existing AWS, GitHub, Langfuse Cloud, Postgres, and docs stack. Application audit logging (`aiorg/security_audit.py`) is shipped on `main`; CloudWatch log group provisioning and ISMS docs remain open.
 
 ### 13.1 ISO/IEC 27001
 
@@ -839,13 +854,13 @@ RPO/RTO targets stay as in section 9.1. A failed drill is an incident under sect
 
 Write these as docs. No new SaaS.
 
-**ISMS scope.** AIOrg production in shared account `371544405947`, region `us-east-1`: the three hosts in section 1, `AIOrgProdStack`, GitHub repo `brooks-adcock/AIOrg`, Auth0, Langfuse Cloud, Tavus, and Dashlane. Ception Labs website resources in the same account are in scope only as coexistence boundaries (section 2). Shared items: account, region, hosted zone, GitHub OIDC provider, one multi-region CloudTrail.
+**ISMS scope.** AIOrg production in shared account `371544405947`, region `us-east-1`: the four AIOrg hosts in section 1 (`aiorg`, `app`, `backoffice`, `api`), `AIOrgProdStack`, GitHub repo `brooks-adcock/AIOrg`, Auth0, Langfuse Cloud, Tavus, Stripe, and Dashlane. Ception Labs website resources in the same account are in scope only as coexistence boundaries (section 2). Shared items: account, region, hosted zone, GitHub OIDC provider, one multi-region CloudTrail.
 
-**Asset inventory.** `Project=aiorg` AWS resources, GitHub repo and OIDC roles, Auth0 tenant/Organizations, Langfuse Cloud project, Tavus, Dashlane, Secrets Manager `aiorg/prod/*`, Aurora, blob bucket, SPA buckets, log buckets.
+**Asset inventory.** `Project=aiorg` AWS resources, GitHub repo and OIDC roles, Auth0 tenant/Organizations, Langfuse Cloud project, Tavus, Stripe, Dashlane, Secrets Manager `aiorg/prod/*`, Aurora, blob bucket, SPA buckets (website, UI, backoffice), log buckets, website form-proxy Lambda.
 
-**Risk register.** At least: shared-account blast radius, public embed/webhook abuse, tenant data leaving AWS to Langfuse/Tavus/Auth0, secret leakage, failed restore, supply-chain compromise, rolling-deploy contract break. Each risk has an owner, treatment, and the control that covers it.
+**Risk register.** At least: shared-account blast radius, public embed/webhook/MCP abuse, tenant data leaving AWS to Langfuse/Tavus/Auth0/Stripe, secret leakage, failed restore, supply-chain compromise, rolling-deploy contract break. Each risk has an owner, treatment, and the control that covers it.
 
-**Vendor DPA records.** Keep the current DPA or terms URL, data region, and subprocessors-of-subprocessor note for AWS, Auth0, Langfuse Cloud, Tavus, GitHub, and Dashlane. Record the date checked. Do not invent a signed DPA that has not been retrieved.
+**Vendor DPA records.** Keep the current DPA or terms URL, data region, and subprocessors-of-subprocessor note for AWS, Auth0, Langfuse Cloud, Tavus, Stripe, GitHub, and Dashlane. Record the date checked. Do not invent a signed DPA that has not been retrieved.
 
 Access reviews stay quarterly, or after each IAM widen, as in section 9.3: SSO, GitHub, and Auth0 admin membership.
 
