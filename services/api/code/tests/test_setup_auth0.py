@@ -74,12 +74,14 @@ def _make_setup_auth0_server(state: _MockAuth0SetupState) -> ThreadingHTTPServer
             return json.loads(self.rfile.read(length))
 
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload).encode("utf-8")
+            body = b"" if status == 204 else json.dumps(payload).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            if status != 204:
+                self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                self.wfile.write(body)
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
@@ -218,6 +220,26 @@ def _make_setup_auth0_server(state: _MockAuth0SetupState) -> ThreadingHTTPServer
                     if client.get("client_id") == client_id:
                         client.update(body)
                         self._send_json(200, client)
+                        return
+                self._send_json(404, {"message": "missing"})
+                return
+            if parsed.path.startswith("/api/v2/connections/") and parsed.path.endswith(
+                "/clients"
+            ):
+                body = self._read_json()
+                conn_id = parsed.path.split("/")[-2]
+                for conn in state.connections:
+                    if conn.get("id") == conn_id:
+                        enabled = set(conn.get("enabled_clients") or [])
+                        if isinstance(body, list):
+                            for entry in body:
+                                if isinstance(entry, dict) and entry.get("client_id"):
+                                    if entry.get("status"):
+                                        enabled.add(str(entry["client_id"]))
+                                    else:
+                                        enabled.discard(str(entry["client_id"]))
+                        conn["enabled_clients"] = sorted(enabled)
+                        self._send_json(204, None)
                         return
                 self._send_json(404, {"message": "missing"})
                 return

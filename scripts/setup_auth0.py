@@ -383,21 +383,36 @@ class Auth0SetupClient:
         elif isinstance(bindings_resp, list):
             bindings = [b for b in bindings_resp if isinstance(b, dict)]
 
-        already_bound = any(
-            (b.get("ref") or {}).get("type") == "action_id"
-            and (b.get("ref") or {}).get("value") == action_id
-            for b in bindings
-        )
+        def _binding_action_id(binding: dict[str, Any]) -> str | None:
+            ref = binding.get("ref")
+            if isinstance(ref, dict) and ref.get("type") == "action_id" and ref.get("value"):
+                return str(ref["value"])
+            action_obj = binding.get("action")
+            if isinstance(action_obj, dict) and action_obj.get("id"):
+                return str(action_obj["id"])
+            return None
+
+        already_bound = any(_binding_action_id(b) == action_id for b in bindings)
         if not already_bound:
-            new_binding = {
-                "ref": {"type": "action_id", "value": action_id},
-                "display_name": POST_LOGIN_ACTION_NAME,
-            }
-            bindings.append(new_binding)
+            patch_bindings: list[dict[str, Any]] = []
+            for b in bindings:
+                bid = _binding_action_id(b)
+                if not bid:
+                    continue
+                entry: dict[str, Any] = {"ref": {"type": "action_id", "value": bid}}
+                if b.get("display_name"):
+                    entry["display_name"] = str(b["display_name"])
+                patch_bindings.append(entry)
+            patch_bindings.append(
+                {
+                    "ref": {"type": "action_id", "value": action_id},
+                    "display_name": POST_LOGIN_ACTION_NAME,
+                }
+            )
             self._mgmt(
                 "PATCH",
                 "/api/v2/actions/triggers/post-login/bindings",
-                body={"bindings": bindings},
+                body={"bindings": patch_bindings},
             )
 
         return action_id, created
@@ -416,15 +431,20 @@ class Auth0SetupClient:
         connection_id = str(conn["id"])
         options = conn.get("options") if isinstance(conn.get("options"), dict) else {}
         merged_options = {**options, "disable_signup": True}
-        existing_clients = conn.get("enabled_clients") or []
-        if not isinstance(existing_clients, list):
-            existing_clients = []
-        merged_clients = list(dict.fromkeys([*existing_clients, *enabled_client_ids]))
         self._mgmt(
             "PATCH",
             f"/api/v2/connections/{connection_id}",
-            body={"options": merged_options, "enabled_clients": merged_clients},
+            body={"options": merged_options},
         )
+        if enabled_client_ids:
+            self._mgmt(
+                "PATCH",
+                f"/api/v2/connections/{connection_id}/clients",
+                body=[
+                    {"client_id": cid, "status": True}
+                    for cid in dict.fromkeys(enabled_client_ids)
+                ],
+            )
         return connection_id
 
     def ensure_dogfood_organization(
