@@ -17,7 +17,9 @@ from uuid import UUID
 from botocore.exceptions import ClientError
 from psycopg.types.json import Jsonb
 
-_ANY_PARAM_RE = re.compile(r"\bany\s*\(\s*:(p\d+)\s*\)", re.IGNORECASE)
+_ANY_PARAM_RE = re.compile(r"\bany\s*\(\s*:(\w+)\s*\)", re.IGNORECASE)
+_NAMED_PARAM_RE = re.compile(r"%\((\w+)\)s")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _TRANSIENT_RDS_ERROR_CODES = frozenset(
     {
@@ -69,6 +71,92 @@ def use_rds_data_api() -> bool:
     return cluster and secret and not database_url
 
 
+def _format_timestamp_for_rds(value: datetime) -> str:
+    """RDS Data API TIMESTAMP typeHint expects space-separated UTC without offset."""
+    if value.tzinfo is not None:
+        from datetime import timezone
+
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    base = value.strftime("%Y-%m-%d %H:%M:%S")
+    if value.microsecond:
+        frac = f"{value.microsecond:06d}".rstrip("0")
+        return f"{base}.{frac}"
+    return base
+
+
+def _is_scalar_pg_array(value: list[Any] | tuple[Any, ...]) -> bool:
+    for item in value:
+        if isinstance(item, (dict, list, tuple)):
+            return False
+    return True
+
+
+def _pg_array_sql_type(value: list[Any] | tuple[Any, ...]) -> str:
+    if not value:
+        return "text"
+    if all(isinstance(item, UUID) for item in value):
+        return "uuid"
+    if all(isinstance(item, bool) for item in value):
+        return "boolean"
+    if all(isinstance(item, int) and not isinstance(item, bool) for item in value):
+        return "bigint"
+    return "text"
+
+
+def _pg_array_literal(value: list[Any] | tuple[Any, ...]) -> str:
+    if not value:
+        return "{}"
+    elements: list[str] = []
+    for item in value:
+        if item is None:
+            elements.append("NULL")
+        elif isinstance(item, UUID):
+            elements.append(str(item))
+        elif isinstance(item, bool):
+            elements.append("true" if item else "false")
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            elements.append(str(item))
+        else:
+            s = str(item).replace("\\", "\\\\").replace('"', '\\"')
+            elements.append(f'"{s}"')
+    return "{" + ",".join(elements) + "}"
+
+
+def _embed_pg_array_value_casts(
+    sql: str,
+    value_by_name: dict[str, Any],
+    *,
+    skip_names: set[str],
+) -> str:
+    for name, value in value_by_name.items():
+        if name in skip_names:
+            continue
+        if not isinstance(value, (list, tuple)) or not _is_scalar_pg_array(value):
+            continue
+        cast = _pg_array_sql_type(value)
+        pattern = re.compile(rf":{re.escape(name)}(?!\s*::)")
+        sql = pattern.sub(f":{name}::{cast}[]", sql)
+    return sql
+
+
+def _embed_pg_array_casts(
+    sql: str,
+    array_param_names: set[str],
+    value_for: Callable[[str], Any],
+) -> str:
+    for name in array_param_names:
+        value = value_for(name)
+        if not isinstance(value, (list, tuple)):
+            continue
+        cast = _pg_array_sql_type(value)
+        pattern = re.compile(
+            rf"\bany\s*\(\s*:{re.escape(name)}\s*\)",
+            re.IGNORECASE,
+        )
+        sql = pattern.sub(f"any(CAST(:{name} AS {cast}[]))", sql)
+    return sql
+
+
 def _format_sql_parameter(
     name: str,
     value: Any,
@@ -79,10 +167,11 @@ def _format_sql_parameter(
     if value is None:
         param["value"] = {"isNull": True}
         return param
-    if use_array and isinstance(value, (list, tuple)):
-        string_values = [str(item) for item in value]
-        param["value"] = {"arrayValue": {"stringValues": string_values}}
-        return param
+    if isinstance(value, (list, tuple)):
+        if use_array or _is_scalar_pg_array(value):
+            # Aurora PostgreSQL Data API rejects arrayValue; use array literal strings.
+            param["value"] = {"stringValue": _pg_array_literal(value)}
+            return param
     if isinstance(value, bool):
         param["value"] = {"booleanValue": value}
         return param
@@ -93,38 +182,91 @@ def _format_sql_parameter(
         param["value"] = {"doubleValue": value}
         return param
     if isinstance(value, Decimal):
-        param["value"] = {"stringValue": str(value), "typeHint": "DECIMAL"}
+        param["value"] = {"stringValue": str(value)}
+        param["typeHint"] = "DECIMAL"
         return param
     if isinstance(value, UUID):
-        param["value"] = {"stringValue": str(value), "typeHint": "UUID"}
+        param["value"] = {"stringValue": str(value)}
+        param["typeHint"] = "UUID"
         return param
     if isinstance(value, Jsonb):
         obj = value.obj if hasattr(value, "obj") else value
-        param["value"] = {
-            "stringValue": json.dumps(obj, default=str),
-            "typeHint": "JSON",
-        }
+        param["value"] = {"stringValue": json.dumps(obj, default=str)}
+        param["typeHint"] = "JSON"
         return param
-    if isinstance(value, (dict, list, tuple)):
-        param["value"] = {
-            "stringValue": json.dumps(value, default=str),
-            "typeHint": "JSON",
-        }
+    if isinstance(value, dict):
+        param["value"] = {"stringValue": json.dumps(value, default=str)}
+        param["typeHint"] = "JSON"
         return param
     if isinstance(value, datetime):
-        param["value"] = {"stringValue": value.isoformat(), "typeHint": "TIMESTAMP"}
+        param["value"] = {"stringValue": _format_timestamp_for_rds(value)}
+        param["typeHint"] = "TIMESTAMP"
         return param
     if isinstance(value, date):
-        param["value"] = {"stringValue": value.isoformat(), "typeHint": "DATE"}
+        param["value"] = {"stringValue": value.isoformat()}
+        param["typeHint"] = "DATE"
+        return param
+    if isinstance(value, str) and _ISO_DATE_RE.match(value):
+        param["value"] = {"stringValue": value}
+        param["typeHint"] = "DATE"
         return param
     param["value"] = {"stringValue": str(value)}
     return param
 
 
+def _translate_named_sql_and_params(
+    sql: str,
+    params: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]]]:
+    parts: list[str] = []
+    ordered_names: list[str] = []
+    seen_names: set[str] = set()
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if ch == "%" and i + 1 < len(sql):
+            nxt = sql[i + 1]
+            if nxt == "%":
+                parts.append("%")
+                i += 2
+                continue
+            named = _NAMED_PARAM_RE.match(sql, i)
+            if named:
+                name = named.group(1)
+                parts.append(f":{name}")
+                if name not in seen_names:
+                    seen_names.add(name)
+                    ordered_names.append(name)
+                i = named.end()
+                continue
+        parts.append(ch)
+        i += 1
+    translated = "".join(parts)
+
+    array_params = {match.group(1) for match in _ANY_PARAM_RE.finditer(translated)}
+    translated = _embed_pg_array_casts(translated, array_params, lambda n: params[n])
+    translated = _embed_pg_array_value_casts(translated, params, skip_names=array_params)
+    parameters: list[dict[str, Any]] = []
+    for name in ordered_names:
+        if name not in params:
+            raise KeyError(name)
+        value = params[name]
+        parameters.append(
+            _format_sql_parameter(
+                name,
+                value,
+                use_array=name in array_params and isinstance(value, (list, tuple)),
+            )
+        )
+    return translated, parameters
+
+
 def translate_sql_and_params(
     sql: str,
-    params: tuple[Any, ...] | list[Any] | None = None,
+    params: tuple[Any, ...] | list[Any] | dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
+    if isinstance(params, dict):
+        return _translate_named_sql_and_params(sql, params)
     values = list(params or [])
     parts: list[str] = []
     i = 0
@@ -147,6 +289,15 @@ def translate_sql_and_params(
     translated = "".join(parts)
 
     array_params = {match.group(1) for match in _ANY_PARAM_RE.finditer(translated)}
+    translated = _embed_pg_array_casts(
+        translated,
+        array_params,
+        lambda n: values[int(n[1:])],
+    )
+    value_by_name = {f"p{idx}": value for idx, value in enumerate(values)}
+    translated = _embed_pg_array_value_casts(
+        translated, value_by_name, skip_names=array_params
+    )
     parameters: list[dict[str, Any]] = []
     for idx, value in enumerate(values):
         name = f"p{idx}"
@@ -230,7 +381,7 @@ class RdsDataApiCursor:
     def execute(
         self,
         sql: str,
-        params: tuple[Any, ...] | list[Any] | None = None,
+        params: tuple[Any, ...] | list[Any] | dict[str, Any] | None = None,
     ) -> None:
         translated, parameters = translate_sql_and_params(sql, params)
         response = self._connection._execute(translated, parameters)

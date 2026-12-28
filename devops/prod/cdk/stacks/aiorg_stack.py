@@ -299,6 +299,22 @@ function handler(event) {
                     route53_targets.CloudFrontTarget(dist)
                 ),
             )
+            bucket.add_to_resource_policy(
+                iam.PolicyStatement(
+                    effect=iam.Effect.ALLOW,
+                    principals=[iam.ServicePrincipal("cloudfront.amazonaws.com")],
+                    actions=["s3:ListBucket"],
+                    resources=[bucket.bucket_arn],
+                    conditions={
+                        "StringEquals": {
+                            "AWS:SourceArn": (
+                                f"arn:aws:cloudfront::{account_id}:distribution/"
+                                f"{dist.distribution_id}"
+                            )
+                        }
+                    },
+                )
+            )
             return dist
 
         # ------------------------------------------------------------------
@@ -326,6 +342,8 @@ function handler(event) {
             )
         )
 
+        form_origin_verify = os.environ.get("FORM_REQUEST_ORIGIN_VERIFY", "").strip()
+
         website_form_lambda = lambda_.Function(
             self,
             "WebsiteFormLambda",
@@ -342,15 +360,21 @@ function handler(event) {
                     "FORM_REQUEST_API_URL", "https://api.aiorg.ceptionlabs.ai"
                 ),
                 "FORM_REQUEST_CONTEXT_ID": os.environ.get("FORM_REQUEST_CONTEXT_ID", ""),
+                "FORM_REQUEST_ORIGIN_VERIFY": form_origin_verify,
             },
         )
         website_form_live = website_form_lambda.add_alias("live")
         website_form_url = website_form_live.add_function_url(
-            auth_type=lambda_.FunctionUrlAuthType.AWS_IAM,
+            auth_type=lambda_.FunctionUrlAuthType.NONE,
         )
 
-        form_origin = origins.FunctionUrlOrigin.with_origin_access_control(
+        form_origin = origins.FunctionUrlOrigin(
             website_form_url,
+            custom_headers=(
+                {"X-Aiorg-Origin-Verify": form_origin_verify}
+                if form_origin_verify
+                else {}
+            ),
         )
 
         website_distribution = _spa_distribution(
@@ -369,14 +393,6 @@ function handler(event) {
                 ),
             },
         )
-        website_form_live.add_permission(
-            "AllowCloudFrontInvokeFunctionUrl",
-            principal=iam.ServicePrincipal("cloudfront.amazonaws.com"),
-            action="lambda:InvokeFunctionUrl",
-            source_account=account_id,
-            source_arn=f"arn:aws:cloudfront::{account_id}:distribution/{website_distribution.distribution_id}",
-        )
-
         ui_distribution = _spa_distribution(
             "UiDistribution",
             ui_bucket,

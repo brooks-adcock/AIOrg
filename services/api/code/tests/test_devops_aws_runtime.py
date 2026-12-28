@@ -129,9 +129,37 @@ class TestTranslateSqlAndParams:
             "insert into rows (id, meta) values (:p0, :p1::jsonb) where note like %done%"
         )
         assert params[0]["name"] == "p0"
-        assert params[0]["value"]["typeHint"] == "UUID"
-        assert params[1]["value"]["typeHint"] == "JSON"
+        assert params[0]["typeHint"] == "UUID"
+        assert params[1]["typeHint"] == "JSON"
         assert json.loads(params[1]["value"]["stringValue"]) == {"nested": True}
+
+    def test_psycopg_named_params_and_jsonb_cast(self) -> None:
+        sql, params = translate_sql_and_params(
+            "insert into t (slug, meta) values (%(slug)s, %(meta)s::jsonb)",
+            {"slug": "node-a", "meta": db.jsonb({"k": 1})},
+        )
+        assert sql == "insert into t (slug, meta) values (:slug, :meta::jsonb)"
+        by_name = {p["name"]: p for p in params}
+        assert by_name["slug"]["value"]["stringValue"] == "node-a"
+        assert by_name["meta"]["typeHint"] == "JSON"
+
+    def test_text_array_parameters(self) -> None:
+        sql, params = translate_sql_and_params(
+            "insert into t (paths) values (%s)",
+            (["a/b", "c/d"],),
+        )
+        assert sql == "insert into t (paths) values (:p0::text[])"
+        assert params[0]["value"] == {"stringValue": '{"a/b","c/d"}'}
+        assert "typeHint" not in params[0]
+
+    def test_any_array_gets_cast(self) -> None:
+        uid = uuid4()
+        sql, params = translate_sql_and_params(
+            "select id from t where id = any(%s)",
+            ([uid],),
+        )
+        assert "any(CAST(:p0 AS uuid[]))" in sql
+        assert params[0]["value"]["stringValue"] == "{" + str(uid) + "}"
 
     @pytest.mark.parametrize(
         "value,expected_hint,expected_key",
@@ -150,7 +178,7 @@ class TestTranslateSqlAndParams:
         _, params = translate_sql_and_params("select %s", (value,))
         param_value = params[0]["value"]
         if expected_hint:
-            assert param_value.get("typeHint") == expected_hint
+            assert params[0].get("typeHint") == expected_hint
         assert expected_key in param_value
 
 

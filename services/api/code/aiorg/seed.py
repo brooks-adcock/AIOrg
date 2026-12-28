@@ -3583,7 +3583,7 @@ def _ensure_node_templates(conn) -> None:
           %(handler_ref)s, %(default_model)s, %(default_allow_internet_access)s,
           %(default_prompt)s, %(default_config)s::jsonb, %(default_collection_mode)s,
           %(default_schema_ref)s, %(default_markdown)s, %(default_properties)s::jsonb,
-          %(recommended_input_paths)s, %(recommended_output_paths)s
+          %(recommended_input_paths)s::text[], %(recommended_output_paths)s::text[]
         )
         on conflict (slug) do update set
           name = excluded.name,

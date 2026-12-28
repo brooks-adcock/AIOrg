@@ -254,11 +254,11 @@ verify_aws() {
 main() {
   if [[ "$RUN_HTTP" -eq 1 ]]; then
     echo "=== HTTP verification ==="
-    verify_http
+    verify_http || exit 1
   fi
   if [[ "$RUN_AWS" -eq 1 ]]; then
     echo "=== AWS verification ==="
-    verify_aws
+    verify_aws || exit 1
   fi
   echo "All requested verification checks passed."
 }

@@ -117,6 +117,15 @@ def _request_body(event: dict[str, Any]) -> bytes:
     return body.encode("utf-8")
 
 
+def _origin_verified(event: dict[str, Any]) -> bool:
+    expected = os.environ.get("FORM_REQUEST_ORIGIN_VERIFY", "").strip()
+    if not expected:
+        return True
+    headers = event.get("headers") or {}
+    normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+    return normalized.get("x-aiorg-origin-verify") == expected
+
+
 def _http_method(event: dict[str, Any]) -> str:
     try:
         return str(event["requestContext"]["http"]["method"]).upper()
@@ -136,6 +145,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     if method != "POST":
         return _json_response(405, {"detail": "method not allowed"})
+
+    if not _origin_verified(event):
+        return _json_response(403, {"detail": "forbidden"})
 
     api_key = _resolve_api_key()
     context_id = os.environ.get("FORM_REQUEST_CONTEXT_ID", "").strip()

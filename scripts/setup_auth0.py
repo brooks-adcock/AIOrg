@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -141,7 +142,7 @@ def _http_json(
             detail: Any = json.loads(raw) if raw else None
         except json.JSONDecodeError:
             detail = raw or None
-        raise Auth0APIError(exc.code, method, url, detail) from exc
+        return int(exc.code), detail
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Auth0 API request failed: {exc.reason}") from exc
 
@@ -233,15 +234,20 @@ class Auth0SetupClient:
         if not self._token:
             self.obtain_token()
         assert self._token is not None
-        status, payload = self._request(
-            method, path, body=body, query=query, bearer=self._token
-        )
-        if status >= 400:
+        for attempt in range(8):
+            status, payload = self._request(
+                method, path, body=body, query=query, bearer=self._token
+            )
+            if status < 400:
+                return payload
+            if status == 429 and attempt < 7:
+                time.sleep(min(90.0, 5.0 * (2**attempt)))
+                continue
             url = f"{self.base_url}{path}"
             if query:
                 url = f"{url}?{urllib.parse.urlencode(query)}"
             raise Auth0APIError(status, method, url, payload)
-        return payload
+        raise RuntimeError("Auth0 Management API request exhausted retries")
 
     def ensure_resource_server(self, name: str, identifier: str) -> tuple[dict[str, Any], bool]:
         servers = self._mgmt("GET", "/api/v2/resource-servers")
@@ -487,6 +493,32 @@ class Auth0SetupClient:
 def sync_dogfood_org_id_to_db(auth0_org_id: str, env: dict[str, str] | None = None) -> bool:
     source = env if env is not None else os.environ
     database_url = (source.get("ADMIN_DATABASE_URL") or source.get("DATABASE_URL") or "").strip()
+    cluster_arn = (source.get("DB_CLUSTER_ARN") or "").strip()
+    secret_arn = (source.get("DB_SECRET_ARN") or source.get("ADMIN_DB_SECRET_ARN") or "").strip()
+    if cluster_arn and secret_arn:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        api_code = os.path.join(repo_root, "services", "api", "code")
+        if api_code not in sys.path:
+            sys.path.insert(0, api_code)
+        try:
+            from aiorg import db  # type: ignore[import-not-found]
+
+            merged = dict(os.environ)
+            merged.update(source)
+            for key, value in merged.items():
+                if value is not None and str(value).strip():
+                    os.environ[key] = str(value)
+            os.environ.setdefault("DB_BACKEND", "rds_data_api")
+            if db.use_rds_data_api():
+                with db.connect(admin=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "update tenants set auth0_org_id = %s where slug = %s",
+                            (auth0_org_id, DOGFOOD_ORG_SLUG),
+                        )
+                return True
+        except Exception:
+            return False
     if not database_url or database_url.startswith("dl://"):
         return False
     try:
