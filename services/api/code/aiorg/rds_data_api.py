@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -12,9 +14,49 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from botocore.exceptions import ClientError
 from psycopg.types.json import Jsonb
 
 _ANY_PARAM_RE = re.compile(r"\bany\s*\(\s*:(p\d+)\s*\)", re.IGNORECASE)
+
+_TRANSIENT_RDS_ERROR_CODES = frozenset(
+    {
+        "DatabaseResumingException",
+        "HttpEndpointNotEnabledException",
+        "ThrottlingException",
+        "ServiceUnavailableException",
+        "InternalServerError",
+    }
+)
+
+
+def _is_transient_rds_data_api_error(exc: BaseException) -> bool:
+    if isinstance(exc, ClientError):
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in _TRANSIENT_RDS_ERROR_CODES:
+            return True
+    message = str(exc).lower()
+    return "resuming" in message or "auto-paused" in message
+
+
+def _call_rds_data_api_with_retry(
+    operation: str,
+    call: Callable[[], Any],
+    *,
+    max_attempts: int = 12,
+    base_delay_s: float = 2.0,
+    max_delay_s: float = 30.0,
+) -> Any:
+    attempt = 0
+    while True:
+        try:
+            return call()
+        except Exception as exc:
+            attempt += 1
+            if attempt >= max_attempts or not _is_transient_rds_data_api_error(exc):
+                raise
+            delay = min(max_delay_s, base_delay_s * (2 ** (attempt - 1)))
+            time.sleep(delay)
 
 
 def use_rds_data_api() -> bool:
@@ -251,10 +293,13 @@ class RdsDataApiConnection:
             self._execute_sql("SET LOCAL ROLE app_user")
 
     def _begin_transaction(self) -> None:
-        resp = self._client.begin_transaction(
-            resourceArn=self._cluster_arn,
-            secretArn=self._secret_arn,
-            database=self._database,
+        resp = _call_rds_data_api_with_retry(
+            "begin_transaction",
+            lambda: self._client.begin_transaction(
+                resourceArn=self._cluster_arn,
+                secretArn=self._secret_arn,
+                database=self._database,
+            ),
         )
         self._transaction_id = resp["transactionId"]
 
@@ -277,7 +322,10 @@ class RdsDataApiConnection:
         }
         if parameters:
             kwargs["parameters"] = parameters
-        return self._client.execute_statement(**kwargs)
+        return _call_rds_data_api_with_retry(
+            "execute_statement",
+            lambda: self._client.execute_statement(**kwargs),
+        )
 
     def _execute_sql(
         self,
@@ -297,20 +345,28 @@ class RdsDataApiConnection:
     def commit(self) -> None:
         if self._closed or self._transaction_id is None:
             return
-        self._client.commit_transaction(
-            resourceArn=self._cluster_arn,
-            secretArn=self._secret_arn,
-            transactionId=self._transaction_id,
+        txn = self._transaction_id
+        _call_rds_data_api_with_retry(
+            "commit_transaction",
+            lambda: self._client.commit_transaction(
+                resourceArn=self._cluster_arn,
+                secretArn=self._secret_arn,
+                transactionId=txn,
+            ),
         )
         self._transaction_id = None
 
     def rollback(self) -> None:
         if self._closed or self._transaction_id is None:
             return
-        self._client.rollback_transaction(
-            resourceArn=self._cluster_arn,
-            secretArn=self._secret_arn,
-            transactionId=self._transaction_id,
+        txn = self._transaction_id
+        _call_rds_data_api_with_retry(
+            "rollback_transaction",
+            lambda: self._client.rollback_transaction(
+                resourceArn=self._cluster_arn,
+                secretArn=self._secret_arn,
+                transactionId=txn,
+            ),
         )
         self._transaction_id = None
 

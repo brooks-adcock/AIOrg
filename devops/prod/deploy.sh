@@ -12,7 +12,7 @@ SKIP_CHECKS=0
 VERIFY_ONLY=0
 INITIAL_DEPLOY=0
 SYNC_SECRETS=0
-DEPLOY_STEPS="checks,infra,schema,backend,frontends,verify"
+DEPLOY_STEPS="checks,infra,backend,schema,frontends,verify"
 
 AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-371544405947}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
@@ -37,7 +37,7 @@ Options:
   --verify-only    Run devops/prod/verify.sh only
   --initial        Atomic alias update for API/Worker (:live) instead of CodeDeploy
   --sync-secrets   Resolve dl:// refs via devops/resolve_secrets.sh prod (local only)
-  --steps LIST     Comma-separated subset: checks,infra,schema,backend,frontends,verify
+  --steps LIST     Comma-separated subset: checks,infra,backend,schema,frontends,verify
 EOF
 }
 
@@ -73,6 +73,15 @@ require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "Missing required command: $1" >&2
     exit 1
+  fi
+}
+
+run_cdk() {
+  if type -P cdk >/dev/null 2>&1; then
+    command cdk "$@"
+  else
+    require_cmd npx
+    npx --yes aws-cdk "$@"
   fi
 }
 
@@ -139,12 +148,11 @@ run_checks() {
   fi
 
   setup_cdk_venv
-  (cd "$CDK_DIR" && cdk synth >/dev/null)
+  (cd "$CDK_DIR" && run_cdk synth >/dev/null)
   echo "Checks passed."
 }
 
 setup_cdk_venv() {
-  require_cmd cdk
   if [[ ! -d "$CDK_DIR/.venv" ]]; then
     python3 -m venv "$CDK_DIR/.venv"
   fi
@@ -159,45 +167,61 @@ run_infra() {
   cd "$CDK_DIR"
   export AWS_REGION AWS_ACCOUNT_ID CDK_STACK_NAME
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    cdk diff "$CDK_STACK_NAME" || true
+    run_cdk diff "$CDK_STACK_NAME" || true
     echo "Dry run: skipped cdk deploy"
     return
   fi
-  cdk deploy "$CDK_STACK_NAME" --require-approval never
+  run_cdk deploy "$CDK_STACK_NAME" --require-approval never
+}
+
+_migrate_payload_retriable() {
+  local body="$1"
+  [[ -z "$body" ]] && return 1
+  if grep -qiE 'DatabaseResumingException|auto-paused|HttpEndpointNotEnabled|ThrottlingException' <<<"$body"; then
+    return 0
+  fi
+  return 1
 }
 
 invoke_migrate_lambda() {
-  local outfile
+  local outfile invoke_result fn_error body attempt=1 max_attempts=15 delay=3
   outfile="$(mktemp)"
-  local invoke_result
-  if ! invoke_result="$(aws lambda invoke \
-    --region "$AWS_REGION" \
-    --function-name "aiorg-migrate-lambda:live" \
-    --payload '{}' \
-    --cli-binary-format raw-in-base64-out \
-    "$outfile" \
-    --output json)"; then
-    echo "migrate lambda invoke failed" >&2
+  while [[ "$attempt" -le "$max_attempts" ]]; do
+    if ! invoke_result="$(aws lambda invoke \
+      --region "$AWS_REGION" \
+      --function-name "aiorg-migrate-lambda:live" \
+      --payload '{}' \
+      --cli-binary-format raw-in-base64-out \
+      "$outfile" \
+      --output json 2>&1)"; then
+      echo "migrate lambda invoke failed (attempt $attempt)" >&2
+      echo "$invoke_result" >&2
+      cat "$outfile" >&2 || true
+      rm -f "$outfile"
+      exit 1
+    fi
+    fn_error="$(jq -r '.FunctionError // empty' <<<"$invoke_result")"
+    body="$(cat "$outfile" 2>/dev/null || true)"
+    if [[ -z "$fn_error" ]] && ! jq -e '.ok == false or (.error != null and .error != "")' "$outfile" >/dev/null 2>&1; then
+      rm -f "$outfile"
+      echo "migrate lambda ok"
+      return 0
+    fi
+    if _migrate_payload_retriable "$body" && [[ "$attempt" -lt "$max_attempts" ]]; then
+      echo "migrate lambda transient error (attempt $attempt/$max_attempts); retry in ${delay}s" >&2
+      sleep "$delay"
+      delay=$(( delay < 30 ? delay * 2 : 30 ))
+      attempt=$(( attempt + 1 ))
+      continue
+    fi
+    echo "migrate lambda FunctionError=${fn_error:-payload}" >&2
     cat "$outfile" >&2 || true
     rm -f "$outfile"
     exit 1
-  fi
-  local fn_error status_code
-  fn_error="$(jq -r '.FunctionError // empty' <<<"$invoke_result")"
-  if [[ -n "$fn_error" ]]; then
-    echo "migrate lambda FunctionError=$fn_error" >&2
-    cat "$outfile" >&2 || true
-    rm -f "$outfile"
-    exit 1
-  fi
-  if jq -e '.ok == false or (.error != null and .error != "")' "$outfile" >/dev/null 2>&1; then
-    echo "migrate lambda returned failure payload" >&2
-    cat "$outfile" >&2
-    rm -f "$outfile"
-    exit 1
-  fi
+  done
   rm -f "$outfile"
-  echo "migrate lambda ok"
+  echo "migrate lambda exhausted retries" >&2
+  exit 1
 }
 
 publish_lambda_version() {
@@ -472,8 +496,9 @@ main() {
   fi
 
   if step_enabled infra; then run_infra; fi
-  if step_enabled schema; then run_schema; fi
+  # Publish new Lambda versions (incl. migrate :live) before schema/migrate invoke.
   if step_enabled backend; then run_backend_shift; fi
+  if step_enabled schema; then run_schema; fi
   if step_enabled frontends; then run_frontends; fi
   if step_enabled verify; then run_verify; fi
 

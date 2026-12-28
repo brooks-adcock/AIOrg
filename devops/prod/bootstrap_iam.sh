@@ -108,7 +108,8 @@ ensure_cloudtrail() {
       --versioning-configuration Status=Enabled >/dev/null
     aws s3api put-public-access-block \
       --bucket "$bucket" \
-      --public-access-block-configuration BlockPublicAccessBlockConfiguration=true,true,true,true >/dev/null
+      --public-access-block-configuration \
+      BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true >/dev/null
     aws s3api put-bucket-encryption \
       --bucket "$bucket" \
       --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}' >/dev/null
@@ -116,6 +117,42 @@ ensure_cloudtrail() {
       --bucket "$bucket" \
       --lifecycle-configuration '{"Rules":[{"ID":"expire-365d","Status":"Enabled","Expiration":{"Days":365}}]}' >/dev/null
   fi
+
+  local trail_arn="arn:aws:cloudtrail:${REGION}:${ACCOUNT_ID}:trail/${trail_name}"
+  aws s3api put-bucket-policy \
+    --bucket "$bucket" \
+    --policy "$(
+      BUCKET="$bucket" ACCOUNT_ID="$ACCOUNT_ID" TRAIL_ARN="$trail_arn" python3 <<'PY'
+import json, os
+bucket, account_id, trail_arn = os.environ["BUCKET"], os.environ["ACCOUNT_ID"], os.environ["TRAIL_ARN"]
+print(json.dumps({
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AWSCloudTrailAclCheck",
+      "Effect": "Allow",
+      "Principal": {"Service": "cloudtrail.amazonaws.com"},
+      "Action": "s3:GetBucketAcl",
+      "Resource": f"arn:aws:s3:::{bucket}",
+      "Condition": {"StringEquals": {"AWS:SourceArn": trail_arn}},
+    },
+    {
+      "Sid": "AWSCloudTrailWrite",
+      "Effect": "Allow",
+      "Principal": {"Service": "cloudtrail.amazonaws.com"},
+      "Action": "s3:PutObject",
+      "Resource": f"arn:aws:s3:::{bucket}/AWSLogs/{account_id}/*",
+      "Condition": {
+        "StringEquals": {
+          "s3:x-amz-acl": "bucket-owner-full-control",
+          "AWS:SourceArn": trail_arn,
+        }
+      },
+    },
+  ],
+}))
+PY
+    )" >/dev/null
 
   aws cloudtrail create-trail \
     --name "$trail_name" \

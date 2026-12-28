@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from aws_cdk import (
+    BundlingOptions,
     CfnOutput,
     Duration,
     RemovalPolicy,
@@ -37,7 +38,29 @@ from aws_cdk import (
 from constructs import Construct
 
 _STACK_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _STACK_DIR.parent.parent.parent.parent
+_API_SERVICE_DIR = _REPO_ROOT / "services/api"
 _LAMBDA_ASSET_DIR = _STACK_DIR.parent.parent / "lambda"
+
+
+def _bundled_api_lambda_code() -> lambda_.Code:
+    """Install API Python deps into the Lambda asset (linux/amd64; matches x86_64 Lambdas)."""
+    return lambda_.Code.from_asset(
+        str(_REPO_ROOT),
+        bundling=BundlingOptions(
+            image=lambda_.Runtime.PYTHON_3_12.bundling_image,
+            platform="linux/amd64",
+            command=[
+                "bash",
+                "-c",
+                "grep -Ev '^pytest|^#|^\\s*$' services/api/requirements.txt "
+                "| pip install -r /dev/stdin -t /asset-output && "
+                "cp -au services/api/code/. /asset-output/ && "
+                "mkdir -p /asset-output/migrations && "
+                "cp -au services/db/migrations/. /asset-output/migrations/",
+            ],
+        ),
+    )
 
 
 def _ensure_website_lambda_asset() -> None:
@@ -552,9 +575,7 @@ function handler(event) {
             )
         )
 
-        api_code = lambda_.Code.from_asset(
-            str(_STACK_DIR.parent.parent.parent.parent / "services/api/code")
-        )
+        api_code = _bundled_api_lambda_code()
 
         common_lambda_env = {
             "APP_ENV": "prod",
@@ -625,7 +646,6 @@ function handler(event) {
             role=worker_role,
             timeout=Duration.minutes(15),
             memory_size=1024,
-            reserved_concurrent_executions=10,
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
@@ -633,6 +653,8 @@ function handler(event) {
         worker_live.add_event_source(
             lambda_event_sources.SqsEventSource(
                 self.run_queue,
+                batch_size=1,
+                max_concurrency=5,
                 report_batch_item_failures=True,
             )
         )
@@ -889,6 +911,10 @@ function handler(event) {
             ),
         )
 
+        # deploy.sh shifts :live via CodeDeploy; cdk deploy must not run alias shifts.
+        for live_alias in (api_live, worker_live):
+            live_alias.node.default_child.cfn_options.update_policy = None
+
         # ------------------------------------------------------------------
         # API Gateway HTTP API
         # ------------------------------------------------------------------
@@ -929,13 +955,6 @@ function handler(event) {
             "POST /v1/webhooks/tavus",
             "POST /v1/webhooks/stripe",
         ]
-        route_settings = {
-            key: apigwv2.CfnStage.RouteSettingsProperty(
-                throttling_burst_limit=50,
-                throttling_rate_limit=25,
-            )
-            for key in public_route_keys
-        }
         for key in public_route_keys:
             apigwv2.CfnRoute(
                 self,
@@ -964,7 +983,6 @@ function handler(event) {
                 throttling_burst_limit=100,
                 throttling_rate_limit=50,
             ),
-            route_settings=route_settings,
         )
 
         api_domain = apigwv2.CfnDomainName(
@@ -1164,14 +1182,13 @@ function handler(event) {
             ],
         )
 
+        # Linked/member accounts cannot create CUSTOM (tag) monitors; SERVICE is allowed.
         ce.CfnAnomalyMonitor(
             self,
             "CostAnomalyMonitor",
-            monitor_name="aiorg-prod-project-tag",
-            monitor_type="CUSTOM",
-            monitor_specification=(
-                '{"Tags":{"Key":"Project","Values":["aiorg"],"MatchOptions":["EQUALS"]}}'
-            ),
+            monitor_name="aiorg-prod-aws-services",
+            monitor_type="DIMENSIONAL",
+            monitor_dimension="SERVICE",
         )
 
         # ------------------------------------------------------------------

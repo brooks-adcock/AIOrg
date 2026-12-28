@@ -194,12 +194,179 @@ def dispatch_due_work(
     }
 
 
+def _strip_sql_comments_and_whitespace(sql: str) -> str:
+    """Remove comments and outer whitespace; used to detect empty statements."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    dollar_tag: str | None = None
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if not in_single and dollar_tag is None:
+            if ch == "-" and nxt == "-":
+                while i < n and sql[i] != "\n":
+                    i += 1
+                continue
+            if ch == "/" and nxt == "*":
+                i += 2
+                while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                    i += 1
+                i = min(i + 2, n)
+                continue
+            if ch == "$":
+                tag, j = _read_dollar_quote_delimiter(sql, i)
+                if tag is not None:
+                    dollar_tag = tag
+                    out.append(tag)
+                    i = j
+                    continue
+        if dollar_tag is not None:
+            if sql.startswith(dollar_tag, i):
+                out.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    out.append(nxt)
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out).strip()
+
+
+def _read_dollar_quote_delimiter(sql: str, i: int) -> tuple[str | None, int]:
+    if i >= len(sql) or sql[i] != "$":
+        return None, i
+    j = i + 1
+    while j < len(sql) and sql[j] != "$" and (sql[j].isalnum() or sql[j] == "_"):
+        j += 1
+    if j < len(sql) and sql[j] == "$":
+        return sql[i : j + 1], j + 1
+    return None, i
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """RDS Data API allows one statement per execute_statement call."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    in_line_comment = False
+    in_block_comment = False
+    in_single = False
+    dollar_tag: str | None = None
+
+    def flush() -> None:
+        raw = "".join(buf).strip()
+        buf.clear()
+        if _strip_sql_comments_and_whitespace(raw):
+            statements.append(raw)
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if dollar_tag is not None:
+            if sql.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            buf.append(ch)
+            buf.append(nxt)
+            i += 2
+            continue
+        if ch == "$":
+            tag, j = _read_dollar_quote_delimiter(sql, i)
+            if tag is not None:
+                dollar_tag = tag
+                buf.append(tag)
+                i = j
+                continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            flush()
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    flush()
+    return statements
+
+
 def _resolve_migrations_dir(migrations_dir: str | Path | None) -> Path:
     if migrations_dir is not None:
         return Path(migrations_dir)
     env_dir = os.environ.get("MIGRATIONS_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+    bare_lambda = Path(__file__).resolve().parents[1] / "migrations"
+    if bare_lambda.is_dir():
+        return bare_lambda
     candidate = Path(__file__).resolve().parents[3] / "db" / "migrations"
     return candidate
 
@@ -232,7 +399,8 @@ def run_forward_migrations(*, migrations_dir: str | Path | None = None) -> dict[
                 continue
             sql = path.read_text(encoding="utf-8")
             with conn.cursor() as cur:
-                cur.execute(sql)
+                for stmt in _split_sql_statements(sql):
+                    cur.execute(stmt)
                 cur.execute(
                     "insert into schema_migrations (version) values (%s)",
                     (version,),
