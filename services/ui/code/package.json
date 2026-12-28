@@ -29,7 +29,7 @@
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@storybook/addon-a11y": "^11.0.3",
     "@storybook/addon-docs": "^11.0.3",
     "@storybook/react-vite": "^11.0.3",
