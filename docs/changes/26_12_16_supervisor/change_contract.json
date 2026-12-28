@@ -1,0 +1,74 @@
+{
+  "branch": "26_12_16_supervisor",
+  "created": "2026-12-16",
+  "goal": "Implement the omnipotent Agent Supervisor (`specialist.agent_supervisor`) using a Two-Tier Hybrid architecture (0-token synchronous SME/runtime hooks + omniscient reactive/manual worker execution with supervision token metering in `usage_events`), remove explicit canvas edges from `Agent Supervisor` while making it non-deletable, and wire the left-nav `Red Flags` view with a live Agent Supervisor status, control, and token-burn header.",
+  "non_goals": [
+    "Adding a new database migration (existing `node_flags`, `agent_runs`, and `usage_events` tables and constraints already support all required fields)",
+    "Building the full Usage & Billing left-nav page (supervision token burn is recorded in `usage_events` with `metadata.category = 'supervision'` and surfaced on the Red Flags page header for now)",
+    "Wiring explicit canvas edges from every graph node into `Agent Supervisor`"
+  ],
+  "constraints": [
+    "Implementation delegees never write their own tests; separate spec-driven test delegees write unit, integration, and Playwright E2E tests directly from the spec",
+    "Agent Supervisor (`slug = 'agent-supervisor'`, `handler_ref = 'specialist.agent_supervisor'`) sits in the Operations swimlane with zero explicit canvas edges (`source_keys = []`) and cannot be deleted via UI, REST (`DELETE /v1/agents/{id}`), or MCP (`mutate_agent` delete)",
+    "Tier A (0-token synchronous hooks) automatically upserts an open `node_flags` row (`author_type = 'agent'`, `author_id = 'agent-supervisor'`) when a `worried` or `terrified` SME assessment is committed (via MCP/chat `force: true` or REST drawer save) or when an `agent_run` fails/blocks, and auto-addresses the corresponding open supervisor flag when a subsequent clean version is saved or run succeeds",
+    "Tier B (`specialist.agent_supervisor` in `executor.py`) triggers reactively on commits to watched contexts (`Account & Prospect Conversations`, `CX/Product/Account Call Notes`, `Customer Issues`, `Escalations`, `Meeting Transcripts`, `Accounts`, `Opportunities`, `PRDs`, `Stories`, `Guidance`—coalesced to run once after any active downstream `llm` wave settles) or manually via `POST /v1/agents/{id}/run`, evaluates cross-org state via `LlmProvider`, upserts/resolves `node_flags`, and records token/cost burn in `usage_events` with `source_type = 'agent_run'`, `agent_id = supervisor_id`, and `metadata = {'category': 'supervision', 'agent_slug': 'agent-supervisor'}`",
+    "The left-nav `Red Flags` item opens a dedicated `RedFlagsView` displaying an `Agent Supervisor` status, control (`Turn on/off`, `Run now`, `Stop`, `Inspect in Drawer`), and token/cost telemetry header above the filterable org-wide `node_flags` list",
+    "UI adheres strictly to `docs/architecture/ui_framework.md` design tokens (no raw hex or arbitrary Tailwind values)"
+  ],
+  "acceptance_checks": [
+    "`POST /v1/seed/dogfood` seeds `agent-supervisor` in `operations` with `is_enabled = true`, `trigger_mode = 'reactive'`, and zero `agent_version_sources` / `agent_dependencies` edges",
+    "`DELETE /v1/agents/{supervisor_id}` and MCP `mutate_agent(action='delete')` on `agent-supervisor` are rejected with 400 / validation error, `PUT /v1/agents/{supervisor_id}/connections` rejects explicit wiring, and `NodeDrawer` hides the `Delete node` menu item and connection editors on `Agent Supervisor`",
+    "Committing an agent or context mutation with a `worried` or `terrified` SME assessment (via MCP/chat `force: true` or REST endpoints) automatically creates/updates a deduplicated open `node_flags` row authored by `agent-supervisor` (with `suggested_template_ref` when applicable), and committing a subsequent `solid`/`good`/`neutral` version auto-addresses open `[SME ...]` supervisor flags on that node",
+    "When an `agent_run` fails permanently or blocks downstream runs, `executor.py` creates/updates an open `[Runtime]` red flag on that agent and auto-addresses it when a subsequent run succeeds",
+    "Committing a new version or child item to a watched context (e.g., a customer call in `Account & Prospect Conversations` threatening cancellation, or a meeting/guidance change) or calling `POST /v1/agents/{supervisor_id}/run` enqueues and executes `specialist.agent_supervisor`, raises deduplicated `node_flags` on the relevant target nodes, and records `usage_events` rows with `agent_id = supervisor_id` and `metadata.category = 'supervision'`",
+    "`GET /v1/flags` returns both `flags` and a `supervisor` status/telemetry summary (including live run status, latest run summary, and cumulative supervision token/cost totals), and the left-nav `Red Flags` view renders the supervisor status/control header and filterable flags list with `Run now`, `Mark addressed`, and `Open on Map` navigation"
+  ],
+  "touch_list": {
+    "modify": [
+      "services/api/code/aiorg/chat.py",
+      "services/api/code/aiorg/seed.py",
+      "services/api/code/aiorg/commit.py",
+      "services/api/code/aiorg/crm.py",
+      "services/api/code/aiorg/executor.py",
+      "services/api/code/aiorg/llm.py",
+      "services/api/code/aiorg/nodes.py",
+      "services/api/code/aiorg/mcp_tools.py",
+      "services/api/code/handlers/nodes.py",
+      "services/api/code/tests/test_chat.py",
+      "services/api/code/tests/test_graph.py",
+      "services/ui/code/src/lib/graph-types.ts",
+      "services/ui/code/src/components/app-shell.tsx",
+      "services/ui/code/src/App.tsx",
+      "services/ui/code/src/components/graph/node-drawer.tsx",
+      "docs/prd/prd.md",
+      "docs/prd/nodes.md",
+      "docs/architecture/api_contract.md",
+      "docs/architecture/agent_runtime.md",
+      "docs/decisions.md"
+    ],
+    "create": [
+      "services/api/code/aiorg/sme.py",
+      "services/api/code/aiorg/supervisor/__init__.py",
+      "services/api/code/aiorg/supervisor/policy.py",
+      "services/api/code/aiorg/supervisor/flags.py",
+      "services/api/code/aiorg/supervisor/scheduler.py",
+      "services/api/code/aiorg/supervisor/runner.py",
+      "services/api/code/aiorg/supervisor/telemetry.py",
+      "services/api/code/tests/test_supervisor.py",
+      "services/ui/code/src/lib/api.ts",
+      "services/ui/code/src/components/flags/red-flags-view.tsx",
+      "services/ui/code/e2e/supervisor-flags.spec.ts",
+      "docs/changes/26_12_16_supervisor/prd.md",
+      "docs/changes/26_12_16_supervisor/approach.md",
+      "docs/changes/26_12_16_supervisor/plan.md",
+      "docs/changes/26_12_16_supervisor/arch_review.md"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Implementation delegees never author or modify test files; all unit, integration, and Playwright E2E tests are authored by separate spec-driven test delegees",
+    "`Agent Supervisor` is a non-deletable platform singleton with read-only `Configure` and zero explicit graph edges",
+    "Every LLM invocation by `specialist.agent_supervisor` records input and output token usage and cost in `usage_events` under tenant RLS before or during result commit",
+    "Supervisor flags are deduplicated per target node and concern so repeated runs or waves do not spam identical open `node_flags` rows"
+  ]
+}

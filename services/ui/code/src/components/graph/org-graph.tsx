@@ -70,6 +70,7 @@ import {
   type PermissionLevel,
   type RunStatus,
 } from '@/lib/graph-types'
+import { useAuth } from '@/lib/auth'
 
 const nodeTypes = { graphNode: GraphNodeCard }
 const edgeTypes = { routedStep: RoutedStepEdge }
@@ -125,6 +126,7 @@ function flowNodeType(node: GraphFlowNode): 'agent' | 'context' {
 export type OrgGraphProps = {
   onSelectNode?: (node: GraphFlowNode) => void
   onNodeCreated?: (node: SelectedGraphNode) => void
+  focusNodeRequest?: { id: string; nonce: number } | null
 }
 
 type GraphApiNode = {
@@ -181,8 +183,10 @@ async function ensureDogfoodSeeded(): Promise<void> {
   }
 }
 
-async function loadGraph(): Promise<GraphApiResponse> {
-  await ensureDogfoodSeeded()
+async function loadGraph(tenantSlug: string): Promise<GraphApiResponse> {
+  if (tenantSlug === 'dogfood') {
+    await ensureDogfoodSeeded()
+  }
   const res = await fetch(`${apiBase}/v1/graph`)
   const data = (await res.json()) as GraphApiResponse & { detail?: string }
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
@@ -397,12 +401,13 @@ function computeBoundaryDrag(
  * Starter org graph loaded from the tenant database.
  * Custom node type, token colors, left→right DAG flow, Background/Controls/MiniMap chrome.
  */
-function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
+function OrgGraphCanvas({ onSelectNode, onNodeCreated, focusNodeRequest }: OrgGraphProps) {
   const queryClient = useQueryClient()
+  const { activeTenantSlug } = useAuth()
   const [displayMode, setDisplayMode] = useState<GraphDisplayMode>(() => loadDisplayMode())
   const graphQuery = useQuery({
-    queryKey: ['graph'],
-    queryFn: loadGraph,
+    queryKey: ['graph', activeTenantSlug],
+    queryFn: () => loadGraph(activeTenantSlug),
     refetchInterval: displayMode === 'status' ? 2000 : false,
   })
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])
@@ -422,7 +427,13 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
     department?: string
   } | null>(null)
   const boundaryDragRef = useRef<BoundaryDragSnapshot | null>(null)
-  const { fitView, getNodes, screenToFlowPosition } = useReactFlow<GraphFlowNode>()
+  const lastHandledFocusNonceRef = useRef(0)
+  const focusTimerRef = useRef<{ rafId: number | null; timerId: number | null }>({
+    rafId: null,
+    timerId: null,
+  })
+  const { fitView, getNodes, getZoom, screenToFlowPosition, setCenter } =
+    useReactFlow<GraphFlowNode>()
 
   const closePaneMenu = useCallback(() => setPaneMenu(null), [])
 
@@ -473,7 +484,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
         }),
       }).then((res) => {
         if (!res.ok) return
-        queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+        queryClient.setQueryData<GraphApiResponse>(['graph', activeTenantSlug], (current) => {
           if (!current) return current
           return {
             ...current,
@@ -484,7 +495,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
         })
       })
     },
-    [queryClient],
+    [activeTenantSlug, queryClient],
   )
 
   useEffect(() => {
@@ -492,6 +503,66 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
     setNodes(toFlowNodes(graphQuery.data.nodes))
     setEdges(toFlowEdges(graphQuery.data.edges, onRouteCommit))
   }, [graphQuery.data, onRouteCommit, setEdges, setNodes])
+
+  useEffect(() => {
+    const timers = focusTimerRef.current
+    return () => {
+      if (timers.rafId !== null) window.cancelAnimationFrame(timers.rafId)
+      if (timers.timerId !== null) window.clearTimeout(timers.timerId)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!focusNodeRequest || focusNodeRequest.nonce === lastHandledFocusNonceRef.current) {
+      return
+    }
+    const liveNodes = getNodes()
+    const target =
+      liveNodes.find((n) => n.id === focusNodeRequest.id) ??
+      nodes.find((n) => n.id === focusNodeRequest.id)
+    if (!target) return
+
+    lastHandledFocusNonceRef.current = focusNodeRequest.nonce
+
+    if (focusTimerRef.current.rafId !== null) {
+      window.cancelAnimationFrame(focusTimerRef.current.rafId)
+    }
+    if (focusTimerRef.current.timerId !== null) {
+      window.clearTimeout(focusTimerRef.current.timerId)
+    }
+
+    focusTimerRef.current.rafId = window.requestAnimationFrame(() => {
+      focusTimerRef.current.rafId = null
+      focusTimerRef.current.timerId = window.setTimeout(() => {
+        focusTimerRef.current.timerId = null
+        const latest = getNodes().find((n) => n.id === target.id) ?? target
+        const width = latest.measured?.width ?? latest.width ?? 224
+        const height = latest.measured?.height ?? latest.height ?? 88
+        const nodeCenterX = latest.position.x + width / 2
+        const nodeCenterY = latest.position.y + height / 2
+
+        const flowEl = document.querySelector<HTMLElement>('.react-flow')
+        const drawerEl = document.querySelector<HTMLElement>('[data-testid="node-drawer-content"]')
+        let overlapPx = 0
+        if (flowEl) {
+          const flowRect = flowEl.getBoundingClientRect()
+          const drawerWidth = drawerEl?.offsetWidth || Math.min(576, flowRect.width * 0.6)
+          overlapPx = Math.max(0, Math.min(drawerWidth, flowRect.width * 0.85))
+        }
+
+        const currentZoom = getZoom()
+        const targetZoom = Math.min(Math.max(currentZoom, 0.85), 1.2)
+        const targetX = nodeCenterX + overlapPx / (2 * targetZoom)
+
+        setNodes((curr) =>
+          curr.map((n) =>
+            n.selected === (n.id === target.id) ? n : { ...n, selected: n.id === target.id },
+          ),
+        )
+        void setCenter(targetX, nodeCenterY, { zoom: targetZoom, duration: 300 })
+      }, 60)
+    })
+  }, [focusNodeRequest, getNodes, getZoom, nodes, setCenter, setNodes])
 
   const onConnect = useCallback(
     (params: Connection) =>
@@ -527,7 +598,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
         }),
       }).then((res) => {
         if (!res.ok) return
-        queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+        queryClient.setQueryData<GraphApiResponse>(['graph', activeTenantSlug], (current) => {
           if (!current) return current
           return {
             ...current,
@@ -538,7 +609,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
         })
       })
     },
-    [queryClient],
+    [activeTenantSlug, queryClient],
   )
 
   const onBoundaryDragStart = useCallback(() => {
@@ -607,7 +678,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
             toast.error('Lane resized, but saving positions failed')
             return
           }
-          queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+          queryClient.setQueryData<GraphApiResponse>(['graph', activeTenantSlug], (current) => {
             if (!current) return current
             const byId = new Map(
               result.nodes
@@ -635,7 +706,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
           toast.error('Lane resized, but saving positions failed')
         })
     },
-    [queryClient, setEdges, setNodes],
+    [activeTenantSlug, queryClient, setEdges, setNodes],
   )
 
   const onGraphInvalidate = useCallback(async () => {
@@ -687,7 +758,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
       if ((positionsRes && !positionsRes.ok) || (routesRes && !routesRes.ok)) {
         toast.error('Layout applied, but saving it failed')
       } else {
-        queryClient.setQueryData<GraphApiResponse>(['graph'], (current) => {
+        queryClient.setQueryData<GraphApiResponse>(['graph', activeTenantSlug], (current) => {
           if (!current) return current
           const byId = new Map(laidOut.nodes.map((node) => [node.id, node.position]))
           const byPair = new Map(
@@ -713,7 +784,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated }: OrgGraphProps) {
     } finally {
       setLayingOut(false)
     }
-  }, [edges, fitView, getNodes, layingOut, nodes, queryClient, setEdges, setNodes])
+  }, [activeTenantSlug, edges, fitView, getNodes, layingOut, nodes, queryClient, setEdges, setNodes])
 
   const defaultEdgeOptions = useMemo(
     () => ({

@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from aiorg import db
+from aiorg.metering import AllowanceExceededError
+from aiorg.supervisor.telemetry import get_supervisor_status_summary
 from aiorg.auth import AuthContext, get_auth_context
 from aiorg.nodes import (
     NodeConflictError,
@@ -96,6 +98,8 @@ class ContextConnectionsPutBody(BaseModel):
 def _handle_node_error(exc: Exception) -> HTTPException:
     if isinstance(exc, NodeNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, AllowanceExceededError):
+        return HTTPException(status_code=402, detail=str(exc))
     if isinstance(exc, NodePermissionError):
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, NodeConflictError):
@@ -186,7 +190,10 @@ def list_flags_route(
                 agent_id=agent_id,
                 context_id=context_id,
             )
-        return {"flags": flags}
+            supervisor_summary = get_supervisor_status_summary(
+                conn, auth=auth
+            )
+        return {"flags": flags, "supervisor": supervisor_summary}
 
     return _run(_call)
 

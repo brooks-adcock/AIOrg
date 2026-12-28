@@ -1,0 +1,2 @@
+
+- I want to create a "full demo". A full data set with everything hydrated. A call to add to the queue. All nodes activated. In the short term I want to use this to guage how much a full run costs. In the long term I'll think about how to use this to do customer demos.

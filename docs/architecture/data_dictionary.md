@@ -23,8 +23,27 @@ Root multi-tenant organization boundary and concurrency/budget envelope.
 | `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 tenant identifier. |
 | `slug` | `text` | `NOT NULL` | `UNIQUE` | URL/CLI-safe tenant handle (e.g. `dogfood`). |
 | `name` | `text` | `NOT NULL` | | Display name of the tenant organization. |
-| `monthly_token_budget` | `bigint` | `NULL` | | Optional monthly token cap across LLM runs; `NULL` = unlimited. |
+| `monthly_token_budget` | `bigint` | `NULL` | | Optional monthly **AIOrg Token** burn cap; `NULL` = unlimited. Enforced with `token_balance` by `UsageMeter.check_allowance`. |
 | `max_concurrent_runs` | `integer` | `NOT NULL DEFAULT 5` | `CHECK (max_concurrent_runs > 0)` | Maximum simultaneous `running` rows in `agent_runs` for this tenant. |
+| `mcp_policy` | `text` | `NOT NULL DEFAULT 'read_write'` | `CHECK (mcp_policy IN ('disabled', 'read_only', 'read_write'))` | Org ceiling for MCP OAuth scopes (migration `010`). |
+| `api_policy` | `text` | `NOT NULL DEFAULT 'read_write'` | `CHECK (api_policy IN ('disabled', 'read_only', 'read_write'))` | Org ceiling for Personal API Keys (migration `010`). |
+| `token_balance` | `numeric(18, 2)` | `NOT NULL DEFAULT 0` | | Sole prepaid **AIOrg Token** balance (`10,000` tokens = `$1.00` billed USD). |
+| `margin_pct` | `numeric(5, 2)` | `NULL` | `CHECK (margin_pct IS NULL OR (margin_pct >= 0 AND margin_pct < 100))` | Nullable per-tenant cost+ margin override; when `NULL`, inherits `platform_billing_settings.default_margin_pct`. |
+| `stripe_customer_id` | `text` | `NULL` | `UNIQUE` where not null | Stripe Customer id for Hosted Checkout / Billing Portal. |
+| `stripe_default_payment_method_id` | `text` | `NULL` | | Default payment method for off-session auto-reload. |
+| `payment_method_brand` | `text` | `NULL` | | Card brand hint for UI. |
+| `payment_method_last4` | `text` | `NULL` | | Last four digits hint for UI. |
+| `payment_method_exp_month` | `integer` | `NULL` | | Card expiration month. |
+| `payment_method_exp_year` | `integer` | `NULL` | | Card expiration year. |
+| `auto_reload_enabled` | `boolean` | `NOT NULL DEFAULT false` | | Whether balance-triggered off-session Stripe invoicing is enabled. |
+| `auto_reload_threshold_tokens` | `numeric(18, 2)` | `NOT NULL DEFAULT 500000.00` | `CHECK (auto_reload_threshold_tokens >= 0)` | Balance floor that may trigger auto-reload on downward crossing. |
+| `auto_reload_pack_id` | `text` | `NOT NULL DEFAULT 'growth_500'` | | Token pack id used for auto-reload purchases. |
+| `billing_email` | `text` | `NULL` | | Optional billing contact email for Stripe receipts. |
+| `status` | `text` | `NOT NULL DEFAULT 'active'` | `CHECK (status IN ('active', 'flagged_for_deletion', 'purged'))` | Tenant lifecycle (`docs/devops_plan.md` §9.5); non-`active` tenants are blocked at the allowance gate. |
+| `flagged_for_deletion_at` | `timestamptz` | `NULL` | | When the tenant was flagged for deletion. |
+| `purge_scheduled_at` | `timestamptz` | `NULL` | | Scheduled purge time (default +30 days from flag). |
+| `purged_at` | `timestamptz` | `NULL` | | When purge completed (`status = 'purged'`). |
+| `auth0_org_id` | `text` | `NULL` | `UNIQUE` partial where not null (`idx_tenants_auth0_org_id`) | Auth0 Organization id (`org_id` claim on customer JWTs); cleared on purge (migration `013`). |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Tenant creation timestamp. |
 
 ### `blobs`
@@ -331,7 +350,7 @@ Relational `Agent -> Context` and `Agent -> Agent` (e.g. MCP connector boundary)
 
 ### `agent_dependencies`
 
-Materialized directed agent-to-agent dependency edges derived from active `agent_version_outputs` joined to `agent_version_sources` (plus direct `target_agent_id` edges), cycle-checked on version activation and used for glitch-free wave scheduling.
+Materialized directed agent-to-agent dependency edges derived from active `agent_version_outputs` joined to `agent_version_sources` (plus direct `target_agent_id` edges, excluding `python_connector` MCP hub nodes from propagating reactive cycles), cycle-checked on version activation and used for glitch-free wave scheduling.
 
 - **RLS:** Tenant-isolated (`tenant_id`).
 
@@ -390,7 +409,7 @@ Glitch-free wave execution queue and immutable run audit log.
 | `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
 | `agent_id` | `uuid` | `NOT NULL` | `FK -> agents(id) ON DELETE CASCADE` | Agent being executed. |
 | `agent_version_id` | `uuid` | `NOT NULL` | `FK -> agent_versions(id)` | Pinned agent version for this run. |
-| `status` | `text` | `NOT NULL` | `CHECK (status IN ('pending', 'running', 'succeeded', 'skipped_noop', 'failed', 'blocked_upstream'))` | Lifecycle status of the run. |
+| `status` | `text` | `NOT NULL` | `CHECK (status IN ('pending', 'running', 'succeeded', 'skipped_noop', 'failed', 'blocked_upstream', 'cancelled'))` | Lifecycle status of the run; `cancelled` when tenant is flagged for deletion or stopped by operator. |
 | `trigger_reason` | `text` | `NOT NULL` | `CHECK (trigger_reason IN ('commit', 'upstream_wave', 'scheduled', 'webhook', 'manual', 'replay'))` | What enqueued the run. |
 | `has_direct_change` | `boolean` | `NOT NULL DEFAULT false` | | `false` when enqueued only as a downstream wave waiter; flipped to `true` once a direct source context commits. If still `false` when claimed, short-circuits to `skipped_noop`. |
 | `run_after` | `timestamptz` | `NOT NULL DEFAULT now()` | | Earliest timestamp the run may be claimed (debounce window). |
@@ -406,7 +425,7 @@ Glitch-free wave execution queue and immutable run audit log.
 | `langfuse_trace_id` | `text` | `NULL` | | Correlating trace ID in Langfuse observability. |
 | `nodelet_count` | `integer` | `NOT NULL DEFAULT 1` | `CHECK (nodelet_count > 0)` | Number of parallel internal sub-tasks (nodelets) spawned by this run. |
 | `completed_nodelet_count` | `integer` | `NOT NULL DEFAULT 0` | `CHECK (completed_nodelet_count >= 0)` | Number of nodelets completed so far. |
-| `error_message` | `text` | `NULL` | | Error diagnostic when `status = 'failed'`. |
+| `error_message` | `text` | `NULL` | | Error diagnostic when `status = 'failed'`, transient activity/retry detail while `running`/`pending`, or stop reason (`Stopped by user`, `Stopped (node disabled)`) when `skipped_noop`. |
 | `started_at` | `timestamptz` | `NULL` | | Timestamp when a worker transitioned the run to `running`. |
 | `finished_at` | `timestamptz` | `NULL` | | Timestamp when the run reached a terminal status. |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Row creation timestamp. |
@@ -453,7 +472,7 @@ Live interactive session state and provenance pinning for specialist agents (e.g
 
 ### `usage_events`
 
-Append-only usage and cost ledger across LLM runs, specialist sessions, and embeddings.
+Append-only usage and cost ledger across LLM runs, specialist sessions, chat, MCP, document commits, compute, and embeddings.
 
 - **RLS:** Tenant-isolated (`tenant_id`).
 
@@ -461,18 +480,117 @@ Append-only usage and cost ledger across LLM runs, specialist sessions, and embe
 |---|---|---|---|---|
 | `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 usage event identifier. |
 | `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
-| `agent_id` | `uuid` | `NULL` | `FK -> agents(id) ON DELETE SET NULL` | Associated agent (`NULL` for tenant-wide indexing/embeddings). |
+| `agent_id` | `uuid` | `NULL` | `FK -> agents(id) ON DELETE SET NULL` | Associated agent (`NULL` for tenant-wide metering). |
 | `agent_version_id` | `uuid` | `NULL` | `FK -> agent_versions(id) ON DELETE SET NULL` | Associated agent version. |
-| `source_type` | `text` | `NOT NULL` | `CHECK (source_type IN ('agent_run', 'agent_session', 'embedding'))` | Subsystem that generated the usage event. |
-| `source_id` | `uuid` | `NULL` | | ID of the originating `agent_runs`, `agent_sessions`, or `context_versions` row. |
-| `provider` | `text` | `NOT NULL` | | Provider name (`anthropic`, `openai`, `gemini`, `tavus`). |
-| `meter_kind` | `text` | `NOT NULL` | | Metered resource (`llm_input_tokens`, `llm_output_tokens`, `video_seconds`, `embedding_tokens`). |
+| `source_type` | `text` | `NOT NULL` | `CHECK (source_type IN ('agent_run', 'agent_session', 'embedding', 'mcp_tool', 'chat_turn', 'document_commit', 'compute'))` | Subsystem that generated the usage event. |
+| `source_id` | `uuid` | `NULL` | | ID of the originating run, session, thread turn, version commit, etc. |
+| `provider` | `text` | `NOT NULL` | | Provider name (`anthropic`, `google`, `bedrock`, `tavus`, `aws`, `aiorg_mcp`, …). |
+| `meter_kind` | `text` | `NOT NULL` | | Metered resource (`llm_input_tokens`, `video_seconds`, `lambda_gb_seconds`, `document_commit`, …). |
 | `quantity` | `numeric(20,6)` | `NOT NULL` | `CHECK (quantity >= 0)` | Consumed quantity in `unit`. |
-| `unit` | `text` | `NOT NULL` | | Measurement unit (`token`, `second`). |
-| `unit_cost_usd` | `numeric(12,6)` | `NOT NULL DEFAULT 0` | | USD rate per unit. |
-| `cost_usd` | `numeric(12,6)` | `NOT NULL DEFAULT 0` | | Total USD charge (`quantity * unit_cost_usd`). |
-| `metadata` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Additional attribution metadata (e.g. `variant_key`, `model`). |
+| `unit` | `text` | `NOT NULL` | | Measurement unit (`token`, `second`, `kilobyte`, `commit`, `gb_second`, `request`). |
+| `unit_cost_usd` | `numeric(12,6)` | `NOT NULL DEFAULT 0` | | Billed USD rate per unit after margin. |
+| `cost_usd` | `numeric(12,6)` | `NOT NULL DEFAULT 0` | | Total billed USD for the row (customer price). |
+| `raw_cost_usd` | `numeric(12,6)` | `NOT NULL DEFAULT 0` | | Vendor COGS (`quantity *` unit rate from `provider_base_costs` when applicable). |
+| `aiorg_tokens` | `numeric(18,2)` | `NOT NULL DEFAULT 0` | | Customer burn in **AIOrg Tokens** (`cost_usd * 10000`). |
+| `margin_pct` | `numeric(5,2)` | `NOT NULL DEFAULT 30.00` | | Margin snapshot used when the event was recorded. |
+| `metadata` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Additional attribution metadata (e.g. `variant_key`, `model`, `category`). |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Event recording timestamp. |
+
+### `platform_billing_settings`
+
+Singleton global default for cost+ margin (migration `011`).
+
+- **RLS:** Global table (no `tenant_id`); `GRANT SELECT` to `app_user`.
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `boolean` | `NOT NULL DEFAULT true` | `PK`, `CHECK (id)` | Forced singleton row (`true`). |
+| `default_margin_pct` | `numeric(5,2)` | `NOT NULL DEFAULT 30.00` | `CHECK (default_margin_pct >= 0 AND default_margin_pct < 100)` | Platform-wide default margin when `tenants.margin_pct` is `NULL`. |
+| `default_starter_tokens` | `numeric(18,2)` | `NOT NULL DEFAULT 1000000.00` | `CHECK (default_starter_tokens >= 0)` | Starter **AIOrg Token** grant for new tenants (EA backoffice create and self-serve when enabled; migration `013`). |
+| `allow_self_signup` | `boolean` | `NOT NULL DEFAULT false` | | When `true`, `create_self_serve_tenant` may insert tenants; when `false`, raises `self_signup_disabled`. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last update timestamp. |
+| `updated_by` | `text` | `NULL` | | Staff actor that last changed the default (backoffice). |
+
+### `provider_base_costs`
+
+Materialized vendor unit-rate catalog keyed by `meter_key` (migration `011`).
+
+- **RLS:** Global read catalog (no `tenant_id`); `GRANT SELECT` to `app_user`.
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `meter_key` | `text` | `NOT NULL` | `PK` | Stable key (e.g. `anthropic:claude-sonnet-4-6:input`, `aws:lambda_gb_seconds`). |
+| `provider` | `text` | `NOT NULL` | | Provider namespace (`anthropic`, `google`, `tavus`, `aws`). |
+| `meter_kind` | `text` | `NOT NULL` | | Normalized meter (`llm_input_tokens`, `video_seconds`, …). |
+| `unit` | `text` | `NOT NULL` | | Storage unit for `raw_unit_cost_usd`. |
+| `display_unit` | `text` | `NOT NULL` | | Human label for backoffice UI (e.g. `1M tokens`). |
+| `display_multiplier` | `numeric(18,6)` | `NOT NULL DEFAULT 1` | | Multiplier from `unit` to `display_unit`. |
+| `raw_unit_cost_usd` | `numeric(18,10)` | `NOT NULL` | `CHECK (raw_unit_cost_usd >= 0)` | Vendor COGS per `unit`. |
+| `source` | `text` | `NOT NULL DEFAULT 'catalog'` | | Provenance (`catalog`, `sync`, `manual`). |
+| `last_synced_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last provider sync timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last row update timestamp. |
+
+### `billing_ledger_entries`
+
+Tenant-visible append-only ledger of token credits and debits (migration `011`).
+
+- **RLS:** Tenant-isolated (`tenant_id`).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 ledger row id. |
+| `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `entry_type` | `text` | `NOT NULL` | `CHECK (entry_type IN ('seed_grant', 'checkout_purchase', 'auto_reload', 'manual_adjustment', 'usage_debit', 'refund'))` | Ledger event kind. |
+| `amount_tokens` | `numeric(18,2)` | `NOT NULL` | | Signed token delta for this entry (debits negative). |
+| `balance_after_tokens` | `numeric(18,2)` | `NOT NULL` | | `tenants.token_balance` after applying this entry. |
+| `paid_amount_usd` | `numeric(14,6)` | `NOT NULL DEFAULT 0` | | Cash collected from Stripe for purchase/reload rows. |
+| `bonus_pct` | `numeric(5,2)` | `NOT NULL DEFAULT 0` | | Pack bonus percentage applied on purchase. |
+| `pack_id` | `text` | `NULL` | | Token pack slug when applicable. |
+| `stripe_event_id` | `text` | `NULL` | `UNIQUE` | Stripe webhook event idempotency key. |
+| `stripe_checkout_session_id` | `text` | `NULL` | unique partial where not null | Checkout session deduplication. |
+| `stripe_invoice_id` | `text` | `NULL` | unique partial where not null | Invoice deduplication (auto-reload). |
+| `stripe_payment_intent_id` | `text` | `NULL` | | Optional Stripe PaymentIntent reference. |
+| `invoice_pdf_url` | `text` | `NULL` | | Stripe invoice PDF URL. |
+| `hosted_invoice_url` | `text` | `NULL` | | Stripe hosted invoice page URL. |
+| `usage_event_id` | `uuid` | `NULL` | `FK -> usage_events(id) ON DELETE SET NULL` | Linked usage row for `usage_debit` entries. |
+| `description` | `text` | `NOT NULL DEFAULT ''` | | Human-readable ledger line description. |
+| `actor_id` | `text` | `NULL` | | User or staff id for adjustments. |
+| `metadata` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Structured metadata (pack breakdown, staff reason refs, …). |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Entry timestamp. |
+
+### `backoffice_staff`
+
+Ception Labs staff allowlist for `/v1/backoffice/*` (migration `011`). Not granted to `app_user` on the table; verified via `backoffice_verify_staff`.
+
+- **RLS:** Global (no `tenant_id`).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `email` | `text` | `NOT NULL` | `PK` | Staff email or dev id (`brooks@ceptionlabs.ai`, `dev-staff`). |
+| `display_name` | `text` | `NOT NULL` | | Display name in backoffice UI. |
+| `role` | `text` | `NOT NULL DEFAULT 'founder'` | | Staff role label. |
+| `is_active` | `boolean` | `NOT NULL DEFAULT true` | | Inactive rows cannot authenticate. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Row creation timestamp. |
+
+### `backoffice_audit_log`
+
+Append-only staff action audit trail (migration `011`). Mutations require a non-empty `reason`. Not granted to `app_user` on the table.
+
+- **RLS:** Global cross-tenant log (no `tenant_id` column; `target_tenant_id` optional).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 audit event id. |
+| `actor_id` | `text` | `NOT NULL` | | Staff email / id. |
+| `action` | `text` | `NOT NULL` | | Action slug (rate edit, margin change, token adjust, flag/restore/purge, …). |
+| `target_tenant_id` | `uuid` | `NULL` | | Tenant affected when applicable. |
+| `resource_id` | `text` | `NULL` | | Secondary resource id (meter_key, ledger id, …). |
+| `reason` | `text` | `NOT NULL` | | Mandatory human justification. |
+| `before_state` | `jsonb` | `NULL` | | JSON snapshot before change. |
+| `after_state` | `jsonb` | `NULL` | | JSON snapshot after change. |
+| `ip_address` | `text` | `NULL` | | Request source IP when captured. |
+| `request_id` | `text` | `NULL` | | Correlation id with API logs / `aiorg-prod-security-audit`. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Event timestamp. |
 
 ---
 
@@ -672,3 +790,74 @@ Custom orthogonal/waypoint control points for canvas edges. Purely visual; DAG t
 | `target_node_id` | `uuid` | `NOT NULL` | `PK` | Target canvas node UUID (`contexts.id` or `agents.id`). |
 | `points` | `jsonb` | `NOT NULL DEFAULT '[]'::jsonb` | `CHECK (jsonb_typeof(points) = 'array')` | Ordered array of `{"x": number, "y": number}` bend/waypoint coordinates. |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last route save timestamp. |
+
+---
+
+## 8. Auth0 mapping, membership, invitations & Enterprise SSO
+
+Migration `013_auth0_and_tenant_onboarding.sql`. Tenant directory rows complement Auth0 Organizations (`tenants.auth0_org_id`) and Postgres RBAC (`rbac_groups` / `rbac_group_members`).
+
+### `tenant_users`
+
+Per-tenant Auth0 user directory and login telemetry (`user_id` = JWT `sub`).
+
+- **RLS:** Tenant-isolated (`tenant_id`); `ENABLE` + `FORCE ROW LEVEL SECURITY`.
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | `NOT NULL` | `PK`, `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `user_id` | `text` | `NOT NULL` | `PK` | Auth0 `sub` (or local dev user id). |
+| `email` | `text` | `NOT NULL` | Indexed `(tenant_id, lower(email))` | Last known email from the identity provider. |
+| `display_name` | `text` | `NULL` | | Optional display name. |
+| `status` | `text` | `NOT NULL DEFAULT 'active'` | `CHECK (status IN ('active', 'suspended'))` | `suspended` users are rejected at login (`403`). |
+| `first_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | First login / upsert timestamp. |
+| `last_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Updated on each successful auth. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Row creation timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last profile/status update. |
+
+### `tenant_invitations`
+
+Email invitations into RBAC groups (Auth0 Organization invitation when Management API credentials are configured).
+
+- **RLS:** Tenant-isolated (`tenant_id`).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 invitation id. |
+| `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `email` | `text` | `NOT NULL` | `UNIQUE (tenant_id, lower(email)) WHERE status = 'pending'` | Invitee email. |
+| `group_ids` | `uuid[]` | `NOT NULL DEFAULT '{}'` | | Target `rbac_groups.id` values to grant on accept. |
+| `auth0_invitation_id` | `text` | `NULL` | | Auth0 Organization invitation id when provisioned. |
+| `invite_url` | `text` | `NULL` | | Universal Login invitation URL for the invitee. |
+| `invited_by` | `text` | `NOT NULL` | | Inviting user id (`actor_id`). |
+| `status` | `text` | `NOT NULL DEFAULT 'pending'` | `CHECK (status IN ('pending', 'accepted', 'revoked', 'expired'))` | Invitation lifecycle. |
+| `expires_at` | `timestamptz` | `NOT NULL DEFAULT now() + 7 days` | | Expiration (default seven days). |
+| `accepted_by_user_id` | `text` | `NULL` | | Auth0 `sub` that accepted the invite. |
+| `accepted_at` | `timestamptz` | `NULL` | | Acceptance timestamp. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Creation timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last status update. |
+
+### `tenant_sso_connections`
+
+Per-tenant Enterprise SSO connection metadata (OIDC/SAML/Okta/Azure AD/Google Workspace); `auth0_connection_id` links to Auth0 when provisioned via Management API.
+
+- **RLS:** Tenant-isolated (`tenant_id`).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 connection row id. |
+| `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `name` | `text` | `NOT NULL` | `UNIQUE (tenant_id, name)` | Stable slug per tenant. |
+| `display_name` | `text` | `NOT NULL` | | Label shown on the login button. |
+| `strategy` | `text` | `NOT NULL` | `CHECK (strategy IN ('oidc', 'samlp', 'waad', 'google-apps', 'okta'))` | Auth0 connection strategy. |
+| `auth0_connection_id` | `text` | `NULL` | `UNIQUE` where set | Auth0 connection id. |
+| `status` | `text` | `NOT NULL DEFAULT 'pending_setup'` | `CHECK (status IN ('pending_setup', 'active', 'disabled'))` | Provisioning / enablement state. |
+| `domains` | `text[]` | `NOT NULL DEFAULT '{}'` | | Email domains routed to this connection. |
+| `show_as_button` | `boolean` | `NOT NULL DEFAULT true` | | Whether to show as a dedicated login button. |
+| `assign_membership_on_login` | `boolean` | `NOT NULL DEFAULT true` | | Auto-add users to the Auth0 Organization on SSO login. |
+| `ticket_url` | `text` | `NULL` | | Auth0 self-service SSO setup ticket URL when used. |
+| `ticket_expires_at` | `timestamptz` | `NULL` | | Ticket expiry. |
+| `metadata` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Non-secret IdP configuration hints. |
+| `created_by` | `text` | `NOT NULL` | | User id that created the connection. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Creation timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last update timestamp. |

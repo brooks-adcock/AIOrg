@@ -1,19 +1,23 @@
 const ITEMS = [
   {
-    q: 'We’ll just build agents / use a chatbot',
-    a: 'You’re buying the pipe into product — and the infra to run company-scale ops. DIY usually stops at a chat layer; Claude alone won’t carry enterprise operations.',
+    q: 'Our execs want AI, not a reorg',
+    a: 'We replace your old processes one at a time, so change comes at your pace. If the goal is to announce you “did AI” without changing how work actually gets done, we’re the wrong fit.',
   },
   {
-    q: 'It’ll feel uncanny',
-    a: 'A bit, for now. That cost is still lower than product ignorance and bad CRM data — which this is built to fix.',
+    q: 'We’ll just build agents / use a chatbot',
+    a: 'Agents are the easy part. The hard part is the system around them: shared context across teams, humans in command, and a traceable record of every decision. That’s what we built, and what a chatbot never becomes.',
+  },
+  {
+    q: 'Won’t the AI give customers wrong answers?',
+    a: 'You control exactly what your agents say and how they say it. They answer only from your current product docs, updated every time you ship, and every answer traces back to a real source.',
   },
   {
     q: 'Can we trust it?',
-    a: 'Everything is visible on the graph, logged, and overridable. You stay in command.',
+    a: 'Agents give you automation; we add the trust. Every output traces to its source, every change is versioned, and an AI Supervisor flags problems for you to resolve.',
   },
   {
     q: 'What about our people?',
-    a: 'Roles change. If the goal is “AI” without changing how work gets done, AIOrg is the wrong fit.',
+    a: 'You hire brilliant people, then bury them in busywork. Hand that time back and sales sells, product strategizes, and CX builds relationships: your team finally works on the business, not in it.',
   },
 ]
 

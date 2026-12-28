@@ -18,7 +18,7 @@ Every canvas node (Agents, Connectors, Specialists, and Contexts) shares a commo
 - **Shared across all nodes:**
   - **Identity & state:** `name`, `description`, `type`, `is_enabled` (on/off toggle).
   - **`Status` tab:** Live readout of active work and parallel execution units under the node's umbrella (e.g., concurrent Tavus calls, parallel per-item workers over a collection, recent runs).
-  - **`Connections` tab:** Inputs and outputs (with an **Expand** button on connected contexts to open a near-full-viewport reader/editor modal). `llm` agents allow free Context wiring; `specialist` and `python_connector` nodes restrict wiring to compatible slots.
+  - **`Connections` tab:** Clickable input and output rows that navigate `NodeDrawer` to the connected node (pushing to the drawer's **Back** history stack and centering the target node on the canvas). Context nodes expose an upper-left **Expand** button in the drawer header to open the near-full-viewport `ContextExpandDialog` reader/editor modal. `llm` agents allow free Context wiring; `specialist` and `python_connector` nodes restrict wiring to compatible slots.
   - **`Flags` tab (Red Flags):** First-class concern records (`node`, `concern`, `author`, `created_at`, `addressed`, `addressed_by`, `addressed_at`) authored primarily by `Agent Supervisor` (AI) and optionally by humans.
   - **`Access` tab (Group RBAC):** Tenant groups assigned on either a **department swimlane** or an individual **node** (**more specific wins**) with four levels: `minimum` (see node exists on map, no internal detail) | `view` (inspect internal detail) | `edit` (modify content/prompt/config/connections and address flags) | `admin` (manage RBAC, on/off, and lifecycle).
 - **Agent & Connector `Configure` payloads:**
@@ -26,7 +26,7 @@ Every canvas node (Agents, Connectors, Specialists, and Contexts) shares a commo
   - **`python_connector`**: Boundary integration syncing external systems into contexts or exposing MCP actions to feeding agents, authenticated via `secret_ref` from the tenant secret pool.
   - **`specialist`**: Reserved for the two platform-authored specialist flavors that are not standard prompt-over-context transforms:
     1. **Tavus Conversation (`Inbound SDR`, `In-App AI Support`):** Identical node shape backed by a platform-shared Tavus key (`max_duration_sec`, embed surface, and weighted variants with face replica, speech speed, greeting, and prompt); `Connections` selects the upstream context and target transcript collection.
-    2. **Agent Supervisor (`Agent Supervisor`):** Platform-managed supervisor with **no user-editable `Configure` settings**; inspects prompts, runs, and meetings to raise red flags and suggest best-practice templates.
+    2. **Agent Supervisor (`Agent Supervisor`, `specialist.agent_supervisor`):** Non-deletable, read-only **omniscient** singleton in **Operations** with **zero canvas edges** (`source_keys = []`); watches the org via Tier A synchronous SME/runtime hooks and Tier B reactive/manual LLM audits (see `docs/prd/prd.md` — Red Flags). **No user-editable `Configure` settings**; raises `node_flags` and may suggest best-practice templates.
 - **Context nodes (`document` | `guidance` | `collection`) — Universal `Properties + Markdown Body` item shape:**
   - Every context item is a versioned **Structured Properties (typed header fields) + Markdown Body (narrative)** record.
   - **`guidance`**: A standalone `document` with `inputs = []` (human-owned; no upstream agent writers).
@@ -249,6 +249,11 @@ External integration starter nodes use explicit **Pull** (inbound sync) and **Pu
 - **Responsibility:** Ingest internal meeting transcripts from Zoom.
 - **Inputs → Output:** Zoom → `Meeting Transcripts`.
 
-### Agent Supervisor (`specialist` — Starter)
-- **Responsibility:** Review internal meeting transcripts, node prompts, and runs to flag drift from company direction or suggest best-practice templates (no user-editable `Configure` settings).
-- **Inputs → Output:** `Meeting Transcripts` (plus org graph inspection) → node **Red Flags** & template suggestions (surfaces in **Flags** / **For Humans**).
+### Agent Supervisor (`specialist` — Starter, platform singleton)
+- **Identity:** `slug = 'agent-supervisor'`, `handler_ref = 'specialist.agent_supervisor'`, seeded in **Operations**; **not** creatable via the Node Creation Wizard; **non-deletable** (REST, MCP, and UI).
+- **Responsibility:** Omnipotent org supervision—Tier A (0-token) SME and runtime flag lifecycle plus Tier B omniscient LLM audits for churn/commitment/drift/renewal/execution risks (full catalog in change `26_12_16_supervisor`).
+- **Inputs → Output:** **No explicit graph edges** (omniscient read of watched contexts, guidance, CRM projections, nodes, runs, and open flags) → deduplicated **`node_flags`** (`[SME …]`, `[Runtime]`, and semantic concerns) on affected nodes; surfaces on each node’s **Flags** tab, the left-nav **Red Flags** view (`RedFlagsView`), and **For Humans** where applicable; Tier B usage meters to `usage_events` with `metadata.category = 'supervision'`.
+- **`NodeDrawer` guardrails:** **Delete node** hidden; **`Configure`** read-only platform status; **`Connections`** read-only omniscient supervision notice (no input/output wiring UI); **`Status`** enabled with **Run now** / **Stop** like other agents; explicit wiring to or from this node is rejected by API.
+- **Automatic flag lifecycle (Tier A):**
+  - **`[SME …]`:** Open on `worried` / `terrified` commit (MCP `force: true` or REST mutations); auto-address when a later commit on the same node is `solid`, `good`, or `neutral`.
+  - **`[Runtime]`:** Open on `failed` or `blocked_upstream` runs; auto-address when a subsequent run on that agent `succeeded`.

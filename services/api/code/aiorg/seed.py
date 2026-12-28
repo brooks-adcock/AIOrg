@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -18,6 +19,10 @@ from aiorg.uuid7 import uuid7
 log = logging.getLogger(__name__)
 
 TENANT_SLUG = "dogfood"
+DOGFOOD_SEED_GRANT_TOKENS = Decimal("5000000.00")
+DOGFOOD_SEED_GRANT_DESCRIPTION = (
+    "Initial dogfood AIOrg Token grant (5,000,000 AIOrg Tokens)"
+)
 EMBED_PUBLIC_KEY = "pk_dogfood_inbound_sdr"
 IN_APP_EMBED_PUBLIC_KEY = "pk_dogfood_in_app_support"
 ENABLEMENT_PATH = "sales/sdr-enablement"
@@ -247,7 +252,7 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
                     insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
                     values (%s, %s, %s, %s, %s)
                     """,
-                    (tenant_id, TENANT_SLUG, "AIOrg Dogfood", 1_000_000, 5),
+                    (tenant_id, TENANT_SLUG, "AIOrg Dogfood", None, 5),
                 )
                 log.info("created dogfood tenant %s", tenant_id)
 
@@ -292,6 +297,9 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
                     "delete from agent_runs where tenant_id = %s and status = 'pending'",
                     (tenant_id,),
                 )
+            _reset_dogfood_billing_grant(conn, tenant_id=tenant_id)
+        else:
+            _ensure_dogfood_seed_grant_if_missing(conn, tenant_id=tenant_id)
 
     return {
         "tenant_id": str(tenant_id),
@@ -491,11 +499,14 @@ def _ensure_sdr_agent(
         return agent_id, version_id
 
 
-def _ensure_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
+def _ensure_surface(
+    conn, *, tenant_id: UUID, agent_id: UUID, public_key: str | None = None
+) -> UUID:
+    key = public_key or EMBED_PUBLIC_KEY
     with conn.cursor() as cur:
         cur.execute(
             "select id from agent_surfaces where public_key = %s",
-            (EMBED_PUBLIC_KEY,),
+            (key,),
         )
         row = cur.fetchone()
         if row:
@@ -512,7 +523,7 @@ def _ensure_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
                 surface_id,
                 tenant_id,
                 agent_id,
-                EMBED_PUBLIC_KEY,
+                key,
                 [
                     "http://localhost:3001",
                     "http://127.0.0.1:3001",
@@ -1112,10 +1123,14 @@ def _ensure_canvas_stubs(
             "department": "operations",
             "executor_kind": "specialist",
             "handler_ref": "specialist.agent_supervisor",
-            "subtitle": "Flags meetings that drift from company direction",
-            "status": "pending",
+            "subtitle": "Continuously monitors prompts, configurations, runs, calls, meetings, and CRM state across the organization",
+            "status": "succeeded",
             "output_key": None,
-            "source_keys": ["meetings"],
+            "source_keys": [],
+            "default_enabled": True,
+            "trigger_mode": "reactive",
+            "debounce_seconds": 2,
+            "clear_edges": True,
         },
     ]
     for spec in agent_specs:
@@ -1461,6 +1476,79 @@ _SEEDED_CRM_OPPORTUNITY_NAMES = (
 )
 
 
+def _insert_dogfood_seed_grant(cur, *, tenant_id: UUID) -> None:
+    grant_id = uuid7()
+    cur.execute(
+        """
+        insert into billing_ledger_entries (
+            id, tenant_id, entry_type, amount_tokens, balance_after_tokens,
+            paid_amount_usd, bonus_pct, description, actor_id
+        )
+        values (%s, %s, 'seed_grant', %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            grant_id,
+            tenant_id,
+            DOGFOOD_SEED_GRANT_TOKENS,
+            DOGFOOD_SEED_GRANT_TOKENS,
+            Decimal("0"),
+            Decimal("0"),
+            DOGFOOD_SEED_GRANT_DESCRIPTION,
+            "system:seed",
+        ),
+    )
+
+
+def _reset_dogfood_billing_grant(conn, *, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "delete from billing_ledger_entries where tenant_id = %s",
+            (tenant_id,),
+        )
+        cur.execute("delete from usage_events where tenant_id = %s", (tenant_id,))
+        cur.execute(
+            """
+            update tenants
+            set token_balance = %s,
+                monthly_token_budget = null,
+                margin_pct = null,
+                status = 'active',
+                flagged_for_deletion_at = null,
+                purge_scheduled_at = null,
+                purged_at = null
+            where id = %s
+            """,
+            (DOGFOOD_SEED_GRANT_TOKENS, tenant_id),
+        )
+        _insert_dogfood_seed_grant(cur, tenant_id=tenant_id)
+
+
+def _ensure_dogfood_seed_grant_if_missing(conn, *, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select 1
+            from billing_ledger_entries
+            where tenant_id = %s and entry_type = 'seed_grant'
+            limit 1
+            """,
+            (tenant_id,),
+        )
+        if cur.fetchone():
+            return
+        cur.execute(
+            """
+            update tenants
+            set token_balance = %s,
+                monthly_token_budget = null,
+                status = 'active'
+            where id = %s
+            """,
+            (DOGFOOD_SEED_GRANT_TOKENS, tenant_id),
+        )
+        _insert_dogfood_seed_grant(cur, tenant_id=tenant_id)
+
+
 def _wipe_dogfood_reset_state(conn, *, tenant_id: UUID) -> None:
     """Clear transient run/output state while preserving seeded CRM and issue tickets."""
     with conn.cursor() as cur:
@@ -1474,6 +1562,10 @@ def _wipe_dogfood_reset_state(conn, *, tenant_id: UUID) -> None:
         )
         cur.execute("delete from agent_runs where tenant_id = %s", (tenant_id,))
         cur.execute("delete from usage_events where tenant_id = %s", (tenant_id,))
+        cur.execute(
+            "delete from billing_ledger_entries where tenant_id = %s",
+            (tenant_id,),
+        )
         cur.execute(
             """
             select c.id
@@ -1789,6 +1881,15 @@ def _ensure_stub_agent(
     config = _canvas_config(spec)
     handler_ref = _handler_ref_for_spec(spec)
     connection_id = _connection_id_for_spec(spec, connector_connections)
+    default_enabled = bool(spec.get("default_enabled", spec["executor_kind"] == "llm"))
+    trigger_mode = str(
+        spec.get("trigger_mode")
+        or ("reactive" if spec["executor_kind"] == "llm" else "manual")
+    )
+    debounce_seconds = int(
+        spec.get("debounce_seconds", 2 if trigger_mode == "reactive" else 0)
+    )
+    clear_edges = bool(spec.get("clear_edges", False))
 
     with conn.cursor() as cur:
         cur.execute(
@@ -1850,6 +1951,11 @@ def _ensure_stub_agent(
                     (tenant_id, version_id),
                 )
             else:
+                if default_enabled and populate_sample_data:
+                    cur.execute(
+                        "update agents set is_enabled = true where id = %s",
+                        (row["id"],),
+                    )
                 cur.execute(
                     """
                     update agent_versions
@@ -1860,6 +1966,8 @@ def _ensure_stub_agent(
                         model = null,
                         allow_internet_access = false,
                         template_ref = null,
+                        trigger_mode = %s,
+                        debounce_seconds = %s,
                         config = (config - 'canvas_output_context_id'
                           - 'canvas_output_context_ids' - 'canvas_source_agent_ids')
                           || %s::jsonb
@@ -1869,10 +1977,36 @@ def _ensure_stub_agent(
                         spec["executor_kind"],
                         handler_ref,
                         connection_id,
+                        trigger_mode,
+                        debounce_seconds,
                         db.jsonb(config),
                         version_id,
                     ),
                 )
+                if clear_edges:
+                    cur.execute(
+                        """
+                        delete from agent_version_sources
+                        where tenant_id = %s and agent_version_id = %s
+                        """,
+                        (tenant_id, version_id),
+                    )
+                    cur.execute(
+                        """
+                        delete from agent_version_outputs
+                        where tenant_id = %s
+                          and (agent_version_id = %s or target_agent_id = %s)
+                        """,
+                        (tenant_id, version_id, row["id"]),
+                    )
+                    cur.execute(
+                        """
+                        delete from agent_dependencies
+                        where tenant_id = %s
+                          and (upstream_agent_id = %s or downstream_agent_id = %s)
+                        """,
+                        (tenant_id, row["id"], row["id"]),
+                    )
             _sync_version_context_outputs(
                 conn,
                 tenant_id=tenant_id,
@@ -1882,7 +2016,7 @@ def _ensure_stub_agent(
             return row["id"]
 
         agent_id = row["id"] if row else uuid7()
-        is_enabled = spec["executor_kind"] == "llm"
+        is_enabled = default_enabled
         if not row:
             cur.execute(
                 """
@@ -1934,7 +2068,7 @@ def _ensure_stub_agent(
                 insert into agent_versions (
                   id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
                   connection_id, config, trigger_mode, debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, %s, %s, %s, %s, 'manual', 0, 'seed')
+                ) values (%s, %s, %s, 1, %s, %s, %s, %s, %s, %s, 'seed')
                 """,
                 (
                     version_id,
@@ -1944,6 +2078,8 @@ def _ensure_stub_agent(
                     handler_ref,
                     connection_id,
                     db.jsonb(config),
+                    trigger_mode,
+                    debounce_seconds,
                 ),
             )
 
@@ -3574,11 +3710,14 @@ def _ensure_connector_connections(conn, tenant_id: UUID) -> dict[str, UUID]:
     return out
 
 
-def _ensure_in_app_support_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> None:
+def _ensure_in_app_support_surface(
+    conn, *, tenant_id: UUID, agent_id: UUID, public_key: str | None = None
+) -> None:
+    key = public_key or IN_APP_EMBED_PUBLIC_KEY
     with conn.cursor() as cur:
         cur.execute(
             "select id from agent_surfaces where public_key = %s",
-            (IN_APP_EMBED_PUBLIC_KEY,),
+            (key,),
         )
         if cur.fetchone():
             return
@@ -3592,7 +3731,7 @@ def _ensure_in_app_support_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> 
                 uuid7(),
                 tenant_id,
                 agent_id,
-                IN_APP_EMBED_PUBLIC_KEY,
+                key,
                 [
                     "http://localhost:3001",
                     "http://127.0.0.1:3001",
@@ -3768,6 +3907,25 @@ def _ensure_flags_seed(
                 "engineering-manager-cursor",
             ),
         )
+
+
+def seed_tenant_starter_graph(
+    conn,
+    *,
+    tenant_id: UUID,
+    tenant_slug: str,
+    blueprint_slug: str = "b2b_saas_default",
+    initial_admin_user_id: str | None = None,
+) -> dict[str, Any]:
+    from aiorg.blueprints import materialize_starter_graph
+
+    return materialize_starter_graph(
+        conn,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        blueprint_slug=blueprint_slug,
+        initial_admin_user_id=initial_admin_user_id,
+    )
 
 
 if __name__ == "__main__":

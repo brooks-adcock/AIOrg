@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Requ
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aiorg import db
+from aiorg.metering import AllowanceExceededError
 from aiorg.auth import AuthContext, app_env, get_auth_context
 from aiorg.nodes import has_min_permission, resolve_node_permission
 from aiorg.jsonutil import jsonable
@@ -152,7 +153,7 @@ async def create_embed_session(
         )
     except HTTPException:
         raise
-    except PermissionError as exc:
+    except (AllowanceExceededError, PermissionError) as exc:
         raise HTTPException(status_code=402, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -512,9 +513,17 @@ def usage_summary(
 
 
 @router.post("/v1/seed/dogfood")
-def seed(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+def seed(
+    body: dict[str, Any] | None = Body(default=None),
+    x_tenant_slug: str | None = Header(default=None, alias="X-Tenant-Slug"),
+) -> dict[str, Any]:
     if app_env() in {"prod", "production"}:
         raise HTTPException(status_code=403, detail="seed disabled in production")
+    if x_tenant_slug is not None and x_tenant_slug.strip() != "dogfood":
+        raise HTTPException(
+            status_code=403,
+            detail="dogfood seed is only allowed for the dogfood tenant",
+        )
     return seed_dogfood(reset=bool((body or {}).get("reset", False)))
 
 

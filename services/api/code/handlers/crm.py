@@ -75,6 +75,14 @@ class SalesforceSyncBody(BaseModel):
     connection_id: UUID | None = None
 
 
+def _link_permission_collection(entity_kind: str) -> str:
+    if entity_kind == "account":
+        return "accounts"
+    if entity_kind == "opportunity":
+        return "opportunities"
+    raise HTTPException(status_code=422, detail=f"unsupported entity_kind: {entity_kind}")
+
+
 def _assert_salesforce_sync_authorized(
     auth: AuthContext,
     x_connector_sync_secret: str | None,
@@ -93,8 +101,12 @@ def _assert_salesforce_sync_authorized(
 
 @router.get("/v1/crm/accounts")
 def list_accounts_route(auth: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        return crm.list_accounts(conn, tenant_id=auth.tenant_id)
+    try:
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="accounts", required="view")
+            return crm.list_accounts(conn, tenant_id=auth.tenant_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @router.post("/v1/crm/accounts", status_code=201)
@@ -104,6 +116,7 @@ def create_account_route(
 ) -> dict[str, Any]:
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="accounts", required="edit")
             kwargs: dict[str, Any] = {"actor_id": auth.actor_id}
             if body.change_summary:
                 kwargs["change_summary"] = body.change_summary
@@ -114,6 +127,8 @@ def create_account_route(
                 **kwargs,
             )
             detail = crm.get_account_detail(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not detail:
@@ -126,8 +141,12 @@ def get_account_route(
     context_id: UUID,
     auth: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        detail = crm.get_account_detail(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    try:
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="accounts", required="view")
+            detail = crm.get_account_detail(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not detail:
         raise HTTPException(status_code=404, detail="account not found")
     return detail
@@ -141,6 +160,7 @@ def patch_account_route(
 ) -> dict[str, Any]:
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="accounts", required="edit")
             patch_kwargs: dict[str, Any] = {
                 "commercial": body.commercial,
                 "operational": body.operational,
@@ -156,6 +176,8 @@ def patch_account_route(
                 **patch_kwargs,
             )
             detail = crm.get_account_detail(conn, tenant_id=auth.tenant_id, context_id=context_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except CommercialFieldLockedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -170,10 +192,32 @@ def list_opportunities_route(
     auth: AuthContext = Depends(get_auth_context),
     account_context_id: UUID | None = Query(default=None),
 ) -> list[dict[str, Any]]:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        return crm.list_opportunities(
-            conn, tenant_id=auth.tenant_id, account_context_id=account_context_id
-        )
+    try:
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="view")
+            return crm.list_opportunities(
+                conn, tenant_id=auth.tenant_id, account_context_id=account_context_id
+            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/v1/crm/opportunities/{context_id}")
+def get_opportunity_route(
+    context_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    try:
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="view")
+            detail = crm.get_opportunity_detail(
+                conn, tenant_id=auth.tenant_id, context_id=context_id
+            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not detail:
+        raise HTTPException(status_code=404, detail="opportunity not found")
+    return detail
 
 
 @router.post("/v1/crm/opportunities", status_code=201)
@@ -183,6 +227,7 @@ def create_opportunity_route(
 ) -> dict[str, Any]:
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="edit")
             kwargs: dict[str, Any] = {"actor_id": auth.actor_id}
             if body.change_summary:
                 kwargs["change_summary"] = body.change_summary
@@ -198,6 +243,8 @@ def create_opportunity_route(
                     (auth.tenant_id, context_id),
                 )
                 row = cur.fetchone()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return jsonable(dict(row))
@@ -211,6 +258,7 @@ def patch_opportunity_route(
 ) -> dict[str, Any]:
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="edit")
             patch_kwargs: dict[str, Any] = {
                 "commercial": body.commercial,
                 "operational": body.operational,
@@ -231,6 +279,8 @@ def patch_opportunity_route(
                     (auth.tenant_id, context_id),
                 )
                 row = cur.fetchone()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except CommercialFieldLockedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -245,10 +295,14 @@ def list_contacts_route(
     auth: AuthContext = Depends(get_auth_context),
     account_context_id: UUID | None = Query(default=None),
 ) -> list[dict[str, Any]]:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        return crm.list_contacts(
-            conn, tenant_id=auth.tenant_id, account_context_id=account_context_id
-        )
+    try:
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="contacts", required="view")
+            return crm.list_contacts(
+                conn, tenant_id=auth.tenant_id, account_context_id=account_context_id
+            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @router.post("/v1/crm/contacts", status_code=201)
@@ -258,6 +312,7 @@ def create_contact_route(
 ) -> dict[str, Any]:
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="contacts", required="edit")
             kwargs: dict[str, Any] = {"actor_id": auth.actor_id}
             if body.change_summary:
                 kwargs["change_summary"] = body.change_summary
@@ -273,6 +328,8 @@ def create_contact_route(
                     (auth.tenant_id, context_id),
                 )
                 row = cur.fetchone()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return jsonable(dict(row))
@@ -285,6 +342,12 @@ def create_link_route(
 ) -> dict[str, Any]:
     try:
         with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(
+                conn,
+                auth=auth,
+                collection=_link_permission_collection(body.entity_kind),
+                required="edit",
+            )
             return crm.link_context_entity(
                 conn,
                 tenant_id=auth.tenant_id,
@@ -297,6 +360,8 @@ def create_link_route(
                 source_version_id=body.source_version_id,
                 note=body.note,
             )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -306,10 +371,15 @@ def revenue_impact_route(
     auth: AuthContext = Depends(get_auth_context),
     source_context_id: UUID | None = Query(default=None),
 ) -> dict[str, Any]:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        results = crm.compute_revenue_impact(
-            conn, tenant_id=auth.tenant_id, source_context_id=source_context_id
-        )
+    try:
+        with db.connect(tenant_id=auth.tenant_id) as conn:
+            crm.require_crm_permission(conn, auth=auth, collection="accounts", required="view")
+            crm.require_crm_permission(conn, auth=auth, collection="opportunities", required="view")
+            results = crm.compute_revenue_impact(
+                conn, tenant_id=auth.tenant_id, source_context_id=source_context_id
+            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"items": results}
 
 

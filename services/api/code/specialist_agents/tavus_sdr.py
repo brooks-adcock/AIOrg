@@ -38,8 +38,9 @@ class TavusSdrHandler:
         callback_url: str | None = None,
     ) -> dict[str, Any]:
         with db.connect(tenant_id=tenant_id) as conn:
-            if not usage_meter.check_allowance(conn, tenant_id=tenant_id, agent_id=agent["id"]):
-                raise PermissionError("usage allowance exceeded")
+            usage_meter.require_allowance(
+                conn, tenant_id=tenant_id, agent_id=agent["id"]
+            )
 
             config = version.get("config") or {}
             variant_key, variant = _select_variant(config, variant_override)
@@ -309,6 +310,7 @@ class TavusSdrHandler:
                         tenant_id=tenant_id,
                         provider="tavus",
                         meter_kind="video_seconds",
+                        meter_key="tavus:video_seconds",
                         quantity=duration_sec or 0,
                         unit="second",
                         source_type="agent_session",

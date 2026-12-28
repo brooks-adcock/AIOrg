@@ -14,6 +14,10 @@ services:
     environment:
       - CHOKIDAR_USEPOLLING=true
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
+      - VITE_AUTH_MODE=${VITE_AUTH_MODE:-dev_bypass}
+      - VITE_AUTH0_DOMAIN=${VITE_AUTH0_DOMAIN:-}
+      - VITE_AUTH0_CLIENT_ID=${VITE_AUTH0_CLIENT_ID:-}
+      - VITE_AUTH0_AUDIENCE=${VITE_AUTH0_AUDIENCE:-https://api.aiorg.ceptionlabs.ai}
 
   website:
   # profiles: ["disabled"] # Uncomment to turn off
@@ -29,6 +33,30 @@ services:
       - CHOKIDAR_USEPOLLING=true
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
       - VITE_SDR_EMBED_KEY=${VITE_SDR_EMBED_KEY}
+      # Server-side only (no VITE_ prefix) — never inlined into the client bundle.
+      # Backs /api/form_request (Early Access + any later intake forms).
+      - FORM_REQUEST_API_KEY=${FORM_REQUEST_API_KEY}
+      - FORM_REQUEST_CONTEXT_ID=${FORM_REQUEST_CONTEXT_ID}
+      - FORM_REQUEST_API_URL=${FORM_REQUEST_API_URL:-http://api:8888}
+
+  backoffice:
+  # profiles: ["disabled"] # Uncomment to turn off
+    build:
+      context: ./backoffice
+      dockerfile: Dockerfile.dev
+    ports:
+      - "${BACKOFFICE_PORT:-3002}:3002"
+    volumes:
+      - ./backoffice/code:/app
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - VITE_API_BASE_URL=${VITE_API_BASE_URL}
+      - VITE_BACKOFFICE_STAFF_EMAIL=${VITE_BACKOFFICE_STAFF_EMAIL:-brooks@ceptionlabs.ai}
+      - VITE_BACKOFFICE_AUTH_MODE=${VITE_BACKOFFICE_AUTH_MODE:-dev_bypass}
+      - VITE_BACKOFFICE_AUTH0_DOMAIN=${VITE_BACKOFFICE_AUTH0_DOMAIN:-}
+      - VITE_BACKOFFICE_AUTH0_CLIENT_ID=${VITE_BACKOFFICE_AUTH0_CLIENT_ID:-}
+      - VITE_BACKOFFICE_AUTH0_AUDIENCE=${VITE_BACKOFFICE_AUTH0_AUDIENCE:-aiorg-backoffice}
 
   api:
   # profiles: ["disabled"] # Uncomment to turn off
@@ -46,6 +74,7 @@ services:
       - TAVUS_WEBHOOK_SECRET=${TAVUS_WEBHOOK_SECRET}
       - TAVUS_DEFAULT_FACE_ID=${TAVUS_DEFAULT_FACE_ID}
       - PUBLIC_API_BASE_URL=${PUBLIC_API_BASE_URL}
+      - PUBLIC_UI_BASE_URL=${PUBLIC_UI_BASE_URL:-http://localhost:3000}
       - SEED_DOGFOOD=${SEED_DOGFOOD}
       - API_PORT=${API_PORT}
       - APP_ENV=${APP_ENV}
@@ -61,6 +90,19 @@ services:
       - S3_REGION=${S3_REGION}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - BACKOFFICE_STAFF_ALLOWLIST=${BACKOFFICE_STAFF_ALLOWLIST:-brooks@ceptionlabs.ai,dev-staff}
+      - AUTH0_DOMAIN=${AUTH0_DOMAIN:-}
+      - AUTH0_AUDIENCE=${AUTH0_AUDIENCE:-https://api.aiorg.ceptionlabs.ai}
+      - AUTH0_CLIENT_ID=${AUTH0_CLIENT_ID:-}
+      - AUTH0_MGMT_CLIENT_ID=${AUTH0_MGMT_CLIENT_ID:-}
+      - AUTH0_MGMT_CLIENT_SECRET=${AUTH0_MGMT_CLIENT_SECRET:-}
+      - BACKOFFICE_AUTH_MODE=${BACKOFFICE_AUTH_MODE:-dev_bypass}
+      - BACKOFFICE_AUTH0_DOMAIN=${BACKOFFICE_AUTH0_DOMAIN:-}
+      - BACKOFFICE_AUTH0_AUDIENCE=${BACKOFFICE_AUTH0_AUDIENCE:-aiorg-backoffice}
+      - BACKOFFICE_AUTH0_CLIENT_ID=${BACKOFFICE_AUTH0_CLIENT_ID:-}
     depends_on:
       - db
       - minio
@@ -89,6 +131,9 @@ services:
       - LLM_BACKEND=${LLM_BACKEND:-local_deterministic}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
     depends_on:
       - db
       - minio

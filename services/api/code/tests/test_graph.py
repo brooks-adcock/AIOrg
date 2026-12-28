@@ -300,7 +300,11 @@ def test_graph_seed_and_positions_persist() -> None:
     )
     assert (node_id("Salesforce Pull"), node_id("Accounts")) in edges
     assert (node_id("Salesforce Pull"), node_id("Opportunities")) in edges
-    assert (node_id("Meeting Transcripts"), node_id("Agent Supervisor")) in edges
+    supervisor_id = node_id("Agent Supervisor")
+    assert not any(
+        edge["source"] == supervisor_id or edge["target"] == supervisor_id
+        for edge in graph["edges"]
+    )
     assert (node_id("Competitive Intelligence"), node_id("Product Manager")) in edges
     assert (node_id("Product Strategy"), node_id("Product Manager")) in edges
     assert (node_id("Product Documentation"), node_id("Competitive Researcher")) in edges

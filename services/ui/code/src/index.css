@@ -17,6 +17,8 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  --chat-sidebar-width: 24rem;
+  --context-dialog-height: 90vh;
   --radius: 0.625rem;
 
   /* Swappable brand accent (placeholder: indigo). Change these two to rebrand. */

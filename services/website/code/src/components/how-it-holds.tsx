@@ -25,9 +25,9 @@ export function HowItHolds() {
       <div className="max-w-2xl">
         <h2 className="text-3xl sm:text-4xl">One company graph — so the work compounds</h2>
         <p className="mt-4 text-lg leading-relaxed text-muted-foreground">
-          This is how the SDR land and the product loop stay the same system.
-          Every point is work by a virtual employee; every line is what it learned
-          from the one before.
+          Sales, product, and CX aren&rsquo;t three tools here — they&rsquo;re one graph, which
+          is how every entry point ends up in the same system. Every point is work by a
+          virtual employee; every line is what it learned from the one before.
         </p>
       </div>
 
