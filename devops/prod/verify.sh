@@ -125,7 +125,7 @@ verify_aws() {
   local vpc_id
   vpc_id="$(aws ec2 describe-vpcs \
     --region "$AWS_REGION" \
-    --filters "Name=tag:Name,Values=DatabaseVpc" \
+    --filters "Name=tag:Name,Values=DatabaseVpc,AIOrgProdStack/DatabaseVpc" \
     --query 'Vpcs[0].VpcId' \
     --output text)"
   if [[ -z "$vpc_id" || "$vpc_id" == "None" ]]; then
