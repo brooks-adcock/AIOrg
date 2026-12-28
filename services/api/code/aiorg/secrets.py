@@ -13,6 +13,7 @@ from psycopg.errors import UniqueViolation
 
 from aiorg.auth import app_env
 from aiorg import db as dbmod
+from aiorg.security_audit import emit_security_audit
 from aiorg.uuid7 import uuid7
 
 SUPPORTED_CONNECTOR_TYPES = frozenset(
@@ -374,6 +375,7 @@ def create_secret(
     secret_value: str,
     metadata: dict[str, Any] | None = None,
     vault: SecretVault | None = None,
+    actor_id: str | None = None,
 ) -> dict[str, Any]:
     _validate_connector_type(connector_type)
     compute_masked_hint(secret_value)
@@ -411,6 +413,18 @@ def create_secret(
     row = _fetch_connection(conn, tenant_id=tenant_id, connection_id=connection_id)
     if not row:
         raise RuntimeError("connector connection insert failed")
+    emit_security_audit(
+        "secrets.created",
+        tenant_id=tenant_id,
+        actor_id=actor_id,
+        outcome="success",
+        detail={
+            "connection_id": str(connection_id),
+            "name": name,
+            "connector_type": connector_type,
+            "rotated": False,
+        },
+    )
     return _full_secret_row(row, [])
 
 
@@ -423,6 +437,7 @@ def update_secret(
     secret_value: str | None = None,
     metadata: dict[str, Any] | None = None,
     vault: SecretVault | None = None,
+    actor_id: str | None = None,
 ) -> dict[str, Any]:
     row = _fetch_connection(conn, tenant_id=tenant_id, connection_id=connection_id)
     if not row:
@@ -468,6 +483,18 @@ def update_secret(
     updated = _fetch_connection(conn, tenant_id=tenant_id, connection_id=connection_id)
     if not updated:
         raise SecretNotFoundError(f"secret not found: {connection_id}")
+    emit_security_audit(
+        "secrets.updated",
+        tenant_id=tenant_id,
+        actor_id=actor_id,
+        outcome="success",
+        detail={
+            "connection_id": str(connection_id),
+            "name": updated["name"],
+            "connector_type": updated["connector_type"],
+            "rotated": secret_value is not None,
+        },
+    )
     used_by_map = _agents_by_connection(conn, tenant_id=tenant_id)
     return _full_secret_row(updated, used_by_map.get(connection_id, []))
 
@@ -478,10 +505,13 @@ def delete_secret(
     tenant_id: UUID,
     connection_id: UUID,
     vault: SecretVault | None = None,
+    actor_id: str | None = None,
 ) -> dict[str, Any]:
     row = _fetch_connection(conn, tenant_id=tenant_id, connection_id=connection_id)
     if not row:
         raise SecretNotFoundError(f"secret not found: {connection_id}")
+    secret_name = row["name"]
+    connector_type = row["connector_type"]
 
     with conn.cursor() as cur:
         cur.execute(
@@ -512,4 +542,16 @@ def delete_secret(
         store = vault or get_secret_vault()
         store.delete_secret(conn, tenant_id=tenant_id, secret_ref=secret_ref)
 
+    emit_security_audit(
+        "secrets.deleted",
+        tenant_id=tenant_id,
+        actor_id=actor_id,
+        outcome="success",
+        detail={
+            "connection_id": str(connection_id),
+            "name": secret_name,
+            "connector_type": connector_type,
+            "rotated": False,
+        },
+    )
     return {"ok": True, "deleted_id": str(connection_id)}

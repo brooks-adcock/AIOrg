@@ -513,9 +513,17 @@ def usage_summary(
 
 
 @router.post("/v1/seed/dogfood")
-def seed(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+def seed(
+    body: dict[str, Any] | None = Body(default=None),
+    x_tenant_slug: str | None = Header(default=None, alias="X-Tenant-Slug"),
+) -> dict[str, Any]:
     if app_env() in {"prod", "production"}:
         raise HTTPException(status_code=403, detail="seed disabled in production")
+    if x_tenant_slug is not None and x_tenant_slug.strip() != "dogfood":
+        raise HTTPException(
+            status_code=403,
+            detail="dogfood seed is only allowed for the dogfood tenant",
+        )
     return seed_dogfood(reset=bool((body or {}).get("reset", False)))
 
 

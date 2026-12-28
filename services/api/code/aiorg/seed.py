@@ -499,11 +499,14 @@ def _ensure_sdr_agent(
         return agent_id, version_id
 
 
-def _ensure_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
+def _ensure_surface(
+    conn, *, tenant_id: UUID, agent_id: UUID, public_key: str | None = None
+) -> UUID:
+    key = public_key or EMBED_PUBLIC_KEY
     with conn.cursor() as cur:
         cur.execute(
             "select id from agent_surfaces where public_key = %s",
-            (EMBED_PUBLIC_KEY,),
+            (key,),
         )
         row = cur.fetchone()
         if row:
@@ -520,7 +523,7 @@ def _ensure_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> UUID:
                 surface_id,
                 tenant_id,
                 agent_id,
-                EMBED_PUBLIC_KEY,
+                key,
                 [
                     "http://localhost:3001",
                     "http://127.0.0.1:3001",
@@ -3707,11 +3710,14 @@ def _ensure_connector_connections(conn, tenant_id: UUID) -> dict[str, UUID]:
     return out
 
 
-def _ensure_in_app_support_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> None:
+def _ensure_in_app_support_surface(
+    conn, *, tenant_id: UUID, agent_id: UUID, public_key: str | None = None
+) -> None:
+    key = public_key or IN_APP_EMBED_PUBLIC_KEY
     with conn.cursor() as cur:
         cur.execute(
             "select id from agent_surfaces where public_key = %s",
-            (IN_APP_EMBED_PUBLIC_KEY,),
+            (key,),
         )
         if cur.fetchone():
             return
@@ -3725,7 +3731,7 @@ def _ensure_in_app_support_surface(conn, *, tenant_id: UUID, agent_id: UUID) -> 
                 uuid7(),
                 tenant_id,
                 agent_id,
-                IN_APP_EMBED_PUBLIC_KEY,
+                key,
                 [
                     "http://localhost:3001",
                     "http://127.0.0.1:3001",
@@ -3901,6 +3907,25 @@ def _ensure_flags_seed(
                 "engineering-manager-cursor",
             ),
         )
+
+
+def seed_tenant_starter_graph(
+    conn,
+    *,
+    tenant_id: UUID,
+    tenant_slug: str,
+    blueprint_slug: str = "b2b_saas_default",
+    initial_admin_user_id: str | None = None,
+) -> dict[str, Any]:
+    from aiorg.blueprints import materialize_starter_graph
+
+    return materialize_starter_graph(
+        conn,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        blueprint_slug=blueprint_slug,
+        initial_admin_user_id=initial_admin_user_id,
+    )
 
 
 if __name__ == "__main__":

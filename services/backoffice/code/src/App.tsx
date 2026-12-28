@@ -1,4 +1,5 @@
-import { useQuery } from '@tanstack/react-query'
+import { useAuth0, Auth0Provider } from '@auth0/auth0-react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
   Building2,
@@ -7,12 +8,13 @@ import {
   Loader2,
   Users,
 } from 'lucide-react'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { Button, Card } from './components/ui/primitives'
 import {
   apiFetch,
   defaultStaffEmail,
+  setBackofficeTokenGetter,
   type MeResponse,
   type StatusBanner,
   type TabId,
@@ -23,6 +25,17 @@ import { OverviewTab } from './tabs/overview-tab'
 import { RatesTab } from './tabs/rates-tab'
 import { TenantsTab } from './tabs/tenants-tab'
 
+const backofficeAuthMode = (import.meta.env.VITE_BACKOFFICE_AUTH_MODE || 'dev_bypass') as
+  | 'dev_bypass'
+  | 'auth0'
+
+const STAFF_EMAIL_OPTIONS = [
+  { value: 'brooks@ceptionlabs.ai', label: 'Admin Staff' },
+  { value: 'ops@ceptionlabs.ai', label: 'Ops Staff' },
+] as const
+const STAFF_STORAGE_KEY = 'aiorg.backoffice_staff'
+const SIGNED_OUT_STORAGE_KEY = 'aiorg.backoffice_signed_out'
+
 const NAV_ITEMS: { id: TabId; label: string; icon: typeof DollarSign }[] = [
   { id: 'overview', label: 'Platform P&L', icon: DollarSign },
   { id: 'rates', label: 'Rates & Margins', icon: Building2 },
@@ -31,12 +44,142 @@ const NAV_ITEMS: { id: TabId; label: string; icon: typeof DollarSign }[] = [
 ]
 
 export default function App() {
+  const auth0Domain = import.meta.env.VITE_BACKOFFICE_AUTH0_DOMAIN
+  const auth0ClientId = import.meta.env.VITE_BACKOFFICE_AUTH0_CLIENT_ID
+
+  if (backofficeAuthMode === 'auth0' && auth0Domain && auth0ClientId) {
+    return (
+      <Auth0Provider
+        domain={auth0Domain}
+        clientId={auth0ClientId}
+        authorizationParams={{
+          redirect_uri: window.location.origin,
+          audience: import.meta.env.VITE_BACKOFFICE_AUTH0_AUDIENCE || 'aiorg-backoffice',
+        }}
+      >
+        <Auth0BackofficeGate />
+      </Auth0Provider>
+    )
+  }
+
+  return <DevBypassApp />
+}
+
+function Auth0BackofficeGate() {
+  const { isLoading, isAuthenticated, user, getAccessTokenSilently, loginWithRedirect, logout } =
+    useAuth0()
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setBackofficeTokenGetter(null)
+      return
+    }
+    setBackofficeTokenGetter(async () => (await getAccessTokenSilently()) || '')
+    return () => setBackofficeTokenGetter(null)
+  }, [isAuthenticated, getAccessTokenSilently])
+
+  if (isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background text-foreground">
+        <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Loading Auth0 session…
+        </span>
+      </div>
+    )
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background px-4">
+        <Card className="w-full max-w-sm p-6">
+          <h1 className="text-sm font-semibold text-foreground">Ception Labs Backoffice</h1>
+          <p className="mt-1 text-xs text-muted-foreground">Sign in with your staff Auth0 account.</p>
+          <Button type="button" className="mt-4 w-full" onClick={() => void loginWithRedirect()}>
+            Sign in with Auth0
+          </Button>
+        </Card>
+      </div>
+    )
+  }
+
+  return (
+    <BackofficeShell
+      staffEmail={user?.email || defaultStaffEmail}
+      isAuth0
+      onSignOut={() => logout({ logoutParams: { returnTo: window.location.origin } })}
+    />
+  )
+}
+
+function DevBypassApp() {
+  const [staffEmail, setStaffEmail] = useState(
+    () => localStorage.getItem(STAFF_STORAGE_KEY) || defaultStaffEmail,
+  )
+  const [signedOut, setSignedOut] = useState(
+    () => localStorage.getItem(SIGNED_OUT_STORAGE_KEY) === 'true',
+  )
+
+  const signInAs = (email: string) => {
+    localStorage.setItem(STAFF_STORAGE_KEY, email)
+    localStorage.setItem(SIGNED_OUT_STORAGE_KEY, 'false')
+    setStaffEmail(email)
+    setSignedOut(false)
+  }
+
+  if (signedOut) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background px-4">
+        <Card className="w-full max-w-sm p-6" data-testid="backoffice-local-signin-card">
+          <h1 className="text-sm font-semibold text-foreground">Ception Labs Backoffice</h1>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Local dev bypass — choose a staff identity.
+          </p>
+          <div className="mt-4 flex flex-col gap-2">
+            {STAFF_EMAIL_OPTIONS.map((opt) => (
+              <Button
+                key={opt.value}
+                type="button"
+                variant="secondary"
+                onClick={() => signInAs(opt.value)}
+              >
+                {opt.label}
+              </Button>
+            ))}
+          </div>
+        </Card>
+      </div>
+    )
+  }
+
+  return (
+    <BackofficeShell
+      staffEmail={staffEmail}
+      onStaffEmailChange={setStaffEmail}
+      onSignOut={() => {
+        localStorage.setItem(SIGNED_OUT_STORAGE_KEY, 'true')
+        setSignedOut(true)
+      }}
+    />
+  )
+}
+
+function BackofficeShell({
+  staffEmail,
+  isAuth0 = false,
+  onStaffEmailChange,
+  onSignOut,
+}: {
+  staffEmail: string
+  isAuth0?: boolean
+  onStaffEmailChange?: (email: string) => void
+  onSignOut?: () => void
+}) {
+  const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<TabId>('overview')
   const [days, setDays] = useState<number>(30)
   const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null)
   const [banner, setBanner] = useState<StatusBanner>(null)
-
-  const staffEmail = defaultStaffEmail
 
   const meQuery = useQuery({
     queryKey: ['backoffice', 'me', staffEmail],
@@ -52,6 +195,12 @@ export default function App() {
     setSelectedTenantId(tenantId)
     setActiveTab('tenants')
   }, [])
+
+  const handleStaffSwitch = (email: string) => {
+    localStorage.setItem(STAFF_STORAGE_KEY, email)
+    onStaffEmailChange?.(email)
+    void queryClient.invalidateQueries({ queryKey: ['backoffice'] })
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
@@ -69,23 +218,82 @@ export default function App() {
             </div>
           </div>
 
-          <div className="text-right text-xs">
-            {meQuery.data ? (
-              <>
-                <div className="font-medium text-foreground">{meQuery.data.display_name}</div>
-                <div className="text-muted-foreground">
-                  {meQuery.data.email} · {meQuery.data.role}
+          {isAuth0 ? (
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              {meQuery.data ? (
+                <div className="text-right">
+                  <div className="font-medium text-foreground">{meQuery.data.display_name}</div>
+                  <div className="text-muted-foreground">
+                    {meQuery.data.email} · {meQuery.data.role}
+                  </div>
                 </div>
-              </>
-            ) : meQuery.isLoading ? (
-              <span className="inline-flex items-center gap-1 text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Verifying staff session…
-              </span>
-            ) : (
-              <span className="text-destructive">Unauthorized staff session</span>
-            )}
-          </div>
+              ) : meQuery.isLoading ? (
+                <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Verifying staff session…
+                </span>
+              ) : (
+                <span className="text-destructive">Unauthorized staff session</span>
+              )}
+              {onSignOut ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="backoffice-sign-out-btn"
+                  onClick={onSignOut}
+                >
+                  Sign Out
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <div
+              className="flex flex-wrap items-center gap-3 text-xs"
+              data-testid="backoffice-staff-switcher"
+            >
+              <label className="flex items-center gap-2 text-muted-foreground">
+                <span className="font-medium text-foreground">Staff</span>
+                <select
+                  className="rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
+                  value={staffEmail}
+                  onChange={(e) => handleStaffSwitch(e.target.value)}
+                >
+                  {STAFF_EMAIL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {meQuery.data ? (
+                <div className="text-right">
+                  <div className="font-medium text-foreground">{meQuery.data.display_name}</div>
+                  <div className="text-muted-foreground">
+                    {meQuery.data.email} · {meQuery.data.role}
+                  </div>
+                </div>
+              ) : meQuery.isLoading ? (
+                <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Verifying…
+                </span>
+              ) : (
+                <span className="text-destructive">Unauthorized</span>
+              )}
+              {onSignOut ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="backoffice-sign-out-btn"
+                  onClick={onSignOut}
+                >
+                  Sign Out
+                </Button>
+              ) : null}
+            </div>
+          )}
         </div>
       </header>
 

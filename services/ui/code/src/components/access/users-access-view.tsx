@@ -90,6 +90,7 @@ export type RbacGroup = {
   slug: string
   name: string
   description: string | null
+  idp_group_name?: string | null
   is_tenant_admin: boolean
   can_manage_secrets: boolean
   member_user_ids: string[]
@@ -101,6 +102,7 @@ type ApiRbacGroup = {
   slug: string
   name: string
   description: string | null
+  idp_group_name?: string | null
   is_tenant_admin: boolean
   can_manage_secrets: boolean
   members: string[]
@@ -110,10 +112,57 @@ type ApiRbacGroup = {
 type GroupDraft = {
   name: string
   description: string
+  idp_group_name: string
   is_tenant_admin: boolean
   can_manage_secrets: boolean
   member_user_ids: string[]
   swimlane_permissions: Record<Department, PermissionLevel>
+}
+
+type RbacUserRow = {
+  user_id: string
+  email?: string | null
+  display_name?: string | null
+  status?: string
+  last_seen_at?: string | null
+  groups: Array<{ id: string; slug: string; name: string; is_tenant_admin?: boolean }>
+}
+
+type RbacInvitation = {
+  id: string
+  email: string
+  group_ids: string[]
+  group_names?: string[]
+  group_slugs?: string[]
+  status: string
+  invite_url?: string | null
+  expires_at?: string | null
+  created_at?: string | null
+}
+
+type SsoStrategy = 'oidc' | 'samlp' | 'waad' | 'google-apps' | 'okta'
+
+type SsoConnection = {
+  id: string
+  auth0_connection_id: string
+  name: string
+  display_name: string
+  strategy: SsoStrategy
+  domains: string[]
+  show_as_button: boolean
+  assign_membership_on_login: boolean
+  status: 'pending_setup' | 'active' | 'disabled' | string
+  ticket_url?: string | null
+  ticket_expires_at?: string | null
+  created_at?: string | null
+}
+
+const SSO_STRATEGY_LABEL: Record<SsoStrategy, string> = {
+  oidc: 'OIDC',
+  samlp: 'SAML',
+  okta: 'Okta',
+  waad: 'Microsoft Entra ID',
+  'google-apps': 'Google Workspace',
 }
 
 type AccessPoliciesResponse = {
@@ -192,6 +241,7 @@ function mapGroup(row: ApiRbacGroup): RbacGroup {
     slug: row.slug,
     name: row.name,
     description: row.description,
+    idp_group_name: row.idp_group_name ?? null,
     is_tenant_admin: row.is_tenant_admin,
     can_manage_secrets: row.can_manage_secrets,
     member_user_ids: row.members ?? [],
@@ -217,6 +267,7 @@ function draftFromGroup(group: RbacGroup): GroupDraft {
   return {
     name: group.name,
     description: group.description ?? '',
+    idp_group_name: group.idp_group_name ?? '',
     is_tenant_admin: group.is_tenant_admin,
     can_manage_secrets: group.can_manage_secrets,
     member_user_ids: [...group.member_user_ids],
@@ -277,6 +328,27 @@ async function fetchRbacGroups(): Promise<RbacGroup[]> {
   if (!res.ok) throw new Error(await parseApiError(res))
   const data = (await res.json()) as { groups: ApiRbacGroup[] }
   return (data.groups ?? []).map(mapGroup)
+}
+
+async function fetchRbacUsers(): Promise<RbacUserRow[]> {
+  const res = await fetch(`${apiBase}/v1/rbac/users`)
+  if (!res.ok) throw new Error(await parseApiError(res))
+  const data = (await res.json()) as { users: RbacUserRow[] }
+  return data.users ?? []
+}
+
+async function fetchRbacInvitations(): Promise<RbacInvitation[]> {
+  const res = await fetch(`${apiBase}/v1/rbac/invitations`)
+  if (!res.ok) throw new Error(await parseApiError(res))
+  const data = (await res.json()) as { invitations: RbacInvitation[] }
+  return data.invitations ?? []
+}
+
+async function fetchSsoConnections(): Promise<SsoConnection[]> {
+  const res = await fetch(`${apiBase}/v1/rbac/sso-connections`)
+  if (!res.ok) throw new Error(await parseApiError(res))
+  const data = (await res.json()) as { connections: SsoConnection[] }
+  return data.connections ?? []
 }
 
 async function fetchAccessPolicies(): Promise<AccessPoliciesResponse> {
@@ -394,6 +466,13 @@ export function UsersAccessView() {
               />
 
               {me?.is_admin ? (
+                <>
+                  <TeamMembersCard groups={groups} />
+                  <EnterpriseSsoCard />
+                </>
+              ) : null}
+
+              {me?.is_admin ? (
                 <div className="space-y-3">
                   <div>
                     <h2 className="text-base font-semibold">RBAC groups</h2>
@@ -409,7 +488,7 @@ export function UsersAccessView() {
                     <div className="space-y-4">
                       {groups.map((group) => (
                         <GroupCard
-                          key={`${group.id}:${group.name}:${group.member_user_ids.join(',')}:${JSON.stringify(group.swimlane_permissions)}`}
+                          key={`${group.id}:${group.name}:${group.idp_group_name ?? ''}:${group.member_user_ids.join(',')}:${JSON.stringify(group.swimlane_permissions)}`}
                           group={group}
                           onSaved={refreshGroups}
                           onDeleted={refreshGroups}
@@ -1382,6 +1461,708 @@ function MembershipBadges({
   )
 }
 
+function InvitationStatusBadge({ status }: { status: string }) {
+  const variant =
+    status === 'pending' ? 'secondary' : status === 'accepted' ? 'outline' : 'outline'
+  return <Badge variant={variant}>{status}</Badge>
+}
+
+function SsoStatusBadge({ status, connectionId }: { status: string; connectionId: string }) {
+  const variant =
+    status === 'active' ? 'secondary' : status === 'pending_setup' ? 'outline' : 'outline'
+  return (
+    <Badge variant={variant} data-testid={`sso-status-${connectionId}`}>
+      {status}
+    </Badge>
+  )
+}
+
+function TeamMembersCard({ groups }: { groups: RbacGroup[] }) {
+  const queryClient = useQueryClient()
+  const [inviteOpen, setInviteOpen] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [removeBusy, setRemoveBusy] = useState<string | null>(null)
+  const [revokeBusy, setRevokeBusy] = useState<string | null>(null)
+
+  const usersQuery = useQuery({
+    queryKey: ['rbac', 'users'],
+    queryFn: fetchRbacUsers,
+  })
+  const invitationsQuery = useQuery({
+    queryKey: ['rbac', 'invitations'],
+    queryFn: fetchRbacInvitations,
+  })
+
+  const users = usersQuery.data ?? []
+  const invitations = invitationsQuery.data ?? []
+
+  async function invalidateTeamQueries() {
+    await queryClient.invalidateQueries({ queryKey: ['rbac', 'users'] })
+    await queryClient.invalidateQueries({ queryKey: ['rbac', 'groups'] })
+    await queryClient.invalidateQueries({ queryKey: ['rbac', 'me'] })
+  }
+
+  async function removeUser(userId: string) {
+    setRemoveBusy(userId)
+    setActionError(null)
+    try {
+      const res = await fetch(`${apiBase}/v1/rbac/users/${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+      })
+      if (!res.ok) throw new Error(await parseApiError(res))
+      await invalidateTeamQueries()
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRemoveBusy(null)
+    }
+  }
+
+  async function revokeInvitation(invitationId: string) {
+    setRevokeBusy(invitationId)
+    setActionError(null)
+    try {
+      const res = await fetch(`${apiBase}/v1/rbac/invitations/${invitationId}`, {
+        method: 'DELETE',
+      })
+      if (!res.ok) throw new Error(await parseApiError(res))
+      await queryClient.invalidateQueries({ queryKey: ['rbac', 'invitations'] })
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRevokeBusy(null)
+    }
+  }
+
+  return (
+    <>
+      <Card data-testid="team-members-card">
+        <CardHeader className="border-b">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <CardTitle className="text-base">Team members &amp; invitations</CardTitle>
+              <CardDescription>
+                Invite teammates, manage pending invitations, and remove users from the tenant.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="invite-member-button"
+              onClick={() => setInviteOpen(true)}
+            >
+              <PlusIcon className="size-4" />
+              Invite Member
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-6 p-6">
+          {usersQuery.error ? (
+            <p className="text-sm text-destructive">{queryErrorMessage(usersQuery.error)}</p>
+          ) : null}
+          {invitationsQuery.error ? (
+            <p className="text-sm text-destructive">{queryErrorMessage(invitationsQuery.error)}</p>
+          ) : null}
+          {actionError ? (
+            <p className="text-sm text-destructive" data-testid="team-members-error">
+              {actionError}
+            </p>
+          ) : null}
+
+          <div className="space-y-3">
+            <h3 className="text-sm font-medium">Active members</h3>
+            {usersQuery.isLoading ? (
+              <p className="text-sm text-muted-foreground">Loading members…</p>
+            ) : users.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No members in this tenant.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className={tableHeadClass}>
+                      <th className="py-2 pr-3 font-medium">Email / Display Name</th>
+                      <th className="py-2 pr-3 font-medium">User ID</th>
+                      <th className="py-2 pr-3 font-medium">Groups</th>
+                      <th className="py-2 pr-3 font-medium">Status</th>
+                      <th className="py-2 font-medium" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {users.map((u) => (
+                      <tr key={u.user_id}>
+                        <td className={cn(tableCellClass, 'pr-3')}>
+                          <div>
+                            {u.email ?? '—'}
+                            {u.display_name ? (
+                              <span className="block text-xs text-muted-foreground">
+                                {u.display_name}
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className={cn(tableCellClass, 'pr-3 font-mono text-xs')}>{u.user_id}</td>
+                        <td className={cn(tableCellClass, 'pr-3')}>
+                          <div className="flex flex-wrap gap-1">
+                            {u.groups.map((g) => (
+                              <Badge key={g.id} variant="outline">
+                                {g.name}
+                              </Badge>
+                            ))}
+                          </div>
+                        </td>
+                        <td className={cn(tableCellClass, 'pr-3')}>
+                          {u.status ? <Badge variant="outline">{u.status}</Badge> : '—'}
+                        </td>
+                        <td className={tableCellClass}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`remove-user-${u.user_id}`}
+                            disabled={removeBusy === u.user_id}
+                            onClick={() => removeUser(u.user_id)}
+                          >
+                            {removeBusy === u.user_id ? 'Removing…' : 'Remove'}
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <Separator />
+
+          <div className="space-y-3">
+            <h3 className="text-sm font-medium">Invitations</h3>
+            {invitationsQuery.isLoading ? (
+              <p className="text-sm text-muted-foreground">Loading invitations…</p>
+            ) : invitations.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No invitations.</p>
+            ) : (
+              <div className="space-y-3">
+                {invitations.map((inv) => {
+                  const targetGroups = inv.group_names ?? inv.group_slugs ?? inv.group_ids
+                  return (
+                    <div
+                      key={inv.id}
+                      data-testid={`invitation-row-${inv.email}`}
+                      className="flex flex-col gap-3 rounded-lg border border-border p-4 sm:flex-row sm:items-start sm:justify-between"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium">{inv.email}</span>
+                          <InvitationStatusBadge status={inv.status} />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs text-muted-foreground">Target groups:</span>
+                          {targetGroups.map((label) => (
+                            <Badge key={label} variant="outline">
+                              {label}
+                            </Badge>
+                          ))}
+                        </div>
+                        {inv.invite_url ? (
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                            <span
+                              className="break-all font-mono text-xs text-muted-foreground"
+                              data-testid={`invite-url-${inv.id}`}
+                            >
+                              {inv.invite_url}
+                            </span>
+                            <CopyTextButton text={inv.invite_url} label="Copy Invite URL" />
+                          </div>
+                        ) : null}
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid={`revoke-invitation-${inv.id}`}
+                        disabled={inv.status !== 'pending' || revokeBusy === inv.id}
+                        onClick={() => revokeInvitation(inv.id)}
+                      >
+                        {revokeBusy === inv.id ? 'Revoking…' : 'Revoke'}
+                      </Button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <InviteMemberDialog
+        open={inviteOpen}
+        onOpenChange={setInviteOpen}
+        groups={groups}
+      />
+    </>
+  )
+}
+
+function InviteMemberDialog({
+  open,
+  onOpenChange,
+  groups,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  groups: RbacGroup[]
+}) {
+  const queryClient = useQueryClient()
+  const [email, setEmail] = useState('')
+  const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([])
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  function reset() {
+    setEmail('')
+    setSelectedGroupIds([])
+    setError(null)
+  }
+
+  function toggleGroup(groupId: string, checked: boolean) {
+    setSelectedGroupIds((prev) =>
+      checked ? [...prev, groupId] : prev.filter((id) => id !== groupId),
+    )
+  }
+
+  async function submit() {
+    if (!email.trim()) {
+      setError('Email is required.')
+      return
+    }
+    setSubmitting(true)
+    setError(null)
+    try {
+      const res = await fetch(`${apiBase}/v1/rbac/invitations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: email.trim(),
+          group_ids: selectedGroupIds,
+        }),
+      })
+      if (!res.ok) throw new Error(await parseApiError(res))
+      await queryClient.invalidateQueries({ queryKey: ['rbac', 'invitations'] })
+      onOpenChange(false)
+      reset()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next)
+        if (!next) reset()
+      }}
+    >
+      <DialogContent className="max-h-screen overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Invite member</DialogTitle>
+          <DialogDescription>
+            Send an Auth0 Organization invitation and assign initial RBAC groups.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          <div className="space-y-2">
+            <Label htmlFor="invite-email">Email</Label>
+            <Input
+              id="invite-email"
+              data-testid="invite-email-input"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="teammate@company.com"
+            />
+          </div>
+          <div className="space-y-2">
+            <p className="text-sm font-medium">Groups</p>
+            {groups.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No groups available.</p>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {groups.map((g) => (
+                  <label
+                    key={g.id}
+                    className="flex cursor-pointer items-center gap-2 text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      className="size-4 rounded border border-input"
+                      data-testid={`invite-group-${g.slug}`}
+                      checked={selectedGroupIds.includes(g.id)}
+                      onChange={(e) => toggleGroup(g.id, e.target.checked)}
+                    />
+                    {g.name}
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            data-testid="submit-invite-button"
+            disabled={submitting || !email.trim()}
+            onClick={submit}
+          >
+            {submitting ? 'Sending…' : 'Send invitation'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function EnterpriseSsoCard() {
+  const queryClient = useQueryClient()
+  const [addOpen, setAddOpen] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [toggleBusy, setToggleBusy] = useState<string | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState<string | null>(null)
+
+  const connectionsQuery = useQuery({
+    queryKey: ['rbac', 'sso-connections'],
+    queryFn: fetchSsoConnections,
+  })
+  const connections = connectionsQuery.data ?? []
+
+  async function toggleConnection(conn: SsoConnection) {
+    setToggleBusy(conn.id)
+    setActionError(null)
+    try {
+      const res = await fetch(`${apiBase}/v1/rbac/sso-connections/${conn.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: conn.status === 'active' ? 'disabled' : 'active',
+        }),
+      })
+      if (!res.ok) throw new Error(await parseApiError(res))
+      await queryClient.invalidateQueries({ queryKey: ['rbac', 'sso-connections'] })
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setToggleBusy(null)
+    }
+  }
+
+  async function deleteConnection(connectionId: string) {
+    setDeleteBusy(connectionId)
+    setActionError(null)
+    try {
+      const res = await fetch(`${apiBase}/v1/rbac/sso-connections/${connectionId}`, {
+        method: 'DELETE',
+      })
+      if (!res.ok) throw new Error(await parseApiError(res))
+      await queryClient.invalidateQueries({ queryKey: ['rbac', 'sso-connections'] })
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setDeleteBusy(null)
+    }
+  }
+
+  return (
+    <>
+      <Card data-testid="enterprise-sso-card">
+        <CardHeader className="border-b">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <CardTitle className="text-base">Enterprise SSO connections</CardTitle>
+              <CardDescription>
+                Configure Auth0 Enterprise connections and self-service setup links for your IdP.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="add-sso-connection-button"
+              onClick={() => setAddOpen(true)}
+            >
+              <PlusIcon className="size-4" />
+              Add SSO Connection
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 p-6">
+          {connectionsQuery.error ? (
+            <p className="text-sm text-destructive">{queryErrorMessage(connectionsQuery.error)}</p>
+          ) : null}
+          {actionError ? <p className="text-sm text-destructive">{actionError}</p> : null}
+          {connectionsQuery.isLoading ? (
+            <p className="text-sm text-muted-foreground">Loading connections…</p>
+          ) : connections.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No SSO connections yet.</p>
+          ) : (
+            <div className="space-y-3">
+              {connections.map((conn) => {
+                const strategyLabel =
+                  SSO_STRATEGY_LABEL[conn.strategy as SsoStrategy] ?? conn.strategy
+                const isActive = conn.status === 'active'
+                return (
+                  <div
+                    key={conn.id}
+                    className="space-y-3 rounded-lg border border-border p-4"
+                  >
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium">{conn.display_name}</span>
+                          <Badge variant="outline">{strategyLabel}</Badge>
+                          <SsoStatusBadge status={conn.status} connectionId={conn.id} />
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {conn.domains.map((domain) => (
+                            <Badge key={domain} variant="secondary">
+                              {domain}
+                            </Badge>
+                          ))}
+                        </div>
+                        {conn.ticket_url ? (
+                          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                            <span
+                              className="break-all font-mono text-xs text-muted-foreground"
+                              data-testid={`sso-ticket-url-${conn.id}`}
+                            >
+                              {conn.ticket_url}
+                            </span>
+                            <CopyTextButton text={conn.ticket_url} label="Copy Setup Link" />
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-testid={`toggle-sso-${conn.id}`}
+                          disabled={toggleBusy === conn.id}
+                          onClick={() => toggleConnection(conn)}
+                        >
+                          {toggleBusy === conn.id
+                            ? 'Updating…'
+                            : isActive
+                              ? 'Disable'
+                              : 'Enable'}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={deleteBusy === conn.id}
+                          data-testid={`delete-sso-${conn.id}`}
+                          onClick={() => deleteConnection(conn.id)}
+                        >
+                          {deleteBusy === conn.id ? 'Deleting…' : 'Delete'}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <AddSsoConnectionDialog open={addOpen} onOpenChange={setAddOpen} />
+    </>
+  )
+}
+
+function AddSsoConnectionDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const queryClient = useQueryClient()
+  const [displayName, setDisplayName] = useState('')
+  const [name, setName] = useState('')
+  const [nameTouched, setNameTouched] = useState(false)
+  const [strategy, setStrategy] = useState<SsoStrategy>('samlp')
+  const [domains, setDomains] = useState('')
+  const [showAsButton, setShowAsButton] = useState(true)
+  const [assignMembershipOnLogin, setAssignMembershipOnLogin] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  function reset() {
+    setDisplayName('')
+    setName('')
+    setNameTouched(false)
+    setStrategy('samlp')
+    setDomains('')
+    setShowAsButton(true)
+    setAssignMembershipOnLogin(true)
+    setError(null)
+  }
+
+  function onDisplayNameChange(value: string) {
+    setDisplayName(value)
+    if (!nameTouched) setName(slugify(value))
+  }
+
+  async function submit() {
+    if (!displayName.trim()) {
+      setError('Display name is required.')
+      return
+    }
+    const finalName = (nameTouched ? name : slugify(displayName)).trim()
+    if (!finalName) {
+      setError('Connection name is required.')
+      return
+    }
+    setSubmitting(true)
+    setError(null)
+    try {
+      const res = await fetch(`${apiBase}/v1/rbac/sso-connections`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          display_name: displayName.trim(),
+          name: finalName,
+          strategy,
+          domains: domains
+            .split(',')
+            .map((d) => d.trim())
+            .filter(Boolean),
+          show_as_button: showAsButton,
+          assign_membership_on_login: assignMembershipOnLogin,
+        }),
+      })
+      if (!res.ok) throw new Error(await parseApiError(res))
+      await queryClient.invalidateQueries({ queryKey: ['rbac', 'sso-connections'] })
+      onOpenChange(false)
+      reset()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next)
+        if (!next) reset()
+      }}
+    >
+      <DialogContent className="max-h-screen overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Add SSO connection</DialogTitle>
+          <DialogDescription>
+            Create an Auth0 Enterprise connection with a self-service setup ticket for your IdP
+            administrator.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          <div className="space-y-2">
+            <Label htmlFor="sso-display-name">Display name</Label>
+            <Input
+              id="sso-display-name"
+              data-testid="sso-display-name-input"
+              value={displayName}
+              onChange={(e) => onDisplayNameChange(e.target.value)}
+              placeholder="Acme Okta SAML"
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="sso-name">Connection name</Label>
+            <Input
+              id="sso-name"
+              data-testid="sso-name-input"
+              value={name}
+              onChange={(e) => {
+                setNameTouched(true)
+                setName(e.target.value)
+              }}
+              className="font-mono text-xs"
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="sso-strategy">Strategy</Label>
+            <select
+              id="sso-strategy"
+              data-testid="sso-strategy-select"
+              className={selectClassName}
+              value={strategy}
+              onChange={(e) => setStrategy(e.target.value as SsoStrategy)}
+            >
+              <option value="samlp">SAML</option>
+              <option value="oidc">OIDC</option>
+              <option value="okta">Okta</option>
+              <option value="waad">Microsoft Entra ID</option>
+              <option value="google-apps">Google Workspace</option>
+            </select>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="sso-domains">Email domains</Label>
+            <Input
+              id="sso-domains"
+              data-testid="sso-domains-input"
+              value={domains}
+              onChange={(e) => setDomains(e.target.value)}
+              placeholder="acme.example, acme.io"
+            />
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="size-4 rounded border border-input"
+              checked={showAsButton}
+              onChange={(e) => setShowAsButton(e.target.checked)}
+            />
+            Show as login button on sign-in
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="size-4 rounded border border-input"
+              checked={assignMembershipOnLogin}
+              onChange={(e) => setAssignMembershipOnLogin(e.target.checked)}
+            />
+            Assign organization membership on login
+          </label>
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            data-testid="submit-sso-connection-button"
+            disabled={submitting || !displayName.trim()}
+            onClick={submit}
+          >
+            {submitting ? 'Creating…' : 'Add connection'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function GroupCard({
   group,
   onSaved,
@@ -1430,6 +2211,7 @@ function GroupCard({
         body: JSON.stringify({
           name: draft.name.trim(),
           description: draft.description.trim(),
+          idp_group_name: draft.idp_group_name.trim() || null,
           is_tenant_admin: draft.is_tenant_admin,
           can_manage_secrets: draft.can_manage_secrets || draft.is_tenant_admin,
           members: draft.member_user_ids,
@@ -1463,7 +2245,7 @@ function GroupCard({
   const isAdminsGroup = group.slug === 'admins'
 
   return (
-    <Card>
+    <Card data-testid={`rbac-group-card-${group.slug}`}>
       <CardHeader className="border-b">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -1509,6 +2291,17 @@ function GroupCard({
             value={draft.description}
             onChange={(e) => patchDraft({ description: e.target.value })}
             placeholder="Who this group is for"
+          />
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor={`group-idp-${group.id}`}>IdP Group Claim</Label>
+          <Input
+            id={`group-idp-${group.id}`}
+            data-testid={`group-idp-name-${group.slug}`}
+            value={draft.idp_group_name}
+            onChange={(e) => patchDraft({ idp_group_name: e.target.value })}
+            placeholder="e.g. okta-sales"
           />
         </div>
 
@@ -1711,6 +2504,7 @@ function NewGroupDialog({
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
   const [description, setDescription] = useState('')
+  const [idpGroupName, setIdpGroupName] = useState('')
   const [isTenantAdmin, setIsTenantAdmin] = useState(false)
   const [canManageSecrets, setCanManageSecrets] = useState(false)
   const [memberInput, setMemberInput] = useState('')
@@ -1726,6 +2520,7 @@ function NewGroupDialog({
     setSlug('')
     setSlugTouched(false)
     setDescription('')
+    setIdpGroupName('')
     setIsTenantAdmin(false)
     setCanManageSecrets(false)
     setMemberInput('')
@@ -1769,6 +2564,7 @@ function NewGroupDialog({
           name: name.trim(),
           slug: finalSlug,
           description: description.trim(),
+          idp_group_name: idpGroupName.trim() || null,
           is_tenant_admin: isTenantAdmin,
           can_manage_secrets: canManageSecrets || isTenantAdmin,
           members,
@@ -1831,6 +2627,16 @@ function NewGroupDialog({
               id="new-group-desc"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="new-group-idp">IdP Group Claim</Label>
+            <Input
+              id="new-group-idp"
+              data-testid="new-group-idp-name-input"
+              value={idpGroupName}
+              onChange={(e) => setIdpGroupName(e.target.value)}
+              placeholder="e.g. okta-sales"
             />
           </div>
           <div className="flex flex-col gap-3">

@@ -36,7 +36,7 @@
 - `services/docker-compose.dev.yml` (modify)
 **Test criteria:** `013_auth0_and_tenant_onboarding.sql` applies cleanly on Postgres startup; `\d tenant_users`, `\d tenant_invitations`, and `\d tenant_sso_connections` show `ROW LEVEL SECURITY` enabled and forced; `python3 -c "import jwt; from jwt import PyJWKClient"` succeeds inside the `api` container. Do not write test files in this step.
 **Depends on:** —
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 1B (Impl Delegee) — One-Time Auth0 Tenant Setup Script (`scripts/setup_auth0.py`), Management API Client (`aiorg/auth0_mgmt.py`) & Security Audit Logger (`aiorg/security_audit.py`)
 **What:**
@@ -66,7 +66,7 @@
 - `scripts/setup_auth0.py` (create)
 **Test criteria:** `python3 scripts/setup_auth0.py` exits non-zero with a clear actionable message when `AUTH0_MGMT_CLIENT_SECRET` is unset or `dl://...`; `auth0_mgmt` and `security_audit` import cleanly in `services/api`. Do not write test files in this step.
 **Depends on:** Step 1A
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 1C (Test Delegee) — Unit & Integration Tests for Schema, RLS, `setup_auth0.py`, `auth0_mgmt.py` & `security_audit.py`
 **What:**
@@ -81,7 +81,7 @@ Write spec-driven unit and database integration tests in `services/api/code/test
 - `services/api/code/tests/test_auth0_setup_and_mgmt.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_auth0_setup_and_mgmt.py` passes with zero regressions.
 **Depends on:** Step 1B
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -125,7 +125,7 @@ Write spec-driven unit and database integration tests in `services/api/code/test
 - `services/api/code/aiorg/access_tokens.py` (modify)
 **Test criteria:** `GET /v1/auth/config`, `GET /v1/auth/me`, and `GET /v1/auth/dev-personas` respond with `200 OK` in `dev_bypass` mode; existing `pytest services/api/code/tests/test_mcp_and_api_auth.py` and `test_secrets.py` pass without regressions. Do not write test files in this step.
 **Depends on:** Step 1C
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 2B (Test Delegee) — Spec-Driven Tests for `Auth0IdentityProvider`, Invitation Auto-Claiming, IdP Group Sync & Security Audit Events
 **What:**
@@ -143,7 +143,7 @@ Write spec-driven tests in `services/api/code/tests/test_auth0_jwt_and_audit.py`
 - `services/api/code/tests/test_auth0_jwt_and_audit.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_auth0_jwt_and_audit.py services/api/code/tests/test_mcp_and_api_auth.py` passes with zero regressions.
 **Depends on:** Step 2A
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -179,7 +179,7 @@ Write spec-driven tests in `services/api/code/tests/test_auth0_jwt_and_audit.py`
 - `services/api/code/handlers/backoffice.py` (modify)
 **Test criteria:** `POST /v1/backoffice/tenants`, `GET /v1/backoffice/signup-settings`, and `PATCH /v1/backoffice/signup-settings` work against local Postgres; a newly created tenant has `token_balance == initial_tokens`, 1 `seed_grant` ledger entry, 0 `usage_events`, empty collections, and only `agent-supervisor` enabled. Do not write test files in this step.
 **Depends on:** Step 2B
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 3B (Impl Delegee) — Customer `Users & Access` Directory, Invitations, Last-Admin Lockout Protection, Self-Service Enterprise SSO & Self-Serve Onboarding (`POST /v1/onboarding/tenant`)
 **What:**
@@ -215,7 +215,7 @@ Update `services/api/code/aiorg/nodes.py` and `services/api/code/handlers/nodes.
 - `services/api/code/handlers/auth.py` (modify)
 **Test criteria:** `/v1/rbac/users`, `/v1/rbac/invitations`, `/v1/rbac/sso-connections`, and `/v1/onboarding/tenant` respond as specified; existing `pytest services/api/code/tests/test_nodes.py` passes with zero regressions. Do not write test files in this step.
 **Depends on:** Step 3A
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 3C (Test Delegee) — Spec-Driven Tests for Blueprint Materializer, Backoffice EA Tenant Provisioning, Self-Signup Toggle, Invitations, Lockout Protection & Enterprise SSO
 **What:**
@@ -235,7 +235,7 @@ Write spec-driven tests in `services/api/code/tests/test_onboarding_and_rbac_dir
 - `services/api/code/tests/test_backoffice.py` (modify)
 **Test criteria:** `pytest services/api/code/tests/test_onboarding_and_rbac_directory.py services/api/code/tests/test_backoffice.py services/api/code/tests/test_seed.py services/api/code/tests/test_nodes.py` passes with zero regressions.
 **Depends on:** Step 3B
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -279,7 +279,7 @@ Write spec-driven tests in `services/api/code/tests/test_onboarding_and_rbac_dir
 - `services/ui/code/src/components/access/users-access-view.tsx` (modify)
 **Test criteria:** `npm --prefix services/ui/code run lint` and `npm --prefix services/ui/code run build` pass with zero errors. Do not write test files in this step.
 **Depends on:** Step 3C
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 4B (Impl Delegee) — Backoffice SPA (`services/backoffice`) Auth, Staff Dev Switcher, EA Tenant Creation & Signup Settings UI
 **What:**
@@ -302,7 +302,7 @@ Write spec-driven tests in `services/api/code/tests/test_onboarding_and_rbac_dir
 - `services/backoffice/code/src/tabs/tenants-tab.tsx` (modify)
 **Test criteria:** `npm --prefix services/backoffice/code run lint` and `npm --prefix services/backoffice/code run build` pass with zero errors. Do not write test files in this step.
 **Depends on:** Step 3C
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -333,7 +333,7 @@ Create `services/ui/code/e2e/auth-and-onboarding.spec.ts` verifying against the 
 - `services/ui/code/e2e/auth-and-onboarding.spec.ts` (create)
 **Test criteria:** `npx --prefix services/ui/code playwright test e2e/auth-and-onboarding.spec.ts e2e/billing.spec.ts` passes with zero regressions.
 **Depends on:** Step 4A, Step 4B
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 5B (Impl Delegee) — Synchronize `./docs/` (`prd.md`, `auth.md`, `api_contract.md`, `data_architecture.md`, `data_dictionary.md`, `devops_plan.md`, `decisions.md`)
 **What:**
@@ -355,4 +355,4 @@ Update durable project documentation in `./docs/` to reflect the shipped archite
 - `docs/decisions.md` (modify)
 **Test criteria:** All documentation files accurately match implemented routes, tables, env vars, and behaviors; `python3 ~/.claude/templates/validate_touch_list.py` exits `0`. Do not write test files in this step.
 **Depends on:** Step 5A
-**Status:** ⬜
+**Status:** ✅

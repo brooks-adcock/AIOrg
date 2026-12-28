@@ -14,6 +14,7 @@ Authoritative HTTP REST contract for `services/api` (FastAPI on `:8888` locally;
   - **`read_only` token guard:** Mutating verbs on `/v1/*` return `403` except `POST /mcp` (JSON-RPC write tools still blocked per-tool).
 - **Public / Unauthenticated Routes:**
   - `/healthz`, `/v1/health`
+  - `GET /v1/auth/config` (auth mode, Auth0 SPA identifiers, `allow_self_signup`, `default_starter_tokens`, `available_blueprints`)
   - `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server`
   - `POST /v1/oauth/register`, `GET /v1/oauth/authorize` (redirect to UI consent), `POST /v1/oauth/token`
   - `/v1/embed/sessions` and `/v1/embed/sessions/{session_id}/complete` (authenticated via `embed_key` + CORS `Origin` allowlist + per-IP token bucket; tenant **`402 Payment Required`** when embed tenant allowance is exhausted)
@@ -64,7 +65,11 @@ Common status codes:
 | Area | Method & Path | Min Permission | Purpose |
 |---|---|---|---|
 | **Health & Dev** | `GET /healthz`, `GET /v1/health` | Public | Database connectivity healthcheck |
-| | `POST /v1/seed/dogfood` | Dev only | Idempotently seed the `dogfood` tenant (optional `{"reset": true}` body) |
+| | `POST /v1/seed/dogfood` | Dev only | Idempotently seed the `dogfood` tenant (optional `{"reset": true}` body); **`403`** when `X-Tenant-Slug` is present and not `dogfood`, or in production |
+| **Auth & Onboarding** | `GET /v1/auth/config` | Public | SPA bootstrap: `auth_mode`, Auth0 domain/client/audience, signup settings, blueprint catalog |
+| | `GET /v1/auth/me` | Session (`get_me_context`) | Caller identity + RBAC summary; `needs_onboarding: true` when authenticated without `org_id` |
+| | `GET /v1/auth/dev-personas` | `dev_bypass` only (`404` in `auth0`) | Active tenants + preset personas for header Dev Switcher |
+| | `POST /v1/onboarding/tenant` | `get_onboarding_principal` | Self-serve tenant create when `allow_self_signup = true` (`403` during EA default) |
 | **Graph Canvas** | `GET /v1/graph` | `minimum` | Load all canvas nodes (`context` + `agent`), relational edges, flags summary, and caller's effective permission per node |
 | | `PUT /v1/graph/positions` | `view` | Persist `(x, y)` coordinates for canvas nodes |
 | | `PUT /v1/graph/routes` | `view` | Persist custom edge waypoint coordinates |
@@ -106,6 +111,15 @@ Common status codes:
 | | `POST /v1/flags` | `edit` | Create a new Red Flag on an `agent_id` or `context_id` |
 | | `PATCH /v1/flags/{flag_id}` | `edit` | Mark a flag addressed (`addressed = true`, sets `addressed_by` and `addressed_at`) or reopen it |
 | **Users & Access (RBAC)** | `GET /v1/rbac/me` | Authenticated | Return caller's identity, `is_admin`, group memberships, and swimlane permissions |
+| | `GET /v1/rbac/users` | Authenticated | Team directory: `tenant_users` + group badges |
+| | `DELETE /v1/rbac/users/{user_id}` | Tenant Admin | Remove member; revokes Auth0 org membership, MCP grants, PATs; last-admin guard → `400` |
+| | `GET /v1/rbac/invitations` | Authenticated | Pending/historical `tenant_invitations` |
+| | `POST /v1/rbac/invitations` | Tenant Admin | Invite by email + `group_ids` (Auth0 Organization invitation) |
+| | `DELETE /v1/rbac/invitations/{invitation_id}` | Tenant Admin | Revoke pending invitation |
+| | `GET /v1/rbac/sso-connections` | Authenticated | List Enterprise SSO connections for the tenant |
+| | `POST /v1/rbac/sso-connections` | Tenant Admin | Create/link Auth0 Organization SSO connection (may return self-service `ticket_url`) |
+| | `PATCH /v1/rbac/sso-connections/{connection_id}` | Tenant Admin | Update connection settings/status |
+| | `DELETE /v1/rbac/sso-connections/{connection_id}` | Tenant Admin | Delete connection |
 | | `GET /v1/rbac/groups` | `view` | List tenant `rbac_groups`, members, and `rbac_swimlane_permissions` |
 | | `POST /v1/rbac/groups` | Tenant Admin | Create a new `rbac_groups` row with optional `idp_group_name` and swimlane rules |
 | | `PATCH /v1/rbac/groups/{group_id}` | Tenant Admin | Update group metadata, members, or swimlane permissions |
@@ -153,8 +167,11 @@ Common status codes:
 | | `GET /v1/backoffice/margins` | Backoffice staff | Global default + per-tenant margin snapshot |
 | | `PATCH /v1/backoffice/margins/global` | Backoffice staff | Update `platform_billing_settings.default_margin_pct` (`reason` required) |
 | | `PUT /v1/backoffice/tenants/{tenant_id}/margin` | Backoffice staff | Set/clear `tenants.margin_pct` override (`reason` required) |
+| | `POST /v1/backoffice/tenants` | Backoffice staff | EA tenant provisioning: Auth0 org + clean starter blueprint + starter token grant + optional admin invite (`reason` required) |
+| | `GET /v1/backoffice/signup-settings` | Backoffice staff | `default_starter_tokens`, `allow_self_signup`, `available_blueprints` |
+| | `PATCH /v1/backoffice/signup-settings` | Backoffice staff | Update starter credit default and/or self-signup toggle; syncs Auth0 signup policy (`reason` required) |
 | | `GET /v1/backoffice/tenants` | Backoffice staff | Cross-tenant list |
-| | `GET /v1/backoffice/tenants/{tenant_id}` | Backoffice staff | Tenant drill-down (economics, balance, status) |
+| | `GET /v1/backoffice/tenants/{tenant_id}` | Backoffice staff | Tenant drill-down (economics, balance, status, `auth0_org_id`) |
 | | `POST /v1/backoffice/tenants/{tenant_id}/adjust-tokens` | Backoffice staff | Manual grant/debit AIOrg Tokens (`reason` required) |
 | | `POST /v1/backoffice/tenants/{tenant_id}/flag-deletion` | Backoffice staff | §9.5 flag for deletion (`reason` required) |
 | | `POST /v1/backoffice/tenants/{tenant_id}/restore` | Backoffice staff | Restore flagged tenant (`reason` required) |
@@ -1041,7 +1058,7 @@ Returns the platform-curated model catalog from the active `LlmProvider.list_mod
 ```
 
 #### `POST /v1/seed/dogfood`
-Dev-only (`AUTH_MODE=dev_bypass`). Idempotently creates or updates the `dogfood` tenant starter graph. Optional request body:
+Dev-only (rejects `APP_ENV=prod` with **`403`**). Idempotently creates or updates the `dogfood` tenant starter graph. When header `X-Tenant-Slug` is present and not `dogfood`, returns **`403`** (`dogfood seed is only allowed for the dogfood tenant`). Optional request body:
 
 ```json
 { "reset": true }
@@ -1141,7 +1158,51 @@ Requires `effective_permission >= edit` on the flag's target node.
 
 ---
 
-### 3.5 Users & Access (`/v1/rbac/*`)
+### 3.5 Auth, Onboarding & Dev Personas (`/v1/auth/*`, `/v1/onboarding/*`)
+
+#### `GET /v1/auth/config` (public)
+**Response `200 OK`:**
+```json
+{
+  "auth_mode": "dev_bypass",
+  "auth0_domain": "",
+  "auth0_client_id": "",
+  "auth0_audience": "https://api.aiorg.ceptionlabs.ai",
+  "allow_self_signup": false,
+  "default_starter_tokens": 1000000.0,
+  "available_blueprints": [{ "slug": "b2b_saas_default", "name": "B2B SaaS Default", "description": "…" }]
+}
+```
+
+#### `GET /v1/auth/me`
+Requires session auth via `get_me_context` (tenant-scoped JWT **or** org-less onboarding principal).
+
+When the caller has no resolved tenant (`OnboardingPrincipal`), returns `tenant_id: null`, empty groups/permissions, `needs_onboarding: true`, and `is_admin: false`.
+
+When tenant-scoped, merges `AuthContext` with `GET /v1/rbac/me` swimlane permissions and sets `needs_onboarding: false`.
+
+#### `GET /v1/auth/dev-personas`
+Available only when `auth_mode() == "dev_bypass"`; otherwise **`404`**.
+
+**Response `200 OK`:** `{ "active_tenant_slug", "tenants": [{ "id", "slug", "name", "token_balance" }], "personas": [{ "id", "label", "user_id", "email", "group_slug", "role" }], "groups": [{ "id", "slug", "name", "is_tenant_admin", "can_manage_secrets" }] }`.
+
+#### `POST /v1/onboarding/tenant`
+Authenticated via `get_onboarding_principal` (valid session without requiring `org_id`). **`403`** when `get_public_signup_settings().allow_self_signup` is `false`.
+
+**Request body:**
+```json
+{
+  "name": "Acme Corp",
+  "slug": "acme",
+  "blueprint_slug": "b2b_saas_default"
+}
+```
+
+**Response `201 Created`:** `{ "tenant_id", "id", "slug", "name", "status": "active", "auth0_org_id", "token_balance", "blueprint_slug" }` after Auth0 Organization creation, `create_self_serve_tenant`, `materialize_starter_graph`, `grant_tenant_starter_tokens` for `default_starter_tokens`, and `tenant_users` upsert for the caller.
+
+---
+
+### 3.6 Users & Access (`/v1/rbac/*`)
 
 #### `GET /v1/rbac/me`
 ```json
@@ -1171,15 +1232,39 @@ Requires `effective_permission >= edit` on the flag's target node.
 }
 ```
 
+#### `GET /v1/rbac/users`
+**Response `200 OK`:** `{ "users": [{ "user_id", "email", "display_name", "status", "groups": [{ "id", "slug", "name", "is_tenant_admin" }], "first_seen_at", "last_seen_at" }] }`.
+
+#### `DELETE /v1/rbac/users/{user_id}`
+Tenant admin only. **`400`** when removing the last tenant administrator. **Response `200 OK`:** `{ "ok": true, "removed_user_id", "revoked_oauth_grants", "revoked_api_keys" }`.
+
+#### `GET /v1/rbac/invitations`
+**Response `200 OK`:** `{ "invitations": [{ "id", "email", "group_ids", "groups", "auth0_invitation_id", "invite_url", "invited_by", "status", "expires_at", "accepted_by_user_id", "accepted_at", "created_at" }] }`.
+
+#### `POST /v1/rbac/invitations`
+Tenant admin only. Body: `{ "email": string, "group_ids"?: uuid[] }` (defaults to `admins` when omitted). **`201 Created`** returns the invitation object; **`400`** if a pending invite already exists for the email.
+
+#### `DELETE /v1/rbac/invitations/{invitation_id}`
+Tenant admin only. Marks invitation `revoked` and revokes Auth0 Organization invitation when present.
+
+#### `GET /v1/rbac/sso-connections`
+**Response `200 OK`:** `{ "connections": [{ "id", "name", "display_name", "strategy", "auth0_connection_id", "status", "domains", "show_as_button", "assign_membership_on_login", "ticket_url", "ticket_expires_at", "metadata", "created_by", "created_at", "updated_at" }] }`.
+
+#### `POST /v1/rbac/sso-connections`
+Tenant admin only. Body requires `display_name`, `strategy` (`oidc` | `samlp` | `waad` | `google-apps` | `okta`), `domains` (non-empty list); optional `name`, `show_as_button`, `assign_membership_on_login`, `options` (OIDC/SAML direct config). **`201 Created`** returns stored connection (may include `ticket_url` for self-service setup).
+
+#### `PATCH /v1/rbac/sso-connections/{connection_id}` / `DELETE /v1/rbac/sso-connections/{connection_id}`
+Tenant admin only. PATCH accepts partial display name, domains, button/membership flags, and `status`.
+
 #### `GET /v1/rbac/groups`
 Lists all `rbac_groups` for the tenant, including `is_tenant_admin`, `can_manage_secrets`, `members` (`user_id` list), `swimlane_permissions` (`department -> permission_level`), and `node_override_count`.
 
 #### `POST /v1/rbac/groups` / `PATCH /v1/rbac/groups/{group_id}` / `DELETE /v1/rbac/groups/{group_id}`
-Tenant-admin CRUD for custom groups (`is_tenant_admin`, `can_manage_secrets`), group members (`rbac_group_members`), IdP claim mapping (`idp_group_name`), and department swimlane defaults (`rbac_swimlane_permissions`).
+Tenant-admin CRUD for custom groups (`is_tenant_admin`, `can_manage_secrets`), group members (`rbac_group_members`), IdP claim mapping (`idp_group_name`), and department swimlane defaults (`rbac_swimlane_permissions`). Last-admin lockout → **`400`** when an admin group would be left empty.
 
 ---
 
-### 3.6 Connection Secrets (`/v1/secrets*`)
+### 3.7 Connection Secrets (`/v1/secrets*`)
 
 #### `GET /v1/secrets` (Permission-Scoped Payload; optional `?connector_type=`)
 Lists `connector_connections` in the tenant (optionally filtered by `?connector_type=salesforce`). Raw secret values are write-only and never returned.
@@ -1235,13 +1320,13 @@ Deletes the connection and its vault entry. Returns `409 Conflict` if any agent 
 
 ---
 
-### 3.7 Specialist Embeds & Webhooks (`/v1/embed/*`, `/v1/webhooks/*`) *(Provisional — High Probability of Revision)*
+### 3.8 Specialist Embeds & Webhooks (`/v1/embed/*`, `/v1/webhooks/*`) *(Provisional — High Probability of Revision)*
 
 > **Note:** The current embed/webhook contract is shaped around external WebRTC rooms (`specialist.tavus_sdr`). Expect this surface to be revised as non-Tavus interactive specialists (e.g. in-app text chat, voice-only interviewers) are introduced — specifically to accept caller/visitor context on session start (`account_domain`, `user_email`, `page_url`), support turn-by-turn message exchange (`POST /v1/embed/sessions/{session_id}/messages`), and generalize provider webhooks to `/v1/webhooks/{provider}`.
 
 ---
 
-### 3.8 OAuth, Access Policies & MCP (`/.well-known/*`, `/v1/oauth/*`, `/v1/access/*`, `POST /mcp`)
+### 3.9 OAuth, Access Policies & MCP (`/.well-known/*`, `/v1/oauth/*`, `/v1/access/*`, `POST /mcp`)
 
 Environment bases: `PUBLIC_API_BASE_URL` (default `http://localhost:8888`), `PUBLIC_UI_BASE_URL` (default `http://localhost:3000`).
 
@@ -1348,7 +1433,7 @@ Levels rank `neutral < good < solid < worried < terrified`. Successful applies r
 
 ---
 
-### 3.9 In-app Chat (`/v1/chat/*`)
+### 3.10 In-app Chat (`/v1/chat/*`)
 
 Session-authenticated; threads are private per `auth.actor_id` within the tenant.
 
@@ -1403,13 +1488,13 @@ Body `{ message_id, card_id, decision: "force" | "cancel" }`. **`200`** applies 
 
 ---
 
-### 3.10 CRM opportunity detail (`GET /v1/crm/opportunities/{context_id}`)
+### 3.11 CRM opportunity detail (`GET /v1/crm/opportunities/{context_id}`)
 
 **`GET /v1/crm/opportunities/{context_id}`** — requires CRM opportunities collection `view`. **`200`** opportunity detail projection from `crm.get_opportunity_detail`. **`403`** insufficient RBAC; **`404`** not found.
 
 ---
 
-### 3.11 Customer Usage & Billing (`/v1/billing/*`, `/v1/webhooks/stripe`)
+### 3.12 Customer Usage & Billing (`/v1/billing/*`, `/v1/webhooks/stripe`)
 
 Session-authenticated tenant routes (same `get_auth_context` as other `/v1/*` except webhook). Balances and usage are denominated in **AIOrg Tokens** (`10,000 AIOrg Tokens = $1.00`); Stripe pack checkout and invoice records include USD cash amounts.
 
@@ -1427,7 +1512,7 @@ Mutating billing routes return **`403`** for non–tenant-admin callers. Pack ID
 
 ---
 
-### 3.12 Ception Labs Backoffice (`/v1/backoffice/*`)
+### 3.13 Ception Labs Backoffice (`/v1/backoffice/*`)
 
 Isolated staff control plane ([`auth.md`](./auth.md) §5). Cross-tenant reads and writes execute through dedicated `SECURITY DEFINER` Postgres functions. Every mutating route requires a non-empty JSON **`reason`** string, appends to `backoffice_audit_log` (before/after JSON), and emits a structured event to **`aiorg-prod-security-audit`**.
 
@@ -1449,4 +1534,10 @@ Isolated staff control plane ([`auth.md`](./auth.md) §5). Cross-tenant reads an
 | `POST /v1/backoffice/tenants/{tenant_id}/restore` | Restore flagged tenant (`reason`) |
 | `POST /v1/backoffice/tenants/{tenant_id}/purge` | Idempotent immediate purge (`reason`) |
 | `GET /v1/backoffice/audit-log?limit=` | Append-only staff audit log |
+
+#### `POST /v1/backoffice/tenants`
+Body: `{ "name", "slug", "initial_tokens"?: number, "admin_email"?: string, "blueprint_slug"?: "b2b_saas_default", "reason" }` (non-empty `reason`). Defaults `initial_tokens` from `default_starter_tokens`. **`201 Created`:** `{ "tenant_id", "id", "slug", "name", "status": "active", "auth0_org_id", "token_balance", "blueprint_slug", "initial_invitation"?: { "invitation_id", "email", "invite_url" } }`.
+
+#### `GET /v1/backoffice/signup-settings` / `PATCH /v1/backoffice/signup-settings`
+GET returns `{ "default_starter_tokens", "allow_self_signup", "available_blueprints", "updated_by", "updated_at" }`. PATCH body: `{ "default_starter_tokens"?: number, "allow_self_signup"?: boolean, "reason" }` (at least one setting + `reason`). When `allow_self_signup` changes, syncs Auth0 database signup policy via Management API.
 

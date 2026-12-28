@@ -80,6 +80,7 @@ def create_secret_route(
                 connector_type=body.connector_type.strip(),
                 secret_value=body.secret_value,
                 metadata=body.metadata,
+                actor_id=auth.actor_id,
             )
     except DuplicateSecretNameError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -105,6 +106,7 @@ def patch_secret_route(
                 name=body.name.strip() if body.name is not None else None,
                 secret_value=body.secret_value,
                 metadata=body.metadata,
+                actor_id=auth.actor_id,
             )
     except SecretNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -126,6 +128,7 @@ def delete_secret_route(
                 conn,
                 tenant_id=auth.tenant_id,
                 connection_id=connection_id,
+                actor_id=auth.actor_id,
             )
     except SecretNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

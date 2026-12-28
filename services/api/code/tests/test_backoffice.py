@@ -717,3 +717,187 @@ def test_backoffice_tenant_flag_restore_purge_and_token_adjustments() -> None:
                 with conn.cursor() as cur:
                     cur.execute("delete from tenants where id = %s", (temp_tenant_id,))
         _restore_dogfood_backoffice_state(provider_snapshot)
+
+
+def test_backoffice_ea_tenant_creation_signup_settings_and_purge_auth0_org(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiorg import auth0_mgmt
+
+    from tests.test_auth0_setup_and_mgmt import (
+        _restore_platform_signup_settings,
+        _snapshot_platform_signup_settings,
+    )
+    from tests.test_onboarding_and_rbac_directory import (
+        _assert_clean_starter_org_graph,
+        _assert_seed_grant_economics,
+        _create_ea_tenant,
+        _delete_test_tenant,
+        _onb_slug,
+        _staff_bo,
+    )
+
+    client = _client()
+    staff = _staff_bo()
+    provider_snapshot: dict[str, Decimal] | None = None
+    original_signup_snapshot: dict[str, Any] | None = None
+    created_tenant_ids: list[UUID] = []
+    deleted_auth0_orgs: list[str] = []
+
+    def _spy_delete_organization(auth0_org_id: str, **kwargs: Any) -> None:
+        deleted_auth0_orgs.append(auth0_org_id)
+
+    monkeypatch.setattr(auth0_mgmt, "delete_organization", _spy_delete_organization)
+
+    try:
+        with db.connect(admin=True) as conn:
+            provider_snapshot = _snapshot_provider_rates(conn)
+            original_signup_snapshot = _snapshot_platform_signup_settings(conn)
+            signup_snapshot = original_signup_snapshot
+
+        empty_reason_patch = client.patch(
+            "/v1/backoffice/signup-settings",
+            headers=staff,
+            json={"allow_self_signup": True, "reason": ""},
+        )
+        assert empty_reason_patch.status_code == 422, empty_reason_patch.text
+
+        settings = client.get("/v1/backoffice/signup-settings", headers=staff)
+        assert settings.status_code == 200, settings.text
+        settings_body = settings.json()
+        for field in (
+            "default_starter_tokens",
+            "allow_self_signup",
+            "available_blueprints",
+            "updated_by",
+            "updated_at",
+        ):
+            assert field in settings_body
+        assert isinstance(settings_body["available_blueprints"], list)
+        assert any(
+            bp.get("slug") == "b2b_saas_default" for bp in settings_body["available_blueprints"]
+        )
+
+        patch_tokens = Decimal("1234567.89")
+        patched = client.patch(
+            "/v1/backoffice/signup-settings",
+            headers=staff,
+            json={
+                "default_starter_tokens": float(patch_tokens),
+                "allow_self_signup": signup_snapshot["allow_self_signup"],
+                "reason": "pytest signup-settings update",
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert Decimal(str(patched.json()["default_starter_tokens"])) == patch_tokens
+        assert "signup_settings.update" in _audit_actions(client, staff)
+
+        empty_reason_create = client.post(
+            "/v1/backoffice/tenants",
+            headers=staff,
+            json={"name": "No Reason", "slug": _onb_slug(), "reason": "   "},
+        )
+        assert empty_reason_create.status_code == 422, empty_reason_create.text
+
+        slug = _onb_slug()
+        admin_email = f"admin-{slug}@example.test"
+        tenant_id, _, create_body = _create_ea_tenant(
+            client,
+            staff,
+            slug=slug,
+            initial_tokens=float(patch_tokens),
+            admin_email=admin_email,
+            blueprint_slug="b2b_saas_default",
+        )
+        created_tenant_ids.append(tenant_id)
+        assert create_body.get("slug") == slug
+        assert create_body.get("auth0_org_id")
+
+        with db.connect(admin=True) as conn:
+            _assert_clean_starter_org_graph(conn, tenant_id, slug)
+            _assert_seed_grant_economics(
+                conn, tenant_id, expected_tokens=patch_tokens
+            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select auth0_org_id from tenants where id = %s",
+                    (tenant_id,),
+                )
+                auth0_org_id = cur.fetchone()["auth0_org_id"]
+                assert auth0_org_id
+                cur.execute(
+                    """
+                    select email, status, group_ids
+                    from tenant_invitations
+                    where tenant_id = %s
+                    """,
+                    (tenant_id,),
+                )
+                invite_row = cur.fetchone()
+                cur.execute(
+                    """
+                    select id from rbac_groups
+                    where tenant_id = %s and slug = 'admins'
+                    """,
+                    (tenant_id,),
+                )
+                admins_group_id = cur.fetchone()["id"]
+        assert invite_row is not None
+        assert (invite_row.get("email") or "").lower() == admin_email.lower()
+        assert invite_row.get("status") == "pending"
+        group_ids = invite_row.get("group_ids") or []
+        assert str(admins_group_id) in {str(gid) for gid in group_ids}
+        assert "tenant.create" in _audit_actions(client, staff)
+
+        slug_default = _onb_slug()
+        tenant_default_id, _, _ = _create_ea_tenant(
+            client,
+            staff,
+            slug=slug_default,
+        )
+        created_tenant_ids.append(tenant_default_id)
+        with db.connect(admin=True) as conn:
+            _assert_seed_grant_economics(
+                conn, tenant_default_id, expected_tokens=patch_tokens
+            )
+
+        deleted_auth0_orgs.clear()
+        purge = client.post(
+            f"/v1/backoffice/tenants/{tenant_id}/purge",
+            headers=staff,
+            json={"reason": f"pytest purge {slug}"},
+        )
+        assert purge.status_code == 200, purge.text
+        assert deleted_auth0_orgs == [auth0_org_id]
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                for table in (
+                    "tenant_users",
+                    "tenant_invitations",
+                    "tenant_sso_connections",
+                ):
+                    cur.execute(
+                        f"select count(*)::int as n from {table} where tenant_id = %s",
+                        (tenant_id,),
+                    )
+                    assert cur.fetchone()["n"] == 0
+                cur.execute(
+                    "select auth0_org_id, status from tenants where id = %s",
+                    (tenant_id,),
+                )
+                purged = cur.fetchone()
+        assert purged is not None
+        assert purged["auth0_org_id"] is None
+        assert purged["status"] == "purged"
+        created_tenant_ids.remove(tenant_id)
+    finally:
+        for tid in created_tenant_ids:
+            _delete_test_tenant(tid)
+        if provider_snapshot is not None or original_signup_snapshot is not None:
+            with db.connect(admin=True) as conn:
+                if provider_snapshot is not None:
+                    _restore_provider_rates(conn, provider_snapshot)
+                if original_signup_snapshot is not None:
+                    _restore_platform_signup_settings(conn, original_signup_snapshot)
+        _restore_dogfood_backoffice_state(provider_snapshot)

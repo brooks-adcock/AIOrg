@@ -231,7 +231,7 @@ This branch only iterates the plan. Implementation happens later, on another bra
 
 ## 6. How to read the rest of this plan
 
-CI/CD and release flow: section 7. Monitoring, observability, and alerting: section 8. Security, backups, and disaster recovery: section 9. SOC 2 readiness: section 10. External prerequisites: section 11. Doc mismatches: section 12. Day-0 certification notes (ISO 27001, ISO 42001, GDPR/CCPA/ISO 27701): section 13.
+CI/CD and release flow: section 7. Monitoring, observability, and alerting: section 8. Security, backups, and disaster recovery: section 9. Auth0 bootstrap, Enterprise SSO, and SOC 2 readiness: section 10. External prerequisites: section 11. Doc mismatches: section 12. Day-0 certification notes (ISO 27001, ISO 42001, GDPR/CCPA/ISO 27701): section 13.
 
 ---
 
@@ -266,7 +266,7 @@ One-time setup is still human: IAM bootstrap, CDK bootstrap, CloudTrail verify/e
 | `services/api` | `pytest` under `services/api/code/tests/` (graph, CRM, LLM runtime, secrets, seed, usage meter, and related). Tests expect local Postgres and `AUTH_MODE=dev_bypass`. |
 | `services/worker` | Thin poll loop over shared `aiorg` code. No separate worker test suite. |
 | `devops/prod/cdk` | `cdk synth` / `cdk diff`. `deploy.sh` currently only `cdk deploy`. |
-| Schema | Numbered SQL in `services/db/migrations/` (`001`–`012`, including `011_usage_and_billing.sql` and `012_backoffice_functions.sql`). Local Compose applies them at initdb. Prod has no migrate path yet. |
+| Schema | Numbered SQL in `services/db/migrations/` (`001`–`013`, including `011_usage_and_billing.sql`, `012_backoffice_functions.sql`, and `013_auth0_and_tenant_onboarding.sql`). Local Compose applies them at initdb. Prod has no migrate path yet. |
 | `services/backoffice` | `npm ci`, `npm run lint`, `npm run build` (same Tailwind/shadcn bar as `services/ui`). Playwright when wired. |
 
 ### 7.2 Pull requests (never deploy)
@@ -607,11 +607,53 @@ Day-0 intent, not a design:
 
 ---
 
-## 10. SOC 2 readiness and controls
+## 10. Auth0 bootstrap, Enterprise SSO, and SOC 2 readiness
+
+### 10.0 Auth0 tenant bootstrap (shipped `26_12_27_auth0`)
+
+Prod uses `AUTH_MODE=auth0` and `BACKOFFICE_AUTH_MODE=auth0` (`devops/prod/.env`). Local Compose keeps `AUTH_MODE=dev_bypass`, `BACKOFFICE_AUTH_MODE=dev_bypass`, and matching `VITE_*_AUTH_MODE=dev_bypass` in `devops/local/.env` for zero-click header dev switching; Auth0 env keys are declared in both files for SPA builds and Management API scripts.
+
+**One-time Auth0 tenant setup:** `scripts/setup_auth0.py` (stdlib `urllib`, no secrets on stdout). Run after resolving management credentials:
+
+```bash
+eval "$(devops/resolve_secrets.sh local)" && ./scripts/setup_auth0.py
+```
+
+Requires resolved (non-`dl://`) `AUTH0_DOMAIN`, `AUTH0_MGMT_CLIENT_ID`, and `AUTH0_MGMT_CLIENT_SECRET`. Idempotently ensures:
+
+| Auth0 resource | Identifier / name |
+|---|---|
+| Customer API resource server | audience `https://api.aiorg.ceptionlabs.ai` |
+| Backoffice API resource server | audience `aiorg-backoffice` |
+| Customer SPA | `AIOrg Customer Web` — callbacks/origins `https://app.aiorg.ceptionlabs.ai`, `http://localhost:3000`, `http://127.0.0.1:3000`; `initiate_login_uri` `https://app.aiorg.ceptionlabs.ai` |
+| Backoffice SPA | `AIOrg Backoffice Web` — callbacks/origins `https://backoffice.aiorg.ceptionlabs.ai`, `http://localhost:3002`, `http://127.0.0.1:3002`; `initiate_login_uri` `https://backoffice.aiorg.ceptionlabs.ai` |
+| Post-Login Action | `aiorg-enrich-token-claims` — namespaced claims under `https://aiorg.ceptionlabs.ai/` (`email`, `email_verified`, `name`, `groups`) on access tokens (`sub` and `org_id` remain native Auth0 claims) |
+| Database connection | `Username-Password-Authentication` — `options.disable_signup = true` (EA: no public DB signups); enabled on both SPA clients |
+| Dogfood Organization | slug `dogfood`, display name `AIOrg Dogfood`; enables the DB connection on the org |
+
+When `ADMIN_DATABASE_URL` or `DATABASE_URL` is reachable, the script updates `tenants.auth0_org_id` for `slug = 'dogfood'`. Prints a single JSON summary (`customer_spa_client_id`, `backoffice_spa_client_id`, `dogfood_auth0_org_id`, …); never prints credentials or tokens.
+
+**Runtime env (`devops/local/.env` and `devops/prod/.env`):**
+
+| Variable | Role |
+|---|---|
+| `AUTH0_DOMAIN`, `AUTH0_AUDIENCE` (`https://api.aiorg.ceptionlabs.ai`), `AUTH0_CLIENT_ID` | Customer API JWT verification (`aud`) and SPA (`VITE_AUTH0_*`) |
+| `AUTH0_MGMT_CLIENT_ID`, `AUTH0_MGMT_CLIENT_SECRET` | Management API M2M (`aiorg/auth0_mgmt.py`, invitations, org lifecycle, signup policy sync) — `dl://` in prod |
+| `BACKOFFICE_AUTH0_DOMAIN`, `BACKOFFICE_AUTH0_AUDIENCE` (`aiorg-backoffice`), `BACKOFFICE_AUTH0_CLIENT_ID` | Backoffice SPA + `aud: aiorg-backoffice` staff JWTs |
+| `VITE_AUTH0_DOMAIN`, `VITE_AUTH0_CLIENT_ID`, `VITE_AUTH0_AUDIENCE`, `VITE_AUTH_MODE` | Customer SPA Auth0 React SDK |
+| `VITE_BACKOFFICE_AUTH0_DOMAIN`, `VITE_BACKOFFICE_AUTH0_CLIENT_ID`, `VITE_BACKOFFICE_AUTH0_AUDIENCE`, `VITE_BACKOFFICE_AUTH_MODE` | Backoffice SPA |
+
+Postgres holds the 1:1 tenant mapping (`tenants.auth0_org_id`, migration `013`) and RLS-isolated `tenant_users`, `tenant_invitations`, `tenant_sso_connections`. Self-serve signup is gated by `platform_billing_settings.allow_self_signup` (default `false`) and `default_starter_tokens` (default `1000000.00`).
+
+**Enterprise SSO (tenant-admin, shipped):** Customers manage SAML/OIDC connections in **Users & Access**. Rows in `tenant_sso_connections` record `strategy` (`oidc`, `samlp`, `waad`, `google-apps`, `okta`), email `domains`, `auth0_connection_id`, optional Auth0 self-service `ticket_url`, and `status` (`pending_setup` \| `active` \| `disabled`). The API provisions and updates connections via `aiorg/auth0_mgmt.py` (`create_enterprise_sso_connection`, `update_enterprise_sso_connection`, `delete_enterprise_sso_connection`) bound to the tenant’s Auth0 Organization. When Management API credentials are unset locally, deterministic synthetic ids (`con_local_<uuid>`, …) keep dev/tests offline. `sync_self_signup_policy` toggles Auth0 DB `disable_signup` and Customer SPA `organization_usage` when backoffice flips `allow_self_signup`.
+
+Tenant purge (`backoffice_mark_tenant_purged`) deletes `tenant_sso_connections`, `tenant_invitations`, and `tenant_users`, clears `auth0_org_id`, and the app layer should delete the Auth0 Organization where the Management API allows (section 9.5).
+
+### 10.1 SOC 2 readiness map
 
 This is a readiness map, not a SOC 2 report or attestation. Ception Labs already treats the three-role IAM split, OIDC, access logs, and `--verify` as SOC 2 CC6/CC7 controls for the static site. AIOrg inherits that bar and adds API, tenant, and LLM controls. Neither repo currently implements an account CloudTrail trail, Dependabot, or the tenant deletion/purge API. AWS WAF is skipped in this cut.
 
-### 10.1 What the plan already covers
+#### 10.1.1 What the plan already covers
 
 These are plan controls. Current CDK and app code implement only part of them (section 3 and section 12).
 
@@ -629,13 +671,13 @@ These are plan controls. Current CDK and app code implement only part of them (s
 | Public endpoint abuse (CC6 / A1) | Settled: API Gateway route throttling on public embed and webhook routes, plus Postgres-backed `/v1/embed` limits. No AWS WAF in this cut. Tavus HMAC; prod unsigned webhooks forbidden. |
 | Confidentiality / disposal | Settled: first-class private API to flag a tenant for deletion (default purge in 30 days, restore allowed) and purge on schedule or immediately with override. Purge deletes S3 `<tenant_id>/`, subprocessor traces where possible, and Postgres tenant rows, then writes a PII-free 365-day audit event. |
 
-### 10.2 Remaining SOC 2 work
+#### 10.1.2 Remaining SOC 2 work
 
 The settled SOC 2 and tenant-deletion choices above are architecture only. They are not implemented yet. Remaining SOC 2 work:
 
 **1. Audit trail implementation (CC6 / CC7)**
 
-- Application security audit log is settled in section 13: auth failures, secret CRUD, RBAC changes, and tenant-admin actions, with `tenant_id` and actor id, 365-day retention, no secret values. Implementation has not started.
+- Application security audit log: `emit_security_audit` in `aiorg/security_audit.py` (section 13.1.1) is shipped for Auth0/onboarding paths; extend coverage for remaining secret CRUD and embed events as those routes gain instrumentation.
 - Bootstrap must record whether the account trail already existed.
 
 **2. Public endpoint implementation (CC6 / A1)**
@@ -661,7 +703,7 @@ Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/
 - Default retention: keep tenant data until an operator flags the tenant for deletion. Purge then runs at `purge_scheduled_at` (default +30 days) or immediately with override.
 - GDPR/ISO 27701 day-0 notes (pinned Langfuse US host, trace retention, 7-day Aurora PITR expiry) are in section 13.
 
-### 10.3 Honest status
+#### 10.1.3 Honest status
 
 The plan is **not** “SOC 2 done.” IAM, encryption, tenant RLS, backups, change management, CloudTrail bootstrap, log retention, public-route throttling, tenant flag/purge, the Langfuse Cloud / Tavus / Auth0 subprocessor set, and the day-0 certification notes in section 13 are settled on paper. Individual DSAR API design is later. Implementation has not started.
 
@@ -750,16 +792,28 @@ Application security audit log, GitHub `main` protection, Dependabot, PITR resto
 
 #### 13.1.1 Application security audit log
 
-CloudWatch log group `aiorg-prod-security-audit`, retention 365 days.
+CloudWatch log group `aiorg-prod-security-audit`, retention 365 days. **Shipped (`26_12_27_auth0`):** `services/api/code/aiorg/security_audit.py` emits one JSON object per event via `logging.getLogger("aiorg.security_audit")` (`SECURITY_AUDIT_LOGGER_NAME`). Call sites use `emit_security_audit(event_type, tenant_id=..., actor_id=..., ip_address=..., outcome="success"|"denied"|"failure", detail={...})`.
 
-Write one structured event for each of:
+Each record includes:
 
-- Auth failure: invalid/expired JWT, wrong `org_id`, prod `dev_bypass` attempt, embed origin or key failure.
+| Field | Content |
+|---|---|
+| `log_group` | Always `aiorg-prod-security-audit` (`LOG_GROUP`) |
+| `timestamp` | UTC ISO-8601 |
+| `event_type` | Stable slug (e.g. `auth.jwt_invalid`, `auth.tenant_unresolved`, invitation and SSO mutations, backoffice actions) |
+| `tenant_id`, `actor_id`, `ip_address` | When known |
+| `outcome` | `success`, `denied`, or `failure` — `denied`/`failure` log at **warning**, else **info** |
+| `detail` | Arbitrary JSON object passed through `_redact()` |
+
+**Redaction:** Keys whose lowercase name contains `secret`, `token`, `password`, `private_key`, `authorization`, `api_key`, `credential`, or `client_secret` become `[REDACTED]`, except an allowlist of non-secret metering keys (`token_scope`, `token_balance`, `default_starter_tokens`, `initial_tokens`, `amount_tokens`, `delta_tokens`, `tokens_burned`, `auth_channel`). Nested dicts/lists are walked; `UUID` values stringify. The serialized payload is written as a single JSON line (no raw JWTs, connector credentials, or Management API secrets).
+
+Write events for (non-exhaustive):
+
+- Auth failure: invalid/expired JWT, wrong `aud`/`iss`, missing or unknown `org_id`, suspended user, prod `dev_bypass` attempt, disjoint customer/backoffice audience, embed origin or key failure.
+- Directory & SSO: invitation create/accept/revoke, user removal, Enterprise SSO connection create/update/delete.
 - RBAC change: group create/rename, membership change, swimlane or node permission change, tenant-admin flag change.
-- Secret CRUD: create, rotate, delete. Record secret id and name only.
-- Tenant-admin action: user invite/deactivate, SSO setting change, tenant flag/restore, and the section 9.5 purge completion event.
-
-Each event carries timestamp, `tenant_id` when known, actor id, action, resource id, outcome, and `request_id`. Do not write secret values, raw JWTs, connector credentials, prompt text, or transcript text.
+- Secret CRUD: create, rotate, delete (secret id and name only in `detail`).
+- Tenant-admin / backoffice: user invite, signup-settings PATCH, tenant create, flag/restore, and section 9.5 purge completion.
 
 Ordinary request logs stay on the 90-day Lambda/API log groups in section 8.1.
 

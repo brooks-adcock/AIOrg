@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from psycopg.errors import CheckViolation, UniqueViolation
 
-from aiorg import blobs, commit, db, sme, supervisor
+from aiorg import auth0_mgmt, blobs, commit, db, sme, supervisor
+from aiorg.blueprints import DEFAULT_BLUEPRINT_SLUG, load_blueprint, materialize_starter_graph
 from aiorg.metering import usage_meter
-from aiorg.auth import AuthContext
+from aiorg.auth import AuthContext, OnboardingPrincipal, auth_mode
+from aiorg.security_audit import emit_security_audit
 from aiorg.llm import get_llm_runtime
 from aiorg.secrets import SUPPORTED_CONNECTOR_TYPES
 from aiorg.uuid7 import uuid7
@@ -20,6 +23,11 @@ from specialist_agents.tavus_sdr import DEFAULT_FACE_ID
 SWIMLANE_DEPARTMENTS = ("sales", "marketing", "product", "engineering", "cx", "operations")
 
 PERMISSION_RANK = {"minimum": 0, "view": 1, "edit": 2, "admin": 3}
+
+_TENANT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
+
+VALID_SSO_STRATEGIES = ("oidc", "samlp", "waad", "google-apps", "okta")
+VALID_SSO_STATUSES = ("pending_setup", "active", "disabled")
 
 
 class NodeNotFoundError(LookupError):
@@ -807,6 +815,82 @@ def _membership_groups(conn, *, tenant_id: UUID, user_id: str) -> list[dict[str,
         return cur.fetchall()
 
 
+def _normalize_idp_group_name(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+def _assert_tenant_has_admin_after(
+    conn,
+    *,
+    tenant_id: UUID,
+    exclude_user_id: str | None = None,
+    replaced_group_id: UUID | None = None,
+    replaced_group_is_admin: bool | None = None,
+    replaced_group_members: list[str] | None = None,
+    deleted_group_id: UUID | None = None,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id as group_id, is_tenant_admin
+            from rbac_groups
+            where tenant_id = %s
+            """,
+            (tenant_id,),
+        )
+        admin_by_group = {
+            row["group_id"]: bool(row["is_tenant_admin"]) for row in cur.fetchall()
+        }
+        cur.execute(
+            """
+            select group_id, user_id
+            from rbac_group_members
+            where tenant_id = %s
+            """,
+            (tenant_id,),
+        )
+        members_by_group: dict[UUID, list[str]] = {}
+        for row in cur.fetchall():
+            members_by_group.setdefault(row["group_id"], []).append(row["user_id"])
+
+    if deleted_group_id is not None:
+        admin_by_group.pop(deleted_group_id, None)
+        members_by_group.pop(deleted_group_id, None)
+
+    if replaced_group_id is not None:
+        if replaced_group_is_admin is not None:
+            admin_by_group[replaced_group_id] = bool(replaced_group_is_admin)
+        if replaced_group_members is not None:
+            members_by_group[replaced_group_id] = [str(user_id) for user_id in replaced_group_members]
+
+    admin_user_ids: set[str] = set()
+    for group_id, is_admin in admin_by_group.items():
+        if not is_admin:
+            continue
+        for user_id in members_by_group.get(group_id, []):
+            if exclude_user_id is not None and user_id == exclude_user_id:
+                continue
+            admin_user_ids.add(user_id)
+
+    if not admin_user_ids:
+        raise NodeValidationError("Cannot remove the last tenant administrator")
+
+
+def _tenant_auth0_org_id(conn, tenant_id: UUID) -> str | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select auth0_org_id from tenants where id = %s",
+            (tenant_id,),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    return row["auth0_org_id"]
+
+
 def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
     if auth.group_ids:
         with conn.cursor() as cur:
@@ -823,6 +907,7 @@ def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
     else:
         group_rows = _membership_groups(conn, tenant_id=auth.tenant_id, user_id=auth.actor_id)
 
+    swimlane_perms = resolve_swimlane_permissions(conn, auth=auth)
     return {
         "actor_id": auth.actor_id,
         "tenant_id": str(auth.tenant_id),
@@ -839,7 +924,14 @@ def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
             }
             for row in group_rows
         ],
-        "swimlane_permissions": resolve_swimlane_permissions(conn, auth=auth),
+        "swimlane_permissions": swimlane_perms,
+        "user_id": auth.actor_id,
+        "email": auth.email,
+        "display_name": auth.display_name,
+        "is_tenant_admin": auth.is_admin,
+        "group_slugs": list(auth.group_slugs),
+        "department_permissions": swimlane_perms,
+        "auth_mode": auth_mode(),
     }
 
 
@@ -921,7 +1013,7 @@ def create_rbac_group(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[
     slug = str(body["slug"]).strip()
     name = str(body["name"]).strip()
     description = str(body.get("description") or "")
-    idp_group_name = body.get("idp_group_name")
+    idp_group_name = _normalize_idp_group_name(body.get("idp_group_name"))
     is_tenant_admin = bool(body.get("is_tenant_admin", False))
     can_manage_secrets = bool(body.get("can_manage_secrets", False)) or is_tenant_admin
 
@@ -972,6 +1064,12 @@ def create_rbac_group(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[
                 (auth.tenant_id, group_id, department, permission_level),
             )
 
+    emit_security_audit(
+        "rbac.group.created",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"group_id": str(group_id), "slug": slug},
+    )
     groups = list_rbac_groups(conn, tenant_id=auth.tenant_id)
     created = next(g for g in groups if g["id"] == str(group_id))
     return created
@@ -990,7 +1088,7 @@ def patch_rbac_group(
     with conn.cursor() as cur:
         cur.execute(
             """
-            select id, slug from rbac_groups
+            select id, slug, is_tenant_admin from rbac_groups
             where tenant_id = %s and id = %s
             for update
             """,
@@ -1000,12 +1098,42 @@ def patch_rbac_group(
         if not row:
             raise NodeNotFoundError(f"group not found: {group_id}")
 
+        if "is_tenant_admin" in body or "members" in body:
+            cur.execute(
+                """
+                select user_id from rbac_group_members
+                where tenant_id = %s and group_id = %s
+                order by user_id
+                """,
+                (auth.tenant_id, group_id),
+            )
+            current_members = [member_row["user_id"] for member_row in cur.fetchall()]
+            new_is_admin = (
+                bool(body["is_tenant_admin"])
+                if "is_tenant_admin" in body and body["is_tenant_admin"] is not None
+                else bool(row["is_tenant_admin"])
+            )
+            if "members" in body and body["members"] is not None:
+                new_members = [str(user_id) for user_id in body["members"]]
+            else:
+                new_members = current_members
+            _assert_tenant_has_admin_after(
+                conn,
+                tenant_id=auth.tenant_id,
+                replaced_group_id=group_id,
+                replaced_group_is_admin=new_is_admin,
+                replaced_group_members=new_members,
+            )
+
         updates: list[str] = []
         params: list[Any] = []
-        for field in ("name", "description", "idp_group_name"):
+        for field in ("name", "description"):
             if field in body and body[field] is not None:
                 updates.append(f"{field} = %s")
                 params.append(body[field])
+        if "idp_group_name" in body:
+            updates.append("idp_group_name = %s")
+            params.append(_normalize_idp_group_name(body["idp_group_name"]))
         if "is_tenant_admin" in body and body["is_tenant_admin"] is not None:
             updates.append("is_tenant_admin = %s")
             params.append(bool(body["is_tenant_admin"]))
@@ -1049,6 +1177,12 @@ def patch_rbac_group(
                     (auth.tenant_id, group_id, department, permission_level),
                 )
 
+    emit_security_audit(
+        "rbac.group.updated",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"group_id": str(group_id), "slug": row["slug"]},
+    )
     groups = list_rbac_groups(conn, tenant_id=auth.tenant_id)
     return next(g for g in groups if g["id"] == str(group_id))
 
@@ -1067,11 +1201,867 @@ def delete_rbac_group(conn, *, auth: AuthContext, group_id: UUID) -> dict[str, A
             raise NodeNotFoundError(f"group not found: {group_id}")
         if row["slug"] == "admins":
             raise NodeValidationError("admins group cannot be deleted")
+        _assert_tenant_has_admin_after(
+            conn,
+            tenant_id=auth.tenant_id,
+            deleted_group_id=group_id,
+        )
         cur.execute(
             "delete from rbac_groups where tenant_id = %s and id = %s",
             (auth.tenant_id, group_id),
         )
+    emit_security_audit(
+        "rbac.group.deleted",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"group_id": str(group_id), "slug": row["slug"]},
+    )
     return {"ok": True, "deleted_group_id": str(group_id)}
+
+
+def _tenant_slug_and_org(conn, tenant_id: UUID) -> tuple[str, str | None]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "select slug, auth0_org_id from tenants where id = %s",
+            (tenant_id,),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise NodeNotFoundError(f"tenant not found: {tenant_id}")
+    return str(row["slug"]), row["auth0_org_id"]
+
+
+def _resolve_invitation_groups(
+    conn,
+    *,
+    tenant_id: UUID,
+    group_ids: list[str] | None,
+) -> list[UUID]:
+    if group_ids:
+        resolved: list[UUID] = []
+        for raw in group_ids:
+            try:
+                resolved.append(UUID(str(raw)))
+            except ValueError as exc:
+                raise NodeValidationError(f"invalid group_id: {raw}") from exc
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                select id from rbac_groups
+                where tenant_id = %s and id = any(%s)
+                """,
+                (tenant_id, resolved),
+            )
+            found = {row["id"] for row in cur.fetchall()}
+        missing = [str(gid) for gid in resolved if gid not in found]
+        if missing:
+            raise NodeValidationError(f"unknown group_ids for tenant: {', '.join(missing)}")
+        return resolved
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from rbac_groups
+            where tenant_id = %s and slug = 'admins'
+            """,
+            (tenant_id,),
+        )
+        admin_row = cur.fetchone()
+    if not admin_row:
+        raise NodeValidationError("admins group not found for tenant")
+    return [admin_row["id"]]
+
+
+def _groups_by_ids(
+    conn,
+    *,
+    tenant_id: UUID,
+    group_ids: list[UUID],
+) -> list[dict[str, Any]]:
+    if not group_ids:
+        return []
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, slug, name, is_tenant_admin
+            from rbac_groups
+            where tenant_id = %s and id = any(%s)
+            order by slug
+            """,
+            (tenant_id, group_ids),
+        )
+        rows = cur.fetchall()
+    return [
+        {
+            "id": str(row["id"]),
+            "slug": row["slug"],
+            "name": row["name"],
+            "is_tenant_admin": bool(row.get("is_tenant_admin", False)),
+        }
+        for row in rows
+    ]
+
+
+def _serialize_tenant_invitation(
+    conn,
+    *,
+    tenant_id: UUID,
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    raw_group_ids = list(row.get("group_ids") or [])
+    group_uuids = [UUID(str(gid)) for gid in raw_group_ids]
+    groups = _groups_by_ids(conn, tenant_id=tenant_id, group_ids=group_uuids)
+    invite_groups = [
+        {"id": g["id"], "slug": g["slug"], "name": g["name"]} for g in groups
+    ]
+    return {
+        "id": str(row["id"]),
+        "email": row["email"],
+        "group_ids": [str(gid) for gid in raw_group_ids],
+        "groups": invite_groups,
+        "auth0_invitation_id": row.get("auth0_invitation_id"),
+        "invite_url": row.get("invite_url"),
+        "invited_by": row["invited_by"],
+        "status": row["status"],
+        "expires_at": _iso(row.get("expires_at")),
+        "accepted_by_user_id": row.get("accepted_by_user_id"),
+        "accepted_at": _iso(row.get("accepted_at")),
+        "created_at": _iso(row.get("created_at")),
+    }
+
+
+def _serialize_sso_connection(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "name": row["name"],
+        "display_name": row["display_name"],
+        "strategy": row["strategy"],
+        "auth0_connection_id": row.get("auth0_connection_id"),
+        "status": row["status"],
+        "domains": list(row.get("domains") or []),
+        "show_as_button": bool(row.get("show_as_button", True)),
+        "assign_membership_on_login": bool(row.get("assign_membership_on_login", True)),
+        "ticket_url": row.get("ticket_url"),
+        "ticket_expires_at": _iso(row.get("ticket_expires_at")),
+        "metadata": row.get("metadata") or {},
+        "created_by": row["created_by"],
+        "created_at": _iso(row.get("created_at")),
+        "updated_at": _iso(row.get("updated_at")),
+    }
+
+
+def _normalize_sso_domains(domains: Any) -> list[str]:
+    if domains is None:
+        raise NodeValidationError("domains is required")
+    if not isinstance(domains, list):
+        raise NodeValidationError("domains must be a list")
+    normalized: list[str] = []
+    for domain in domains:
+        clean = str(domain).strip().lower()
+        if clean:
+            normalized.append(clean)
+    if not normalized:
+        raise NodeValidationError("domains must include at least one domain")
+    return normalized
+
+
+def _validate_sso_connection_name(name: str) -> str:
+    clean = name.strip().lower()
+    if not _TENANT_SLUG_RE.match(clean):
+        raise NodeValidationError(
+            "name must match ^[a-z0-9][a-z0-9-]{1,62}$ (lowercase letters, digits, hyphens)"
+        )
+    return clean
+
+
+def onboard_self_serve_tenant(
+    *,
+    principal: OnboardingPrincipal,
+    name: str,
+    slug: str,
+    blueprint_slug: str = DEFAULT_BLUEPRINT_SLUG,
+) -> dict[str, Any]:
+    with db.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select allow_self_signup, default_starter_tokens from get_public_signup_settings()"
+            )
+            settings = cur.fetchone()
+        allow_self_signup = bool(settings and settings["allow_self_signup"])
+        default_starter_tokens = (
+            Decimal(str(settings["default_starter_tokens"]))
+            if settings
+            else Decimal("0")
+        )
+        if not allow_self_signup:
+            raise NodePermissionError(
+                "Self-service signup is disabled during Early Access"
+            )
+
+        clean_name = name.strip()
+        if not clean_name:
+            raise NodeValidationError("name must be non-empty")
+        clean_slug = slug.strip().lower()
+        if not _TENANT_SLUG_RE.match(clean_slug):
+            raise NodeValidationError(
+                "slug must match ^[a-z0-9][a-z0-9-]{1,62}$ (lowercase letters, digits, hyphens)"
+            )
+        load_blueprint(blueprint_slug)
+
+        org = auth0_mgmt.ensure_organization(slug=clean_slug, display_name=clean_name)
+        auth0_org_id = str(org["id"])
+        auth0_mgmt.add_organization_members(
+            auth0_org_id=auth0_org_id,
+            user_ids=[principal.actor_id],
+        )
+
+        tenant_id = uuid7()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select id, slug, name, status, auth0_org_id, token_balance, created_at
+                    from create_self_serve_tenant(%s, %s, %s, %s)
+                    """,
+                    (tenant_id, clean_slug, clean_name, auth0_org_id),
+                )
+                create_row = cur.fetchone()
+        except UniqueViolation as exc:
+            raise NodeValidationError(f"tenant slug already exists: {clean_slug}") from exc
+        except Exception as exc:
+            if "self_signup_disabled" in str(exc).lower():
+                raise NodePermissionError(
+                    "Self-service signup is disabled during Early Access"
+                ) from exc
+            raise
+
+        if not create_row:
+            raise NodeValidationError(f"tenant could not be created: {clean_slug}")
+
+        conn.commit()
+
+    final_balance = float(create_row["token_balance"])
+    with db.connect(tenant_id=tenant_id) as tenant_conn:
+        materialize_starter_graph(
+            tenant_conn,
+            tenant_id=tenant_id,
+            tenant_slug=clean_slug,
+            blueprint_slug=blueprint_slug,
+            initial_admin_user_id=principal.actor_id,
+        )
+        ledger_entry_id = uuid7()
+        with tenant_conn.cursor() as cur:
+            cur.execute(
+                """
+                select token_balance, ledger_entry_id
+                from grant_tenant_starter_tokens(%s, %s::numeric, %s, %s, %s)
+                """,
+                (
+                    tenant_id,
+                    Decimal(str(default_starter_tokens)),
+                    ledger_entry_id,
+                    principal.actor_id,
+                    "Self-service starter token grant",
+                ),
+            )
+            grant_row = cur.fetchone()
+            cur.execute(
+                """
+                insert into tenant_users (
+                  tenant_id, user_id, email, display_name, status
+                ) values (%s, %s, %s, %s, 'active')
+                on conflict (tenant_id, user_id) do update set
+                  email = excluded.email,
+                  display_name = excluded.display_name,
+                  updated_at = now()
+                """,
+                (
+                    tenant_id,
+                    principal.actor_id,
+                    principal.email or f"{principal.actor_id}@{clean_slug}.local",
+                    principal.display_name or principal.actor_id,
+                ),
+            )
+        if grant_row:
+            final_balance = float(grant_row["token_balance"])
+
+    emit_security_audit(
+        "tenant.self_signup.created",
+        tenant_id=tenant_id,
+        actor_id=principal.actor_id,
+        ip_address=principal.ip_address,
+        detail={
+            "slug": clean_slug,
+            "blueprint_slug": blueprint_slug,
+            "default_starter_tokens": float(default_starter_tokens),
+        },
+    )
+    return {
+        "tenant_id": str(tenant_id),
+        "id": str(tenant_id),
+        "slug": clean_slug,
+        "name": clean_name,
+        "status": "active",
+        "auth0_org_id": auth0_org_id,
+        "token_balance": final_balance,
+        "blueprint_slug": blueprint_slug,
+    }
+
+
+def list_tenant_users(conn, *, tenant_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select user_id, email, display_name, status, first_seen_at, last_seen_at
+            from tenant_users
+            where tenant_id = %s
+            """,
+            (tenant_id,),
+        )
+        user_rows = cur.fetchall()
+        cur.execute(
+            """
+            select m.user_id, g.id, g.slug, g.name, g.is_tenant_admin
+            from rbac_group_members m
+            join rbac_groups g
+              on g.id = m.group_id and g.tenant_id = m.tenant_id
+            where m.tenant_id = %s
+            order by g.slug
+            """,
+            (tenant_id,),
+        )
+        membership_rows = cur.fetchall()
+
+    merged: dict[str, dict[str, Any]] = {}
+    for row in user_rows:
+        merged[row["user_id"]] = {
+            "user_id": row["user_id"],
+            "email": row["email"],
+            "display_name": row["display_name"],
+            "status": row["status"],
+            "groups": [],
+            "first_seen_at": row.get("first_seen_at"),
+            "last_seen_at": row.get("last_seen_at"),
+        }
+    for row in membership_rows:
+        user_id = row["user_id"]
+        if user_id not in merged:
+            merged[user_id] = {
+                "user_id": user_id,
+                "email": None,
+                "display_name": None,
+                "status": "active",
+                "groups": [],
+                "first_seen_at": None,
+                "last_seen_at": None,
+            }
+        merged[user_id]["groups"].append(
+            {
+                "id": str(row["id"]),
+                "slug": row["slug"],
+                "name": row["name"],
+                "is_tenant_admin": bool(row["is_tenant_admin"]),
+            }
+        )
+
+    results = sorted(
+        merged.values(),
+        key=lambda item: ((item.get("email") or "").lower(), item["user_id"]),
+    )
+    for item in results:
+        item["first_seen_at"] = _iso(item.get("first_seen_at"))
+        item["last_seen_at"] = _iso(item.get("last_seen_at"))
+    return results
+
+
+def remove_tenant_user(conn, *, auth: AuthContext, user_id: str) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    _assert_tenant_has_admin_after(
+        conn,
+        tenant_id=auth.tenant_id,
+        exclude_user_id=user_id,
+    )
+
+    auth0_org_id = _tenant_auth0_org_id(conn, auth.tenant_id)
+    if auth0_org_id:
+        auth0_mgmt.remove_organization_member(
+            auth0_org_id=auth0_org_id,
+            user_id=user_id,
+        )
+
+    revoked_oauth_grants = 0
+    revoked_api_keys = 0
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            delete from rbac_group_members
+            where tenant_id = %s and user_id = %s
+            """,
+            (auth.tenant_id, user_id),
+        )
+        cur.execute(
+            """
+            delete from tenant_users
+            where tenant_id = %s and user_id = %s
+            """,
+            (auth.tenant_id, user_id),
+        )
+        cur.execute(
+            """
+            update mcp_oauth_grants
+            set revoked_at = now()
+            where tenant_id = %s and user_id = %s and revoked_at is null
+            """,
+            (auth.tenant_id, user_id),
+        )
+        revoked_oauth_grants = cur.rowcount
+        cur.execute(
+            """
+            update api_keys
+            set revoked_at = now()
+            where tenant_id = %s and user_id = %s and revoked_at is null
+            """,
+            (auth.tenant_id, user_id),
+        )
+        revoked_api_keys = cur.rowcount
+
+    emit_security_audit(
+        "rbac.user.removed",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={
+            "removed_user_id": user_id,
+            "revoked_oauth_grants": revoked_oauth_grants,
+            "revoked_api_keys": revoked_api_keys,
+        },
+    )
+    return {
+        "ok": True,
+        "removed_user_id": user_id,
+        "revoked_oauth_grants": revoked_oauth_grants,
+        "revoked_api_keys": revoked_api_keys,
+    }
+
+
+def list_tenant_invitations(conn, *, tenant_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, email, group_ids, auth0_invitation_id, invite_url, invited_by,
+                   status, expires_at, accepted_by_user_id, accepted_at, created_at
+            from tenant_invitations
+            where tenant_id = %s
+            order by created_at desc
+            """,
+            (tenant_id,),
+        )
+        rows = cur.fetchall()
+    return [
+        _serialize_tenant_invitation(conn, tenant_id=tenant_id, row=row) for row in rows
+    ]
+
+
+def create_tenant_invitation(
+    conn,
+    *,
+    auth: AuthContext,
+    email: str,
+    group_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    clean_email = email.strip().lower()
+    if "@" not in clean_email:
+        raise NodeValidationError("email must contain @")
+
+    resolved_group_ids = _resolve_invitation_groups(
+        conn,
+        tenant_id=auth.tenant_id,
+        group_ids=group_ids,
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from tenant_invitations
+            where tenant_id = %s and lower(email) = %s and status = 'pending'
+            """,
+            (auth.tenant_id, clean_email),
+        )
+        if cur.fetchone():
+            raise NodeValidationError(
+                "A pending invitation already exists for this email"
+            )
+
+    tenant_slug, auth0_org_id = _tenant_slug_and_org(conn, auth.tenant_id)
+    org_id = auth0_org_id or f"org_local_{tenant_slug}"
+    inv = auth0_mgmt.create_organization_invitation(
+        auth0_org_id=org_id,
+        inviter_name=auth.display_name or auth.email or auth.actor_id,
+        invitee_email=clean_email,
+    )
+
+    invitation_id = uuid7()
+    expires_at = inv.get("expires_at")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            insert into tenant_invitations (
+              id, tenant_id, email, group_ids, auth0_invitation_id, invite_url,
+              invited_by, status, expires_at
+            ) values (%s, %s, %s, %s, %s, %s, %s, 'pending', coalesce(%s, now() + interval '7 days'))
+            returning id, email, group_ids, auth0_invitation_id, invite_url, invited_by,
+                      status, expires_at, accepted_by_user_id, accepted_at, created_at
+            """,
+            (
+                invitation_id,
+                auth.tenant_id,
+                clean_email,
+                resolved_group_ids,
+                str(inv.get("id") or ""),
+                inv.get("invitation_url"),
+                auth.actor_id,
+                expires_at,
+            ),
+        )
+        row = cur.fetchone()
+
+    emit_security_audit(
+        "rbac.invitation.created",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"invitation_id": str(invitation_id), "email": clean_email},
+    )
+    return _serialize_tenant_invitation(conn, tenant_id=auth.tenant_id, row=row)
+
+
+def revoke_tenant_invitation(
+    conn,
+    *,
+    auth: AuthContext,
+    invitation_id: UUID,
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, email, group_ids, auth0_invitation_id, invite_url, invited_by,
+                   status, expires_at, accepted_by_user_id, accepted_at, created_at
+            from tenant_invitations
+            where tenant_id = %s and id = %s
+            for update
+            """,
+            (auth.tenant_id, invitation_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"invitation not found: {invitation_id}")
+
+        cur.execute(
+            """
+            update tenant_invitations
+            set status = 'revoked', updated_at = now()
+            where tenant_id = %s and id = %s
+            returning id, email, group_ids, auth0_invitation_id, invite_url, invited_by,
+                      status, expires_at, accepted_by_user_id, accepted_at, created_at
+            """,
+            (auth.tenant_id, invitation_id),
+        )
+        updated = cur.fetchone()
+
+    auth0_org_id = _tenant_auth0_org_id(conn, auth.tenant_id)
+    auth0_invitation_id = row.get("auth0_invitation_id")
+    if auth0_invitation_id and auth0_org_id:
+        auth0_mgmt.revoke_organization_invitation(
+            auth0_org_id=auth0_org_id,
+            auth0_invitation_id=str(auth0_invitation_id),
+        )
+
+    emit_security_audit(
+        "rbac.invitation.revoked",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"invitation_id": str(invitation_id), "email": row["email"]},
+    )
+    return _serialize_tenant_invitation(
+        conn,
+        tenant_id=auth.tenant_id,
+        row=updated or row,
+    )
+
+
+def list_sso_connections(conn, *, tenant_id: UUID) -> list[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, name, display_name, strategy, auth0_connection_id, status, domains,
+                   show_as_button, assign_membership_on_login, ticket_url, ticket_expires_at,
+                   metadata, created_by, created_at, updated_at
+            from tenant_sso_connections
+            where tenant_id = %s
+            order by created_at desc
+            """,
+            (tenant_id,),
+        )
+        rows = cur.fetchall()
+    return [_serialize_sso_connection(row) for row in rows]
+
+
+def create_sso_connection(
+    conn,
+    *,
+    auth: AuthContext,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    display_name = str(body.get("display_name") or "").strip()
+    if not display_name:
+        raise NodeValidationError("display_name is required")
+
+    raw_name = body.get("name")
+    if raw_name is None or not str(raw_name).strip():
+        name = _validate_sso_connection_name(_slugify(display_name))
+    else:
+        name = _validate_sso_connection_name(str(raw_name))
+
+    strategy = str(body.get("strategy") or "").strip().lower()
+    if strategy not in VALID_SSO_STRATEGIES:
+        raise NodeValidationError(
+            f"strategy must be one of: {', '.join(VALID_SSO_STRATEGIES)}"
+        )
+
+    domains = _normalize_sso_domains(body.get("domains"))
+    show_as_button = bool(body.get("show_as_button", True))
+    assign_membership_on_login = bool(body.get("assign_membership_on_login", True))
+    options = body.get("options")
+    if options is not None and not isinstance(options, dict):
+        raise NodeValidationError("options must be an object")
+
+    tenant_slug, auth0_org_id = _tenant_slug_and_org(conn, auth.tenant_id)
+    org_id = auth0_org_id or f"org_local_{tenant_slug}"
+    created = auth0_mgmt.create_enterprise_sso_connection(
+        auth0_org_id=org_id,
+        tenant_slug=tenant_slug,
+        name=name,
+        display_name=display_name,
+        strategy=strategy,
+        domains=domains,
+        show_as_button=show_as_button,
+        assign_membership_on_login=assign_membership_on_login,
+        options=options,
+    )
+
+    connection_id = uuid7()
+    status = created.get("status") or "pending_setup"
+    metadata = created.get("metadata") or {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                insert into tenant_sso_connections (
+                  id, tenant_id, name, display_name, strategy, auth0_connection_id, status,
+                  domains, show_as_button, assign_membership_on_login, ticket_url,
+                  ticket_expires_at, metadata, created_by
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                returning id, name, display_name, strategy, auth0_connection_id, status,
+                          domains, show_as_button, assign_membership_on_login, ticket_url,
+                          ticket_expires_at, metadata, created_by, created_at, updated_at
+                """,
+                (
+                    connection_id,
+                    auth.tenant_id,
+                    name,
+                    display_name,
+                    strategy,
+                    created.get("auth0_connection_id"),
+                    status,
+                    domains,
+                    show_as_button,
+                    assign_membership_on_login,
+                    created.get("ticket_url"),
+                    created.get("ticket_expires_at"),
+                    db.jsonb(metadata),
+                    auth.actor_id,
+                ),
+            )
+            row = cur.fetchone()
+    except UniqueViolation as exc:
+        raise NodeValidationError("SSO connection name already exists") from exc
+
+    emit_security_audit(
+        "rbac.sso_connection.created",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"connection_id": str(connection_id), "name": name, "strategy": strategy},
+    )
+    return _serialize_sso_connection(row)
+
+
+def update_sso_connection(
+    conn,
+    *,
+    auth: AuthContext,
+    connection_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, name, display_name, strategy, auth0_connection_id, status, domains,
+                   show_as_button, assign_membership_on_login, ticket_url, ticket_expires_at,
+                   metadata, created_by, created_at, updated_at
+            from tenant_sso_connections
+            where tenant_id = %s and id = %s
+            for update
+            """,
+            (auth.tenant_id, connection_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"SSO connection not found: {connection_id}")
+
+    status = body.get("status")
+    if status is not None:
+        status = str(status).strip().lower()
+        if status not in VALID_SSO_STATUSES:
+            raise NodeValidationError(
+                f"status must be one of: {', '.join(VALID_SSO_STATUSES)}"
+            )
+
+    display_name = body.get("display_name")
+    if display_name is not None:
+        display_name = str(display_name).strip()
+        if not display_name:
+            raise NodeValidationError("display_name must be non-empty")
+
+    domains = None
+    if "domains" in body:
+        domains = _normalize_sso_domains(body.get("domains"))
+
+    show_as_button = body.get("show_as_button")
+    if show_as_button is not None:
+        show_as_button = bool(show_as_button)
+    assign_membership_on_login = body.get("assign_membership_on_login")
+    if assign_membership_on_login is not None:
+        assign_membership_on_login = bool(assign_membership_on_login)
+
+    tenant_slug, auth0_org_id = _tenant_slug_and_org(conn, auth.tenant_id)
+    org_id = auth0_org_id or f"org_local_{tenant_slug}"
+    auth0_connection_id = row.get("auth0_connection_id")
+    if auth0_connection_id:
+        updated_remote = auth0_mgmt.update_enterprise_sso_connection(
+            auth0_org_id=org_id,
+            auth0_connection_id=str(auth0_connection_id),
+            display_name=display_name,
+            domains=domains,
+            show_as_button=show_as_button,
+            assign_membership_on_login=assign_membership_on_login,
+            status=status,
+        )
+        if status is None and updated_remote.get("status"):
+            status = updated_remote.get("status")
+
+    updates: list[str] = []
+    params: list[Any] = []
+    if display_name is not None:
+        updates.append("display_name = %s")
+        params.append(display_name)
+    if domains is not None:
+        updates.append("domains = %s")
+        params.append(domains)
+    if show_as_button is not None:
+        updates.append("show_as_button = %s")
+        params.append(show_as_button)
+    if assign_membership_on_login is not None:
+        updates.append("assign_membership_on_login = %s")
+        params.append(assign_membership_on_login)
+    if status is not None:
+        updates.append("status = %s")
+        params.append(status)
+    if updates:
+        updates.append("updated_at = now()")
+        params.extend([auth.tenant_id, connection_id])
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                update tenant_sso_connections
+                set {', '.join(updates)}
+                where tenant_id = %s and id = %s
+                returning id, name, display_name, strategy, auth0_connection_id, status,
+                          domains, show_as_button, assign_membership_on_login, ticket_url,
+                          ticket_expires_at, metadata, created_by, created_at, updated_at
+                """,
+                params,
+            )
+            row = cur.fetchone()
+
+    emit_security_audit(
+        "rbac.sso_connection.updated",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"connection_id": str(connection_id), "name": row["name"]},
+    )
+    return _serialize_sso_connection(row)
+
+
+def delete_sso_connection(
+    conn,
+    *,
+    auth: AuthContext,
+    connection_id: UUID,
+) -> dict[str, Any]:
+    if not auth.is_admin:
+        raise NodePermissionError("tenant admin required")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, name, auth0_connection_id
+            from tenant_sso_connections
+            where tenant_id = %s and id = %s
+            for update
+            """,
+            (auth.tenant_id, connection_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise NodeNotFoundError(f"SSO connection not found: {connection_id}")
+
+    tenant_slug, auth0_org_id = _tenant_slug_and_org(conn, auth.tenant_id)
+    org_id = auth0_org_id or f"org_local_{tenant_slug}"
+    auth0_connection_id = row.get("auth0_connection_id")
+    if auth0_connection_id:
+        auth0_mgmt.delete_enterprise_sso_connection(
+            auth0_org_id=org_id,
+            auth0_connection_id=str(auth0_connection_id),
+        )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            delete from tenant_sso_connections
+            where tenant_id = %s and id = %s
+            """,
+            (auth.tenant_id, connection_id),
+        )
+
+    emit_security_audit(
+        "rbac.sso_connection.deleted",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"connection_id": str(connection_id), "name": row["name"]},
+    )
+    return {"ok": True, "deleted_connection_id": str(connection_id)}
 
 
 _TEMPLATE_SELECT_COLUMNS = """
@@ -2189,6 +3179,16 @@ def create_agent(
 
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
     sme.sync_agent_sme_flag(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    if connection_id:
+        emit_security_audit(
+            "secrets.attached",
+            tenant_id=auth.tenant_id,
+            actor_id=auth.actor_id,
+            detail={
+                "agent_id": str(agent_id),
+                "connection_id": str(connection_id),
+            },
+        )
     return get_agent_detail(conn, auth=auth, agent_id=agent_id)
 
 
@@ -2765,6 +3765,16 @@ def create_agent_version(
             )
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
     sme.sync_agent_sme_flag(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    if new_connection_id:
+        emit_security_audit(
+            "secrets.attached",
+            tenant_id=auth.tenant_id,
+            actor_id=auth.actor_id,
+            detail={
+                "agent_id": str(agent_id),
+                "connection_id": str(new_connection_id),
+            },
+        )
     return {
         "agent_id": str(agent_id),
         "agent_version_id": str(new_version_id),

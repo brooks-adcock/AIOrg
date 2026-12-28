@@ -14,6 +14,9 @@ import {
 } from '../components/ui/primitives'
 import {
   apiFetch,
+  createBackofficeTenant,
+  fetchSignupSettings,
+  updateSignupSettings,
   type StatusBanner,
   type TenantDetail,
   type TenantSummary,
@@ -26,6 +29,20 @@ import {
   reasonValid,
 } from '../lib/format'
 import { cn } from '../lib/utils'
+
+const DEFAULT_BLUEPRINT_SLUG = 'b2b_saas_default'
+const FALLBACK_BLUEPRINTS = [{ slug: DEFAULT_BLUEPRINT_SLUG, name: 'B2B SaaS Default' }]
+
+function nameToSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+const selectClassName =
+  'w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
 
 export function TenantsTab({
   staffEmail,
@@ -51,6 +68,23 @@ export function TenantsTab({
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false)
   const [purgeConfirmSlug, setPurgeConfirmSlug] = useState('')
 
+  const [editedDefaultTokens, setEditedDefaultTokens] = useState<string | null>(null)
+  const [editedAllowSelfSignup, setEditedAllowSelfSignup] = useState<boolean | null>(null)
+  const [signupReason, setSignupReason] = useState('')
+
+  const [createName, setCreateName] = useState('')
+  const [createSlug, setCreateSlug] = useState('')
+  const [slugTouched, setSlugTouched] = useState(false)
+  const [editedInitialTokens, setEditedInitialTokens] = useState<string | null>(null)
+  const [createBlueprint, setCreateBlueprint] = useState(DEFAULT_BLUEPRINT_SLUG)
+  const [createAdminEmail, setCreateAdminEmail] = useState('')
+  const [createReason, setCreateReason] = useState('')
+
+  const signupSettingsQuery = useQuery({
+    queryKey: ['backoffice', 'signup-settings', staffEmail],
+    queryFn: () => fetchSignupSettings(staffEmail),
+  })
+
   const tenantsQuery = useQuery({
     queryKey: ['backoffice', 'tenants', staffEmail],
     queryFn: () => apiFetch<{ tenants: TenantSummary[] }>('/v1/backoffice/tenants', staffEmail),
@@ -69,7 +103,46 @@ export function TenantsTab({
     void queryClient.invalidateQueries({ queryKey: ['backoffice', 'overview'] })
     void queryClient.invalidateQueries({ queryKey: ['backoffice', 'margins'] })
     void queryClient.invalidateQueries({ queryKey: ['backoffice', 'audit'] })
+    void queryClient.invalidateQueries({ queryKey: ['backoffice', 'signup-settings'] })
   }
+
+  const updateSignupSettingsMutation = useMutation({
+    mutationFn: (payload: {
+      default_starter_tokens?: number
+      allow_self_signup?: boolean
+      reason: string
+    }) => updateSignupSettings(staffEmail, payload),
+    onSuccess: () => {
+      setEditedDefaultTokens(null)
+      setEditedAllowSelfSignup(null)
+      setSignupReason('')
+      void queryClient.invalidateQueries({ queryKey: ['backoffice', 'signup-settings'] })
+      void queryClient.invalidateQueries({ queryKey: ['backoffice', 'audit'] })
+      onBanner({ kind: 'success', message: 'Signup and starter credit settings saved.' })
+    },
+    onError: (err: Error) => onBanner({ kind: 'error', message: err.message }),
+  })
+
+  const createTenantMutation = useMutation({
+    mutationFn: (payload: Parameters<typeof createBackofficeTenant>[1]) =>
+      createBackofficeTenant(staffEmail, payload),
+    onSuccess: (data) => {
+      invalidateAll()
+      handleSelectTenant(data.tenant_id)
+      setCreateName('')
+      setCreateSlug('')
+      setSlugTouched(false)
+      setEditedInitialTokens(null)
+      setCreateBlueprint(DEFAULT_BLUEPRINT_SLUG)
+      setCreateAdminEmail('')
+      setCreateReason('')
+      onBanner({
+        kind: 'success',
+        message: `Tenant "${data.name}" created (${data.slug}) with ${formatNumber(data.token_balance, 0)} starter tokens.`,
+      })
+    },
+    onError: (err: Error) => onBanner({ kind: 'error', message: err.message }),
+  })
 
   const updateMargin = useMutation({
     mutationFn: (payload: { tenantId: string; margin_pct: number | null; reason: string }) =>
@@ -185,6 +258,41 @@ export function TenantsTab({
 
   const parsedPurgeDays = Math.max(1, Number.parseInt(purgeDays, 10) || 30)
 
+  const signupSettings = signupSettingsQuery.data
+  const defaultStarterTokensDisplay =
+    editedDefaultTokens ??
+    (signupSettings?.default_starter_tokens != null
+      ? String(signupSettings.default_starter_tokens)
+      : '')
+  const allowSelfSignupDisplay =
+    editedAllowSelfSignup ?? signupSettings?.allow_self_signup ?? false
+  const signupModeLabel = allowSelfSignupDisplay
+    ? 'Self-Signup Enabled'
+    : 'Early Access — Self-Signup Disabled'
+  const parsedDefaultStarterTokens = Number(defaultStarterTokensDisplay)
+  const canSaveSignupSettings =
+    reasonValid(signupReason) &&
+    defaultStarterTokensDisplay.trim() !== '' &&
+    Number.isFinite(parsedDefaultStarterTokens) &&
+    parsedDefaultStarterTokens >= 0 &&
+    !updateSignupSettingsMutation.isPending
+
+  const initialTokensDisplay =
+    editedInitialTokens ??
+    (signupSettings?.default_starter_tokens != null
+      ? String(signupSettings.default_starter_tokens)
+      : '')
+  const availableBlueprints =
+    signupSettings?.available_blueprints?.length
+      ? signupSettings.available_blueprints
+      : FALLBACK_BLUEPRINTS
+
+  const canCreateTenant =
+    createName.trim() !== '' &&
+    createSlug.trim() !== '' &&
+    reasonValid(createReason) &&
+    !createTenantMutation.isPending
+
   function handleSelectTenant(tenantId: string) {
     onSelectTenant(tenantId)
     setMarginOverrideInput(null)
@@ -198,6 +306,186 @@ export function TenantsTab({
 
   return (
     <div className="space-y-6">
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card data-testid="backoffice-signup-settings-card">
+          <CardHeader
+            title="Onboarding & Starter Credit Settings"
+            description={
+              signupSettingsQuery.isLoading
+                ? 'Loading signup settings…'
+                : `Default starter tokens: ${signupSettings ? formatNumber(signupSettings.default_starter_tokens, 0) : '—'} · ${signupModeLabel}`
+            }
+          />
+          <div className="space-y-3 p-4">
+            {signupSettingsQuery.isError ? (
+              <div className="text-sm text-destructive">{signupSettingsQuery.error.message}</div>
+            ) : (
+              <>
+                <div>
+                  <label className="mb-1 block text-xs text-muted-foreground">
+                    Default starter tokens (AIOrg)
+                  </label>
+                  <TextInput
+                    data-testid="signup-default-tokens-input"
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={defaultStarterTokensDisplay}
+                    onChange={(e) => setEditedDefaultTokens(e.target.value)}
+                  />
+                </div>
+                <label className="flex cursor-pointer items-start gap-2 text-sm text-foreground">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-4 w-4 rounded border border-input"
+                    data-testid="signup-allow-self-signup-checkbox"
+                    checked={allowSelfSignupDisplay}
+                    onChange={(e) => setEditedAllowSelfSignup(e.target.checked)}
+                  />
+                  <span>
+                    Allow self-service tenant signup
+                    <span className="mt-0.5 block text-xs text-muted-foreground">
+                      {signupModeLabel}
+                    </span>
+                  </span>
+                </label>
+                <div>
+                  <label className="mb-1 block text-xs text-muted-foreground">
+                    Audit reason (required)
+                  </label>
+                  <TextInput
+                    data-testid="signup-settings-reason-input"
+                    placeholder="Reason for signup settings change"
+                    value={signupReason}
+                    onChange={(e) => setSignupReason(e.target.value)}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  data-testid="save-signup-settings-btn"
+                  disabled={!canSaveSignupSettings}
+                  onClick={() =>
+                    updateSignupSettingsMutation.mutate({
+                      default_starter_tokens: parsedDefaultStarterTokens,
+                      allow_self_signup: allowSelfSignupDisplay,
+                      reason: signupReason.trim(),
+                    })
+                  }
+                >
+                  {updateSignupSettingsMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : null}
+                  Save Settings
+                </Button>
+              </>
+            )}
+          </div>
+        </Card>
+
+        <Card data-testid="backoffice-create-tenant-card">
+          <CardHeader
+            title="Create EA Tenant"
+            description="Provision an Early Access tenant with starter credits and optional admin invite."
+          />
+          <div className="space-y-3 p-4">
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">Tenant name</label>
+              <TextInput
+                data-testid="create-tenant-name-input"
+                placeholder="Acme Corp"
+                value={createName}
+                onChange={(e) => {
+                  const name = e.target.value
+                  setCreateName(name)
+                  if (!slugTouched) setCreateSlug(nameToSlug(name))
+                }}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">Slug</label>
+              <TextInput
+                data-testid="create-tenant-slug-input"
+                value={createSlug}
+                onChange={(e) => {
+                  setSlugTouched(true)
+                  setCreateSlug(e.target.value)
+                }}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">Initial tokens</label>
+              <TextInput
+                data-testid="create-tenant-tokens-input"
+                type="number"
+                min="0"
+                step="1"
+                value={initialTokensDisplay}
+                onChange={(e) => setEditedInitialTokens(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">Blueprint</label>
+              <select
+                data-testid="create-tenant-blueprint-select"
+                className={selectClassName}
+                value={createBlueprint}
+                onChange={(e) => setCreateBlueprint(e.target.value)}
+              >
+                {availableBlueprints.map((bp) => (
+                  <option key={bp.slug} value={bp.slug}>
+                    {bp.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">
+                Admin email (optional)
+              </label>
+              <TextInput
+                data-testid="create-tenant-admin-email-input"
+                type="email"
+                placeholder="founder@acme.example"
+                value={createAdminEmail}
+                onChange={(e) => setCreateAdminEmail(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">
+                Audit reason (required)
+              </label>
+              <TextInput
+                data-testid="create-tenant-reason-input"
+                placeholder="Early Access onboarding"
+                value={createReason}
+                onChange={(e) => setCreateReason(e.target.value)}
+              />
+            </div>
+            <Button
+              type="button"
+              data-testid="create-tenant-submit-btn"
+              disabled={!canCreateTenant}
+              onClick={() => {
+                const parsedInitial = Number(initialTokensDisplay)
+                createTenantMutation.mutate({
+                  name: createName.trim(),
+                  slug: createSlug.trim(),
+                  reason: createReason.trim(),
+                  blueprint_slug: createBlueprint,
+                  ...(createAdminEmail.trim() ? { admin_email: createAdminEmail.trim() } : {}),
+                  ...(Number.isFinite(parsedInitial) ? { initial_tokens: parsedInitial } : {}),
+                })
+              }}
+            >
+              {createTenantMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : null}
+              Create Tenant
+            </Button>
+          </div>
+        </Card>
+      </div>
+
       <Card>
         <CardHeader
           title="Tenants"
@@ -315,6 +603,15 @@ export function TenantsTab({
               ) : null}
 
               <div className="grid gap-3 rounded-md border border-border bg-muted/20 p-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <div className="text-muted-foreground">Auth0 Org ID</div>
+                  <div
+                    className="mt-0.5 font-mono text-foreground"
+                    data-testid="tenant-detail-auth0-org-id"
+                  >
+                    {detail.auth0_org_id || '—'}
+                  </div>
+                </div>
                 <div>
                   <div className="text-muted-foreground">Stripe Customer</div>
                   <div className="mt-0.5 font-mono text-foreground">

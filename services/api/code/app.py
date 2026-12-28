@@ -10,7 +10,21 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from specialist_agents.registry import load_builtin_handlers
-from handlers import access_tokens, backoffice, billing, chat, crm, embed, graph, health, mcp, nodes, reports, secrets
+from handlers import (
+    access_tokens,
+    auth,
+    backoffice,
+    billing,
+    chat,
+    crm,
+    embed,
+    graph,
+    health,
+    mcp,
+    nodes,
+    reports,
+    secrets,
+)
 
 
 class EmbedCorsPassThroughMiddleware(BaseHTTPMiddleware):
@@ -45,6 +59,8 @@ def create_app() -> FastAPI:
             "http://localhost:3002",
             "http://127.0.0.1:3002",
             "https://backoffice.aiorg.ceptionlabs.ai",
+            "https://app.aiorg.ceptionlabs.ai",
+            "https://aiorg.ceptionlabs.ai",
         ],
         allow_credentials=False,
         allow_methods=["*"],
@@ -55,6 +71,7 @@ def create_app() -> FastAPI:
     app.add_middleware(EmbedCorsPassThroughMiddleware)
 
     app.include_router(health.router)
+    app.include_router(auth.router)
     app.include_router(chat.router)
     app.include_router(embed.router)
     app.include_router(graph.router)

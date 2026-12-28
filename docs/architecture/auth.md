@@ -52,11 +52,10 @@ Groups (`rbac_groups`) can be assigned permissions at two scopes:
   - `Accounts & Prospects`
   - `Reports`
 - **Admin & tenant settings (below divider):**
-  - `Users & Access` *(tenant-admin gated for group CRUD; all authenticated users see identity + personal MCP/API tabs)* — three in-view tabs (`users-access-view.tsx`):
-    1. **Groups & Permissions:** Tenant admins manage `rbac_groups`, members, and `rbac_swimlane_permissions`; non-admins see read-only identity + resolved swimlane access.
+  - `Users & Access` *(tenant-admin gated for group CRUD, invitations, SSO, and member removal; all authenticated users see identity + personal MCP/API tabs)* — three in-view tabs (`users-access-view.tsx`):
+    1. **Groups & Permissions:** Tenant admins manage `rbac_groups` (including nullable `idp_group_name` for SSO group-claim mapping), swimlane defaults, **team members** (`GET/DELETE /v1/rbac/users`), **invitations** (`GET/POST/DELETE /v1/rbac/invitations`), and **Enterprise SSO connections** (`GET/POST/PATCH/DELETE /v1/rbac/sso-connections`); non-admins see read-only identity + resolved swimlane access.
     2. **MCP Access:** MCP server URL, tenant `mcp_policy` ceiling (admin), personal OAuth grant list/revoke, org-wide grant audit (admin).
     3. **API & Docs:** Tenant `api_policy` ceiling (admin), Personal API Key create/revoke, org-wide key audit (admin), and in-app OpenAPI explorer (`GET /openapi.json`).
-  - Auth0-backed **Users / SSO** flows (invite, Enterprise connections) remain planned on this surface; shipped UI focuses on Postgres RBAC + external access tokens.
   - `Usage & Billing`
 
 ---
@@ -68,8 +67,9 @@ Groups (`rbac_groups`) can be assigned permissions at two scopes:
 | Field | Default | Meaning |
 |---|---|---|
 | `tenant_id`, `actor_id`, `tenant_slug`, `mode` | — | Resolved tenant + principal |
+| `email`, `display_name` | `None` | Directory metadata from JWT claims or dev headers; upserted to `tenant_users` on each session resolution |
 | `group_ids`, `group_slugs` | `()` | RBAC group membership |
-| `is_admin`, `can_manage_secrets` | `True` in dev bypass | From `rbac_groups` flags |
+| `is_admin`, `can_manage_secrets` | `True` in dev bypass | From `rbac_groups` flags (`is_tenant_admin` property aliases `is_admin`) |
 | `token_scope` | `'read_write'` | Effective OAuth/PAT scope after tenant policy ceiling (`read_only \| read_write`) |
 | `auth_channel` | `'session'` | `'session'` (JWT/dev headers), `'mcp_oauth'`, or `'api_key'` |
 
@@ -77,8 +77,58 @@ Groups (`rbac_groups`) can be assigned permissions at two scopes:
 
 1. **`Authorization: Bearer …` with `aiorg_mcp_` or `aiorg_pat_` prefix:** `_resolve_aiorg_bearer` hashes the secret and calls `SECURITY DEFINER` resolvers (`resolve_mcp_oauth_grant_by_access_hash`, `resolve_api_key_by_hash`), applies `effective_scope(requested, tenant_policy)`, reloads RBAC membership for `user_id` (falling back to stored `group_slugs` on the grant/key row), and sets `auth_channel` to `mcp_oauth` or `api_key`. Revoked/expired tokens and `disabled` tenant policies fail closed (`401` / `403`).
 2. **Otherwise:** `get_identity_provider().resolve(...)`:
-   - **`AUTH_MODE=dev_bypass` (local only; fail-closed in `APP_ENV=prod`):** Tenant from `X-Tenant-Slug` (default `dogfood`), user from `X-Dev-User-Id`, optional `X-Dev-Group-Slug` override. Ignores non-AIOrg Bearer tokens.
-   - **`AUTH_MODE=auth0` (production):** Verifies Auth0 RS256 JWT via JWKS, resolves `tenants.id` from `org_id`, `sub` → `actor_id`, syncs mapped IdP groups into `rbac_group_members`.
+   - **`AUTH_MODE=dev_bypass` (local only; fail-closed in `APP_ENV=prod`):** Tenant from `X-Tenant-Slug` (default `dogfood`), user from `X-Dev-User-Id`, optional `X-Dev-Group-Slug`, `X-Dev-Email`, and `X-Dev-Name`. Upserts `tenant_users`, auto-claims pending `tenant_invitations` by email, then loads RBAC membership. Ignores non-AIOrg Bearer tokens.
+   - **`AUTH_MODE=auth0` (production):** See **Auth0 JWT verification** below.
+
+`get_auth_context` is **strictly tenant-scoped**: tokens without a resolvable active `org_id` → `403` on tenant `/v1/*` routes.
+
+### `OnboardingPrincipal` (pre-tenant auth)
+
+`get_onboarding_principal` and `get_me_context` authenticate a valid session **without** requiring `org_id`, used only by `POST /v1/onboarding/tenant` and `GET /v1/auth/me`. Org-less Auth0 users receive `needs_onboarding: true` from `/v1/auth/me`; all other `/v1/*` routes keep using `get_auth_context` and fail closed when `org_id` is missing.
+
+### Auth0 JWT verification (`Auth0IdentityProvider.resolve`)
+
+Production customer sessions (`AUTH_MODE=auth0`, audience `AUTH0_AUDIENCE`):
+
+1. **`Authorization: Bearer <jwt>`** (not `aiorg_pat_*` / `aiorg_mcp_*`).
+2. **RS256 verify** via cached `PyJWKClient` against `https://{AUTH0_DOMAIN}/.well-known/jwks.json`, checking `iss`, `aud`, and `exp`. Failures → `401` + `emit_security_audit("auth.jwt_invalid", outcome="denied")`.
+3. Extract `sub` → `actor_id`; `email` / `name` from standard or namespaced claims (`https://aiorg.ceptionlabs.ai/email`, `.../name`); `org_id`; IdP `groups` from `groups` or `https://aiorg.ceptionlabs.ai/groups`.
+4. **`resolve_tenant_by_auth0_org_id(org_id)`** (`SECURITY DEFINER`). Unknown org → `403`; `tenants.status != 'active'` → `403` (`auth.tenant_suspended`).
+5. Under tenant RLS: **upsert `tenant_users`** (`last_seen_at`, reject `status = 'suspended'` with `403`).
+6. **Auto-claim invitations:** pending `tenant_invitations` matching verified `email` insert `rbac_group_members` for each `group_ids` entry and mark invitation `accepted`.
+7. **IdP group sync** (when JWT carries a `groups` list): for `rbac_groups` with non-empty `idp_group_name`, add/remove `rbac_group_members` to match the claim; groups with `idp_group_name IS NULL` are untouched (manual assignments preserved).
+8. Load effective `group_ids`, `is_admin`, and `can_manage_secrets`; return `AuthContext` with `mode="auth0"`.
+
+Post-Login Action (`scripts/setup_auth0.py` → `aiorg-enrich-token-claims`) stamps namespaced `email`, `email_verified`, `name`, and `groups` onto access tokens because Auth0 omits profile claims on custom API audiences by default.
+
+### One-time Auth0 bootstrap (`scripts/setup_auth0.py`)
+
+Host-side idempotent setup (modelled on `scripts/setup_stripe_sandbox.py`), run with Dashlane-resolved Management credentials:
+
+`eval "$(devops/resolve_secrets.sh local)" && ./scripts/setup_auth0.py`
+
+Reconciles Customer API (`https://api.aiorg.ceptionlabs.ai`) and Backoffice API (`aiorg-backoffice`) resource servers, Customer and Backoffice SPA applications (prod + localhost callback/web-origin URLs), Post-Login Action bound to `post-login`, EA `disable_signup` on `Username-Password-Authentication`, and starter `dogfood` Auth0 Organization (syncing `tenants.auth0_org_id` when `DATABASE_URL` is reachable). Emits a single non-secret JSON summary to stdout.
+
+Runtime Management API calls (`aiorg/auth0_mgmt.py`) cover Organization create/delete, invitations, members, Enterprise SSO connections, and `sync_self_signup_policy` when Backoffice toggles `allow_self_signup`. When Management credentials are unset locally, deterministic synthetic IDs (`org_local_<slug>`, etc.) keep flows testable without network I/O.
+
+### User removal, last-admin lockout & credential revocation
+
+- **`DELETE /v1/rbac/users/{user_id}`** (tenant admin): before removal, verifies at least one distinct user remains in an `is_tenant_admin = true` group; otherwise `400` (`Cannot remove the last tenant administrator`). On success: Auth0 Organization member removal (when `auth0_org_id` present), delete `rbac_group_members` + `tenant_users`, set `revoked_at = now()` on all active `mcp_oauth_grants` and `api_keys` for that user in the tenant.
+- **Group mutations** (`PATCH/DELETE /v1/rbac/groups/{group_id}`): same last-admin guard when demoting/deleting admin groups or replacing admin group membership.
+
+### Self-service Enterprise SSO
+
+Tenant admins manage `tenant_sso_connections` via `/v1/rbac/sso-connections` (strategies: `oidc`, `samlp`, `waad`, `google-apps`, `okta`). Creation calls Auth0 Organization Connections (direct options or self-service `ticket_url`). Connection lifecycle changes emit `rbac.sso_connection.*` security audit events.
+
+### Structured security audit logging (`aiorg/security_audit.py`)
+
+`logging.getLogger("aiorg.security_audit")` emits PII-safe JSON lines (`log_group = "aiorg-prod-security-audit"`) with `event_type`, `tenant_id`, `actor_id`, `ip_address`, `outcome` (`success` | `denied` | `failure`), and redacted `detail`. Wired for auth failures, RBAC group/invitation/user/SSO mutations, secret CRUD, MCP/PAT issuance, and backoffice writes (alongside `backoffice_audit_log`).
+
+### Customer & Backoffice SPA runtime
+
+Both `services/ui` and `services/backoffice` use **`@auth0/auth0-react`** when `AUTH_MODE=auth0` / `VITE_BACKOFFICE_AUTH_MODE=auth0` (Universal Login, PKCE, `getAccessTokenSilently`, Organization `?invitation` + `?organization` forwarding).
+
+**`AUTH_MODE=dev_bypass` (local default):** zero-click auto-login (`dev-admin` on `dogfood` in the customer SPA; `brooks@ceptionlabs.ai` in backoffice) plus a header **User / Dev Switcher** (`AppShell` / backoffice header) that lists personas and tenants from `GET /v1/auth/dev-personas` (`404` in `auth0` mode), switches `X-Tenant-Slug` / `X-Dev-*` headers via a scoped `window.fetch` / `apiFetch` wrapper, invalidates TanStack Query caches, and supports one-click sign-out/sign-in for local gate testing.
 
 ### Read-only token write guard (REST only)
 

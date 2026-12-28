@@ -15,12 +15,14 @@ import { ContextExpandDialog } from '@/components/graph/context-expand-dialog'
 import type { GraphFlowNode } from '@/components/graph/graph-node'
 import { NodeDrawer, type SelectedGraphNode } from '@/components/graph/node-drawer'
 import { OrgGraph } from '@/components/graph/org-graph'
+import { useAuth } from '@/lib/auth'
 import type { NodeKind } from '@/lib/graph-types'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
 type RbacMeResponse = {
   is_admin: boolean
+  is_tenant_admin?: boolean
   can_manage_secrets: boolean
 }
 
@@ -58,6 +60,7 @@ function initialAppView(): AppView {
 
 export default function App() {
   const queryClient = useQueryClient()
+  const { authRevision, activeTenantSlug } = useAuth()
   const [activeView, setActiveView] = useState<AppView>(initialAppView)
 
   useEffect(() => {
@@ -103,8 +106,8 @@ export default function App() {
         if (!res.ok || cancelled) return
         const data = (await res.json()) as RbacMeResponse
         if (cancelled) return
-        setIsAdmin(data.is_admin)
-        setCanManageSecrets(data.can_manage_secrets)
+        setIsAdmin(Boolean(data.is_admin ?? data.is_tenant_admin))
+        setCanManageSecrets(Boolean(data.can_manage_secrets))
       } catch {
         // Keep permissive defaults while API is unavailable.
       }
@@ -112,7 +115,13 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [authRevision, activeTenantSlug])
+
+  useEffect(() => {
+    setDrawerOpen(false)
+    setSelectedNode(null)
+    setDrawerHistory([])
+  }, [activeTenantSlug])
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {

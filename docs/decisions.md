@@ -134,5 +134,25 @@ Decision: Standalone Ception Labs **`services/backoffice`** SPA (`:3002` / `back
 Background/Problem: Ception Labs needs an internal control plane for P&L, AWS cost telemetry, rates/margins, and tenant lifecycle without colliding with customer admin surfaces or bypassing tenant RLS for normal users.
 Decision Reason: Separate origin + JWT audience, staff allowlist, and audited `SECURITY DEFINER` mutations deliver cross-tenant ops while `app_user` RLS stays intact; flag/restore/purge reuses `docs/devops_plan.md` §9.5 with S3/vault cleanup and an idempotent `purged` tombstone.
 
+Decision: Map each customer tenant 1:1 to an **Auth0 Organization** via `tenants.auth0_org_id`, with RS256 JWT verification (`Auth0IdentityProvider.resolve`) resolving `org_id` → tenant through `resolve_tenant_by_auth0_org_id`.
+Background/Problem: Production requires Universal Login, Organization invitations, and Enterprise SSO without a parallel identity store or weakening tenant isolation on `/v1/*`.
+Decision Reason: Auth0 owns authentication and org membership; Postgres RLS stays keyed off resolved `tenant_id`; missing/unknown/inactive orgs fail closed with `403`; one-time `scripts/setup_auth0.py` plus `aiorg/auth0_mgmt.py` provision apps, APIs, Post-Login claims, and org lifecycle.
+
+Decision: **Early Access** provisions customer tenants from Backoffice (`POST /v1/backoffice/tenants`) with **`allow_self_signup = false` by default** and a platform-configurable **`default_starter_tokens`** (`1,000,000` AIOrg Tokens = `$100.00`) applied via `grant_tenant_starter_tokens` after starter graph seeding; post-EA self-signup is a Backoffice toggle (`PATCH /v1/backoffice/signup-settings`) gating `POST /v1/onboarding/tenant`.
+Background/Problem: EA customers must not self-register until product readiness; starter credit must be consistent, auditable, and free of bootstrap seed usage debits.
+Decision Reason: `platform_billing_settings` holds both knobs; Auth0 `disable_signup` / SPA `organization_usage` sync on toggle; starter credit is a single `seed_grant` ledger row after `materialize_starter_graph` wipes bootstrap usage.
+
+Decision: Seed new tenants from declarative **starter graph blueprints** (`aiorg/blueprints/b2b_saas_default.json`, `materialize_starter_graph` / `seed_tenant_starter_graph`): clean topology (empty collections, only `agent-supervisor` enabled), distinct from full `seed_dogfood()` sample data; restrict `POST /v1/seed/dogfood` to the `dogfood` tenant.
+Background/Problem: Hardcoded starter topology in `seed.py` coupled dogfood fixtures to customer onboarding and caused non-dogfood canvases to auto-call dogfood seed endpoints.
+Decision Reason: Versioned JSON blueprints support `blueprint_slug` on Backoffice and self-serve onboarding; dogfood retains rich fixtures for internal dogfooding only.
+
+Decision: Enforce **last-tenant-admin lockout protection** on user removal and admin-group mutations, and on member removal **cascade credential revocation** (`mcp_oauth_grants` + `api_keys` `revoked_at`) for that user in the tenant.
+Background/Problem: Accidental removal of the sole admin bricks tenant governance; removed users could keep MCP/PAT access until token expiry.
+Decision Reason: Server-side counts on `is_tenant_admin` groups return `400` before destructive changes; revocation is immediate and scoped per tenant.
+
+Decision: Tenant admins manage **self-service Enterprise SSO** via `/v1/rbac/sso-connections` (Auth0 Organization Connections + optional self-service `ticket_url`), with **`rbac_groups.idp_group_name`** driving IdP `groups` claim reconciliation into `rbac_group_members` on login (manual groups with null `idp_group_name` unchanged).
+Background/Problem: Enterprise customers need SAML/OIDC without Ception Labs operating their IdP consoles; AIOrg groups must stay tenant-defined while optionally mirroring IdP membership.
+Decision Reason: Auth0 Connections handle protocol setup; Postgres mappings keep resource RBAC in AIOrg; empty-string `idp_group_name` is normalized to `NULL` to avoid clobbering manual membership.
+
 
 

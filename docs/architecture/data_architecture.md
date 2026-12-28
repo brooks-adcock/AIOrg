@@ -32,8 +32,9 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 ## 2. Entity Relationship Overview
 
 ```
-tenants (mcp_policy, api_policy, token_balance, margin_pct, Stripe metadata, auto_reload, status lifecycle)
- ├── platform_billing_settings (singleton default_margin_pct)
+tenants (auth0_org_id, mcp_policy, api_policy, token_balance, margin_pct, Stripe metadata, auto_reload, status lifecycle)
+ ├── platform_billing_settings (singleton default_margin_pct, default_starter_tokens, allow_self_signup)
+ ├── tenant_users | tenant_invitations | tenant_sso_connections (Auth0 directory + Enterprise SSO; tenant RLS)
  ├── provider_base_costs (meter_key → raw_unit_cost_usd)
  ├── billing_ledger_entries (token credits/debits, Stripe idempotency keys)
  ├── backoffice_staff | backoffice_audit_log (staff-only; no app_user table grants)
@@ -951,6 +952,61 @@ Check constraint adds `'cancelled'` (e.g. tenant flag-for-deletion cancels `pend
 
 All functions `SET search_path = public`.
 
+### 3.3 Additive migration: `013_auth0_and_tenant_onboarding.sql`
+
+Shipped in change `26_12_27_auth0`. Adds Auth0 Organization mapping on `tenants`, self-serve signup settings on `platform_billing_settings`, RLS-isolated tenant membership/invitation/SSO tables, and `SECURITY DEFINER` helpers for tenant resolution, onboarding, starter-token grants, and extended backoffice tenant RPCs.
+
+#### `tenants.auth0_org_id`
+
+| Column | Type | Index / constraint |
+|---|---|---|
+| `auth0_org_id` | `text` | `NULL` allowed; unique partial index `idx_tenants_auth0_org_id` on `(auth0_org_id)` where `auth0_org_id is not null` |
+
+Maps each active tenant 1:1 to an Auth0 Organization (`org_id` on customer JWTs). `backoffice_mark_tenant_purged` sets `auth0_org_id = null` on the tombstone row.
+
+#### `platform_billing_settings` — self-serve signup (singleton, **no RLS**)
+
+| Column | Type | Default | Constraint |
+|---|---|---|---|
+| `default_starter_tokens` | `numeric(18, 2)` | `NOT NULL DEFAULT 1000000.00` | `CHECK (default_starter_tokens >= 0)` |
+| `allow_self_signup` | `boolean` | `NOT NULL DEFAULT false` | Governs `create_self_serve_tenant` (`raises self_signup_disabled` when `false`) |
+
+Read via `get_public_signup_settings()` (unauthenticated signup UI) and `backoffice_get_signup_settings()` / `backoffice_update_signup_settings(numeric, boolean, text)` (staff PATCH with audit).
+
+#### `tenant_users` (tenant RLS)
+
+Composite PK `(tenant_id, user_id)`. Columns: `email`, optional `display_name`, `status` (`active` \| `suspended`), `first_seen_at`, `last_seen_at`, `created_at`, `updated_at`. Index `(tenant_id, lower(email))`. `ENABLE` + `FORCE ROW LEVEL SECURITY`; policy `tenant_isolation_policy` on `tenant_id = current_setting('app.current_tenant_id')::uuid`. `GRANT select, insert, update, delete` to `app_user`.
+
+#### `tenant_invitations` (tenant RLS)
+
+PK `id uuid`. FK `tenant_id → tenants`. Columns: `email`, `group_ids uuid[]` (default `{}`), optional `auth0_invitation_id`, `invite_url`, `invited_by`, `status` (`pending` \| `accepted` \| `revoked` \| `expired`), `expires_at` (default `now() + 7 days`), optional `accepted_by_user_id`, `accepted_at`, timestamps. Unique partial index `idx_tenant_invitations_pending_email` on `(tenant_id, lower(email))` where `status = 'pending'`. Same RLS policy and `app_user` grants as `tenant_users`.
+
+#### `tenant_sso_connections` (tenant RLS)
+
+PK `id uuid`. FK `tenant_id → tenants`. Columns: `name`, `display_name`, `strategy` (`oidc` \| `samlp` \| `waad` \| `google-apps` \| `okta`), optional unique `auth0_connection_id`, `status` (`pending_setup` \| `active` \| `disabled`), `domains text[]`, `show_as_button`, `assign_membership_on_login`, optional `ticket_url` / `ticket_expires_at`, `metadata jsonb`, `created_by`, timestamps. `UNIQUE (tenant_id, name)`. Same RLS policy and `app_user` grants.
+
+#### `SECURITY DEFINER` Auth0 & onboarding functions (granted `EXECUTE` to `app_user`)
+
+| Function | Purpose |
+|---|---|
+| `resolve_tenant_by_auth0_org_id(text)` | Cross-tenant lookup of `tenants` by `auth0_org_id` (JWT `org_id` resolution before RLS) |
+| `set_tenant_auth0_org_id(uuid, text)` | Bind `auth0_org_id` under tenant context (`raises tenant context mismatch` if `app.current_tenant_id` is set and differs) |
+| `get_public_signup_settings()` | Returns `allow_self_signup`, `default_starter_tokens` from singleton row |
+| `backoffice_get_signup_settings()` | Staff read of signup settings + `updated_by` / `updated_at` |
+| `backoffice_update_signup_settings(numeric, boolean, text)` | Staff PATCH signup settings |
+| `backoffice_create_tenant(uuid, text, text, text)` | Insert active tenant with `token_balance = 0` and optional `auth0_org_id` |
+| `create_self_serve_tenant(uuid, text, text, text)` | Same insert when `allow_self_signup = true`; else `self_signup_disabled` |
+| `grant_tenant_starter_tokens(uuid, numeric, uuid, text, text)` | Sets `tenants.token_balance`, optional idempotent `billing_ledger_entries` row (`entry_type = 'seed_grant'`) |
+| `list_active_tenants_for_dev()` | Cross-tenant dev switcher list (`status = 'active'`, ordered by `slug`) |
+
+**Updated backoffice tenant RPCs (preserve migration `012` fields):**
+
+- `backoffice_list_tenants()` — JSON rows now include `auth0_org_id`.
+- `backoffice_get_tenant_detail(uuid)` — tenant object includes `auth0_org_id`.
+- `backoffice_mark_tenant_purged(uuid)` — before tombstone, deletes `tenant_sso_connections`, `tenant_invitations`, and `tenant_users` for the tenant (alongside existing purge table list); clears `auth0_org_id` on the `purged` tenant row.
+
+All functions `SET search_path = public`.
+
 ---
 
 ## 4. Row-Level Security (RLS)
@@ -966,7 +1022,8 @@ Every tenant-scoped table enforces database-level isolation. Wrap `current_setti
 -- context_versions, version_sources, context_chunks, version_citations,
 -- graph_node_positions, graph_edge_routes, connector_cursors, external_object_links,
 -- crm_accounts, crm_opportunities, crm_contacts, context_entity_links,
--- mcp_oauth_codes, mcp_oauth_grants, api_keys, chat_threads, chat_messages
+-- mcp_oauth_codes, mcp_oauth_grants, api_keys, chat_threads, chat_messages,
+-- tenant_users, tenant_invitations, tenant_sso_connections
 -- (mcp_oauth_clients is intentionally global — no RLS)
 
 alter table contexts enable row level security;

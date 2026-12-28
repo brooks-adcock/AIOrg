@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aiorg import backoffice, db
 from aiorg.backoffice_auth import BackofficeStaffContext, require_backoffice_staff
@@ -46,6 +46,39 @@ class FlagDeletionBody(BaseModel):
 
 class ReasonBody(BaseModel):
     reason: str = Field(min_length=1)
+
+
+class CreateTenantBody(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1)
+    slug: str = Field(min_length=2)
+    initial_tokens: float | None = Field(default=None, ge=0)
+    admin_email: str | None = None
+    blueprint_slug: str = "b2b_saas_default"
+    reason: str = Field(min_length=1)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_whitespace_only(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("reason must not be empty")
+        return v
+
+
+class UpdateSignupSettingsBody(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    default_starter_tokens: float | None = Field(default=None, ge=0)
+    allow_self_signup: bool | None = None
+    reason: str = Field(min_length=1)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_whitespace_only(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("reason must not be empty")
+        return v
 
 
 def _http_from_backoffice_error(exc: Exception) -> HTTPException:
@@ -175,6 +208,56 @@ def backoffice_put_tenant_margin_route(
                 staff=staff,
                 tenant_id=tenant_id,
                 margin_pct=body.margin_pct,
+                reason=body.reason,
+            )
+    except Exception as exc:
+        raise _http_from_backoffice_error(exc) from exc
+
+
+@router.get("/signup-settings")
+def backoffice_get_signup_settings_route(
+    staff: BackofficeStaffContext = Depends(require_backoffice_staff),
+) -> dict[str, Any]:
+    try:
+        with db.connect() as conn:
+            return backoffice.get_signup_settings(conn)
+    except Exception as exc:
+        raise _http_from_backoffice_error(exc) from exc
+
+
+@router.patch("/signup-settings")
+def backoffice_patch_signup_settings_route(
+    body: UpdateSignupSettingsBody,
+    staff: BackofficeStaffContext = Depends(require_backoffice_staff),
+) -> dict[str, Any]:
+    try:
+        with db.connect() as conn:
+            return backoffice.update_signup_settings(
+                conn,
+                staff=staff,
+                default_starter_tokens=body.default_starter_tokens,
+                allow_self_signup=body.allow_self_signup,
+                reason=body.reason,
+            )
+    except Exception as exc:
+        raise _http_from_backoffice_error(exc) from exc
+
+
+@router.post("/tenants", status_code=201)
+def backoffice_create_tenant_route(
+    body: CreateTenantBody,
+    staff: BackofficeStaffContext = Depends(require_backoffice_staff),
+) -> dict[str, Any]:
+    try:
+        with db.connect() as conn:
+            return backoffice.create_tenant(
+                conn,
+                staff=staff,
+                name=body.name,
+                slug=body.slug,
+                initial_tokens=body.initial_tokens,
+                admin_email=body.admin_email,
+                blueprint_slug=body.blueprint_slug,
                 reason=body.reason,
             )
     except Exception as exc:

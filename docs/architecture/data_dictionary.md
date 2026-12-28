@@ -43,6 +43,7 @@ Root multi-tenant organization boundary and concurrency/budget envelope.
 | `flagged_for_deletion_at` | `timestamptz` | `NULL` | | When the tenant was flagged for deletion. |
 | `purge_scheduled_at` | `timestamptz` | `NULL` | | Scheduled purge time (default +30 days from flag). |
 | `purged_at` | `timestamptz` | `NULL` | | When purge completed (`status = 'purged'`). |
+| `auth0_org_id` | `text` | `NULL` | `UNIQUE` partial where not null (`idx_tenants_auth0_org_id`) | Auth0 Organization id (`org_id` claim on customer JWTs); cleared on purge (migration `013`). |
 | `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Tenant creation timestamp. |
 
 ### `blobs`
@@ -505,6 +506,8 @@ Singleton global default for cost+ margin (migration `011`).
 |---|---|---|---|---|
 | `id` | `boolean` | `NOT NULL DEFAULT true` | `PK`, `CHECK (id)` | Forced singleton row (`true`). |
 | `default_margin_pct` | `numeric(5,2)` | `NOT NULL DEFAULT 30.00` | `CHECK (default_margin_pct >= 0 AND default_margin_pct < 100)` | Platform-wide default margin when `tenants.margin_pct` is `NULL`. |
+| `default_starter_tokens` | `numeric(18,2)` | `NOT NULL DEFAULT 1000000.00` | `CHECK (default_starter_tokens >= 0)` | Starter **AIOrg Token** grant for new tenants (EA backoffice create and self-serve when enabled; migration `013`). |
+| `allow_self_signup` | `boolean` | `NOT NULL DEFAULT false` | | When `true`, `create_self_serve_tenant` may insert tenants; when `false`, raises `self_signup_disabled`. |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last update timestamp. |
 | `updated_by` | `text` | `NULL` | | Staff actor that last changed the default (backoffice). |
 
@@ -787,3 +790,74 @@ Custom orthogonal/waypoint control points for canvas edges. Purely visual; DAG t
 | `target_node_id` | `uuid` | `NOT NULL` | `PK` | Target canvas node UUID (`contexts.id` or `agents.id`). |
 | `points` | `jsonb` | `NOT NULL DEFAULT '[]'::jsonb` | `CHECK (jsonb_typeof(points) = 'array')` | Ordered array of `{"x": number, "y": number}` bend/waypoint coordinates. |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last route save timestamp. |
+
+---
+
+## 8. Auth0 mapping, membership, invitations & Enterprise SSO
+
+Migration `013_auth0_and_tenant_onboarding.sql`. Tenant directory rows complement Auth0 Organizations (`tenants.auth0_org_id`) and Postgres RBAC (`rbac_groups` / `rbac_group_members`).
+
+### `tenant_users`
+
+Per-tenant Auth0 user directory and login telemetry (`user_id` = JWT `sub`).
+
+- **RLS:** Tenant-isolated (`tenant_id`); `ENABLE` + `FORCE ROW LEVEL SECURITY`.
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `tenant_id` | `uuid` | `NOT NULL` | `PK`, `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `user_id` | `text` | `NOT NULL` | `PK` | Auth0 `sub` (or local dev user id). |
+| `email` | `text` | `NOT NULL` | Indexed `(tenant_id, lower(email))` | Last known email from the identity provider. |
+| `display_name` | `text` | `NULL` | | Optional display name. |
+| `status` | `text` | `NOT NULL DEFAULT 'active'` | `CHECK (status IN ('active', 'suspended'))` | `suspended` users are rejected at login (`403`). |
+| `first_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | First login / upsert timestamp. |
+| `last_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Updated on each successful auth. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Row creation timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last profile/status update. |
+
+### `tenant_invitations`
+
+Email invitations into RBAC groups (Auth0 Organization invitation when Management API credentials are configured).
+
+- **RLS:** Tenant-isolated (`tenant_id`).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 invitation id. |
+| `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `email` | `text` | `NOT NULL` | `UNIQUE (tenant_id, lower(email)) WHERE status = 'pending'` | Invitee email. |
+| `group_ids` | `uuid[]` | `NOT NULL DEFAULT '{}'` | | Target `rbac_groups.id` values to grant on accept. |
+| `auth0_invitation_id` | `text` | `NULL` | | Auth0 Organization invitation id when provisioned. |
+| `invite_url` | `text` | `NULL` | | Universal Login invitation URL for the invitee. |
+| `invited_by` | `text` | `NOT NULL` | | Inviting user id (`actor_id`). |
+| `status` | `text` | `NOT NULL DEFAULT 'pending'` | `CHECK (status IN ('pending', 'accepted', 'revoked', 'expired'))` | Invitation lifecycle. |
+| `expires_at` | `timestamptz` | `NOT NULL DEFAULT now() + 7 days` | | Expiration (default seven days). |
+| `accepted_by_user_id` | `text` | `NULL` | | Auth0 `sub` that accepted the invite. |
+| `accepted_at` | `timestamptz` | `NULL` | | Acceptance timestamp. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Creation timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last status update. |
+
+### `tenant_sso_connections`
+
+Per-tenant Enterprise SSO connection metadata (OIDC/SAML/Okta/Azure AD/Google Workspace); `auth0_connection_id` links to Auth0 when provisioned via Management API.
+
+- **RLS:** Tenant-isolated (`tenant_id`).
+
+| Column | Type | Nullable / Default | Keys & Constraints | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | `NOT NULL` | `PK` | UUIDv7 connection row id. |
+| `tenant_id` | `uuid` | `NOT NULL` | `FK -> tenants(id) ON DELETE CASCADE` | Owning tenant. |
+| `name` | `text` | `NOT NULL` | `UNIQUE (tenant_id, name)` | Stable slug per tenant. |
+| `display_name` | `text` | `NOT NULL` | | Label shown on the login button. |
+| `strategy` | `text` | `NOT NULL` | `CHECK (strategy IN ('oidc', 'samlp', 'waad', 'google-apps', 'okta'))` | Auth0 connection strategy. |
+| `auth0_connection_id` | `text` | `NULL` | `UNIQUE` where set | Auth0 connection id. |
+| `status` | `text` | `NOT NULL DEFAULT 'pending_setup'` | `CHECK (status IN ('pending_setup', 'active', 'disabled'))` | Provisioning / enablement state. |
+| `domains` | `text[]` | `NOT NULL DEFAULT '{}'` | | Email domains routed to this connection. |
+| `show_as_button` | `boolean` | `NOT NULL DEFAULT true` | | Whether to show as a dedicated login button. |
+| `assign_membership_on_login` | `boolean` | `NOT NULL DEFAULT true` | | Auto-add users to the Auth0 Organization on SSO login. |
+| `ticket_url` | `text` | `NULL` | | Auth0 self-service SSO setup ticket URL when used. |
+| `ticket_expires_at` | `timestamptz` | `NULL` | | Ticket expiry. |
+| `metadata` | `jsonb` | `NOT NULL DEFAULT '{}'::jsonb` | | Non-secret IdP configuration hints. |
+| `created_by` | `text` | `NOT NULL` | | User id that created the connection. |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Creation timestamp. |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | | Last update timestamp. |
