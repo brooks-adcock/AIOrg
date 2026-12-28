@@ -17,6 +17,7 @@ from handlers import (
     billing,
     chat,
     crm,
+    directory,
     embed,
     graph,
     health,
@@ -72,6 +73,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(directory.router)
     app.include_router(chat.router)
     app.include_router(embed.router)
     app.include_router(graph.router)

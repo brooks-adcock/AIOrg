@@ -9,44 +9,34 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { Loader2Icon } from 'lucide-react'
 
-import { Button } from '@/components/ui/button'
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+  Auth0SignInCard,
+  CenteredLoading,
+  DevSignInCard,
+} from '@/components/auth/auth-screens'
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { selectClassName } from '@/lib/api'
+  NewWorkspaceDialog,
+  type BlueprintOption,
+} from '@/components/auth/new-workspace-dialog'
+import { apiBase } from '@/lib/api'
+import {
+  configureAuthFetch,
+  rawFetch,
+  type AuthMode,
+} from '@/lib/auth-fetch'
+import {
+  DEFAULT_DEV_PERSONAS,
+  readDevAuthFromStorage,
+  writeDevAuthToStorage,
+  type DevAuthState,
+  type DevPersona,
+  type DevTenant,
+} from '@/lib/dev-auth'
 import { queryClient } from '@/lib/query-client'
-import { cn } from '@/lib/utils'
 
-const apiBase = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888').replace(
-  /\/+$/,
-  '',
-)
-
-const DEV_AUTH_STORAGE_KEY = 'aiorg.dev_auth'
-
-export type AuthMode = 'dev_bypass' | 'auth0'
-
-export type BlueprintOption = {
-  slug: string
-  name: string
-  description?: string
-}
+export type { AuthMode, BlueprintOption, DevPersona, DevTenant }
+export { DEFAULT_DEV_PERSONAS }
 
 export type AuthConfig = {
   auth_mode: AuthMode
@@ -56,19 +46,6 @@ export type AuthConfig = {
   allow_self_signup: boolean
   default_starter_tokens: number
   available_blueprints: BlueprintOption[]
-}
-
-export type DevPersona = {
-  label: string
-  user_id: string
-  email: string
-  group_slug: string
-}
-
-export type DevTenant = {
-  id: string
-  slug: string
-  name: string
 }
 
 export type AuthMe = {
@@ -82,184 +59,39 @@ export type AuthMe = {
   tenant_slug?: string | null
   tenant_name?: string | null
   auth0_org_id?: string | null
+  is_admin?: boolean
   is_tenant_admin?: boolean
   can_manage_secrets?: boolean
   group_slugs?: string[]
 }
 
-type DevAuthState = {
-  signedOut: boolean
-  tenantSlug: string
-  userId: string
-  email: string
-  groupSlug: string
+type DevPersonasResponse = {
+  tenants?: DevTenant[]
+  personas?: DevPersona[]
 }
 
-const DEFAULT_DEV_AUTH: DevAuthState = {
-  signedOut: false,
-  tenantSlug: 'dogfood',
-  userId: 'dev-admin',
-  email: 'dev-admin@dogfood.local',
-  groupSlug: 'admins',
+type AuthContextValue = {
+  authMode: AuthMode
+  config: AuthConfig
+  me: AuthMe | null
+  devPersonas: DevPersona[]
+  devTenants: DevTenant[]
+  activeTenantSlug: string
+  activeUserId: string
+  activeEmail: string
+  activeGroupSlug: string
+  isSignedOut: boolean
+  authRevision: number
+  allowSelfSignup: boolean
+  selectPersona: (persona: DevPersona) => void
+  selectTenant: (tenantSlug: string) => void
+  signOut: () => void
+  signInWithPersona: (persona: DevPersona) => void
+  refreshDevPersonas: () => Promise<void>
+  openNewWorkspace: () => void
 }
 
-export const DEFAULT_DEV_PERSONAS: DevPersona[] = [
-  {
-    label: 'dev-admin (Admin)',
-    user_id: 'dev-admin',
-    email: 'dev-admin@dogfood.local',
-    group_slug: 'admins',
-  },
-  {
-    label: 'alice@dogfood.local (Sales)',
-    user_id: 'dev-sales',
-    email: 'alice@dogfood.local',
-    group_slug: 'sales',
-  },
-  {
-    label: 'bob@dogfood.local (Engineering)',
-    user_id: 'dev-eng',
-    email: 'bob@dogfood.local',
-    group_slug: 'engineering',
-  },
-  {
-    label: 'carol@dogfood.local (Read-Only)',
-    user_id: 'dev-viewer',
-    email: 'carol@dogfood.local',
-    group_slug: 'viewers',
-  },
-]
-
-function isDefaultDevAuth(s: DevAuthState): boolean {
-  return (
-    !s.signedOut &&
-    s.tenantSlug === 'dogfood' &&
-    s.userId === 'dev-admin' &&
-    s.groupSlug === 'admins'
-  )
-}
-
-function readDevAuthFromStorage(): DevAuthState {
-  if (typeof window === 'undefined') return { ...DEFAULT_DEV_AUTH }
-  try {
-    const raw = window.localStorage.getItem(DEV_AUTH_STORAGE_KEY)
-    if (!raw) return { ...DEFAULT_DEV_AUTH }
-    const parsed = JSON.parse(raw) as Partial<DevAuthState>
-    if (
-      typeof parsed.signedOut === 'boolean' &&
-      typeof parsed.tenantSlug === 'string' &&
-      typeof parsed.userId === 'string' &&
-      typeof parsed.email === 'string' &&
-      typeof parsed.groupSlug === 'string'
-    ) {
-      return {
-        signedOut: parsed.signedOut,
-        tenantSlug: parsed.tenantSlug,
-        userId: parsed.userId,
-        email: parsed.email,
-        groupSlug: parsed.groupSlug,
-      }
-    }
-  } catch {
-    // ignore corrupt storage
-  }
-  return { ...DEFAULT_DEV_AUTH }
-}
-
-function writeDevAuthToStorage(state: DevAuthState): void {
-  window.localStorage.setItem(DEV_AUTH_STORAGE_KEY, JSON.stringify(state))
-}
-
-function resolveRequestUrl(input: RequestInfo | URL): string {
-  if (typeof input === 'string') {
-    return new URL(input, window.location.href).href
-  }
-  if (input instanceof URL) return input.href
-  if (input instanceof Request) return input.url
-  return String(input)
-}
-
-let activeMode: AuthMode =
-  (import.meta.env.VITE_AUTH_MODE as AuthMode | undefined) || 'dev_bypass'
-let activeDevState: DevAuthState = readDevAuthFromStorage()
-let auth0TokenGetter: (() => Promise<string | undefined>) | null = null
-let activeAuth0TenantSlug: string | null = null
-
-const rawFetch = window.fetch.bind(window)
-let fetchInterceptorInstalled = false
-
-function shouldSkipAuthIntercept(url: string): boolean {
-  if (!url.startsWith(apiBase)) return true
-  try {
-    const path = new URL(url).pathname.replace(/\/+$/, '')
-    if (path.endsWith('/v1/auth/config') || path.endsWith('/v1/auth/dev-personas')) {
-      return true
-    }
-  } catch {
-    return true
-  }
-  return false
-}
-
-function mergeHeaders(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-  patch: (headers: Headers) => void,
-): Headers {
-  const headers = new Headers(
-    init?.headers ??
-      (input instanceof Request ? input.headers : undefined),
-  )
-  patch(headers)
-  return headers
-}
-
-if (!fetchInterceptorInstalled) {
-  fetchInterceptorInstalled = true
-  window.fetch = async (input, init) => {
-    const url = resolveRequestUrl(input)
-    if (shouldSkipAuthIntercept(url)) {
-      return rawFetch(input, init)
-    }
-
-    if (activeMode === 'dev_bypass') {
-      if (activeDevState.signedOut || isDefaultDevAuth(activeDevState)) {
-        return rawFetch(input, init)
-      }
-      const headers = mergeHeaders(input, init, (h) => {
-        if (!h.has('X-Tenant-Slug')) h.set('X-Tenant-Slug', activeDevState.tenantSlug)
-        if (!h.has('X-Dev-User-Id')) h.set('X-Dev-User-Id', activeDevState.userId)
-        if (!h.has('X-Dev-Group-Slug')) {
-          h.set('X-Dev-Group-Slug', activeDevState.groupSlug)
-        }
-        if (!h.has('X-Dev-Email')) h.set('X-Dev-Email', activeDevState.email)
-      })
-      return rawFetch(input, { ...init, headers })
-    }
-
-    if (activeMode === 'auth0') {
-      let headers = mergeHeaders(input, init, () => {})
-      if (auth0TokenGetter && !headers.has('Authorization')) {
-        try {
-          const token = await auth0TokenGetter()
-          if (token) {
-            headers = new Headers(headers)
-            headers.set('Authorization', `Bearer ${token}`)
-          }
-        } catch {
-          // proceed without token
-        }
-      }
-      if (activeAuth0TenantSlug && !headers.has('X-Tenant-Slug')) {
-        headers = new Headers(headers)
-        headers.set('X-Tenant-Slug', activeAuth0TenantSlug)
-      }
-      return rawFetch(input, { ...init, headers })
-    }
-
-    return rawFetch(input, init)
-  }
-}
+const AuthContext = createContext<AuthContextValue | null>(null)
 
 function defaultAuthConfig(): AuthConfig {
   return {
@@ -297,265 +129,6 @@ function normalizeAuthConfig(data: Record<string, unknown>): AuthConfig {
   }
 }
 
-function personaSignInLabel(persona: DevPersona): string {
-  const roleMatch = persona.label.match(/\(([^)]+)\)\s*$/)
-  const role = roleMatch?.[1] ?? persona.label
-  return `Sign in as ${role} (${persona.user_id})`
-}
-
-function slugifyWorkspaceName(name: string): string {
-  return name
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 63)
-}
-
-type DevPersonasResponse = {
-  tenants?: DevTenant[]
-  personas?: Array<{
-    label: string
-    user_id: string
-    email: string
-    group_slug: string
-  }>
-}
-
-type OnboardingTenantResponse = {
-  slug: string
-  auth0_org_id?: string
-}
-
-type AuthContextValue = {
-  authMode: AuthMode
-  config: AuthConfig
-  me: AuthMe | null
-  devPersonas: DevPersona[]
-  devTenants: DevTenant[]
-  activeTenantSlug: string
-  activeUserId: string
-  activeEmail: string
-  activeGroupSlug: string
-  isSignedOut: boolean
-  authRevision: number
-  allowSelfSignup: boolean
-  selectPersona: (persona: DevPersona) => void
-  selectTenant: (tenantSlug: string) => void
-  signOut: () => void
-  signInWithPersona: (persona: DevPersona) => void
-  refreshDevPersonas: () => Promise<void>
-  openNewWorkspace: () => void
-}
-
-const AuthContext = createContext<AuthContextValue | null>(null)
-
-function CenteredLoading({ label }: { label: string }) {
-  return (
-    <div
-      className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background text-foreground"
-      role="status"
-    >
-      <Loader2Icon className="size-8 animate-spin text-muted-foreground" />
-      <p className="text-sm text-muted-foreground">{label}</p>
-    </div>
-  )
-}
-
-function NewWorkspaceDialog({
-  open,
-  onOpenChange,
-  config,
-  authMode,
-  onCreatedDevTenant,
-  onCreatedAuth0Org,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  config: AuthConfig
-  authMode: AuthMode
-  onCreatedDevTenant: (slug: string) => void
-  onCreatedAuth0Org: (orgId: string) => void
-}) {
-  const [name, setName] = useState('')
-  const [slug, setSlug] = useState('')
-  const [slugEdited, setSlugEdited] = useState(false)
-  const [blueprintSlug, setBlueprintSlug] = useState(
-    config.available_blueprints[0]?.slug ?? 'b2b_saas_default',
-  )
-  const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!slugEdited) {
-      setSlug(slugifyWorkspaceName(name))
-    }
-  }, [name, slugEdited])
-
-  useEffect(() => {
-    if (open) {
-      setError(null)
-      setSubmitting(false)
-    }
-  }, [open])
-
-  async function handleSubmit(event: { preventDefault: () => void }) {
-    event.preventDefault()
-    setSubmitting(true)
-    setError(null)
-    try {
-      const res = await fetch(`${apiBase}/v1/onboarding/tenant`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name.trim(),
-          slug: slug.trim(),
-          blueprint_slug: blueprintSlug,
-        }),
-      })
-      if (!res.ok) {
-        let message = `HTTP ${res.status}`
-        try {
-          const body = (await res.json()) as { detail?: string }
-          if (body.detail) message = body.detail
-        } catch {
-          // ignore
-        }
-        throw new Error(message)
-      }
-      const data = (await res.json()) as OnboardingTenantResponse
-      onOpenChange(false)
-      setName('')
-      setSlug('')
-      setSlugEdited(false)
-      if (authMode === 'auth0' && data.auth0_org_id) {
-        onCreatedAuth0Org(data.auth0_org_id)
-      } else if (data.slug) {
-        onCreatedDevTenant(data.slug)
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create workspace')
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>New Workspace</DialogTitle>
-          <DialogDescription>
-            Create a tenant workspace with the selected starter blueprint.
-          </DialogDescription>
-        </DialogHeader>
-        <form className="space-y-4" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="space-y-2">
-            <Label htmlFor="workspace-name">Workspace name</Label>
-            <Input
-              id="workspace-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              required
-              autoComplete="organization"
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="workspace-slug">Slug</Label>
-            <Input
-              id="workspace-slug"
-              value={slug}
-              onChange={(e) => {
-                setSlugEdited(true)
-                setSlug(e.target.value)
-              }}
-              required
-              pattern="[a-z0-9][a-z0-9-]{1,62}"
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="workspace-blueprint">Blueprint</Label>
-            <select
-              id="workspace-blueprint"
-              className={cn(selectClassName)}
-              value={blueprintSlug}
-              onChange={(e) => setBlueprintSlug(e.target.value)}
-            >
-              {config.available_blueprints.map((bp) => (
-                <option key={bp.slug} value={bp.slug}>
-                  {bp.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={submitting}>
-              {submitting ? 'Creating…' : 'Create workspace'}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function DevSignInCard({
-  personas,
-  onSignIn,
-}: {
-  personas: DevPersona[]
-  onSignIn: (persona: DevPersona) => void
-}) {
-  return (
-    <div className="flex min-h-dvh items-center justify-center bg-background p-4">
-      <Card className="w-full max-w-md" data-testid="local-signin-card">
-        <CardHeader>
-          <CardTitle>Local sign-in</CardTitle>
-          <CardDescription>
-            Choose a development persona to continue in dev bypass mode.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-2">
-          {personas.map((persona) => (
-            <Button
-              key={persona.user_id}
-              type="button"
-              variant="secondary"
-              className="justify-start"
-              data-testid={`signin-persona-${persona.user_id}`}
-              onClick={() => onSignIn(persona)}
-            >
-              {personaSignInLabel(persona)}
-            </Button>
-          ))}
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-function Auth0SignInCard({ onSignIn }: { onSignIn: () => void }) {
-  return (
-    <div className="flex min-h-dvh items-center justify-center bg-background p-4">
-      <Card className="w-full max-w-md">
-        <CardHeader>
-          <CardTitle>Sign in</CardTitle>
-          <CardDescription>Sign in with your organization account to continue.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Button type="button" className="w-full" onClick={onSignIn}>
-            Sign in
-          </Button>
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
 function AuthSession({
   children,
   authMode,
@@ -585,15 +158,24 @@ function AuthSession({
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [auth0TenantSlug, setAuth0TenantSlug] = useState<string | null>(null)
 
+  // Synchronize fetch interceptor before any child useEffect fires.
+  configureAuthFetch({
+    mode: authMode,
+    ...(authMode === 'dev_bypass' ? { devState } : { auth0TenantSlug }),
+  })
+
   const bumpAuthRevision = useCallback(() => {
     setAuthRevision((n) => n + 1)
   }, [])
 
-  const persistDevState = useCallback((next: DevAuthState) => {
-    activeDevState = next
-    setDevState(next)
-    writeDevAuthToStorage(next)
-  }, [setDevState])
+  const persistDevState = useCallback(
+    (next: DevAuthState) => {
+      configureAuthFetch({ devState: next })
+      setDevState(next)
+      writeDevAuthToStorage(next)
+    },
+    [setDevState],
+  )
 
   const refreshDevPersonas = useCallback(async () => {
     if (authMode !== 'dev_bypass') return
@@ -609,6 +191,7 @@ function AuthSession({
             user_id: p.user_id,
             email: p.email,
             group_slug: p.group_slug,
+            role: p.role,
           })),
         )
       }
@@ -616,22 +199,6 @@ function AuthSession({
       // keep defaults
     }
   }, [authMode])
-
-  useEffect(() => {
-    activeMode = authMode
-  }, [authMode])
-
-  useEffect(() => {
-    if (authMode === 'dev_bypass') {
-      activeDevState = devState
-    }
-  }, [authMode, devState])
-
-  useEffect(() => {
-    if (authMode === 'auth0') {
-      activeAuth0TenantSlug = auth0TenantSlug
-    }
-  }, [authMode, auth0TenantSlug])
 
   useEffect(() => {
     if (authMode === 'dev_bypass') {
@@ -659,7 +226,11 @@ function AuthSession({
         }
         const data = (await res.json()) as Omit<AuthMe, 'authenticated'>
         if (cancelled) return
-        const nextMe: AuthMe = { ...data, authenticated: true, auth_mode: data.auth_mode ?? authMode }
+        const nextMe: AuthMe = {
+          ...data,
+          authenticated: true,
+          auth_mode: data.auth_mode ?? authMode,
+        }
         setMe(nextMe)
         if (authMode === 'auth0' && nextMe.tenant_slug) {
           setAuth0TenantSlug(nextMe.tenant_slug)
@@ -700,30 +271,13 @@ function AuthSession({
   const selectTenant = useCallback(
     (tenantSlug: string) => {
       if (authMode === 'dev_bypass') {
-        const next: DevAuthState = { ...devState, tenantSlug }
-        persistDevState(next)
+        persistDevState({ ...devState, tenantSlug })
         bumpAuthRevision()
         void queryClient.invalidateQueries()
         return
       }
+      configureAuthFetch({ auth0TenantSlug: tenantSlug })
       setAuth0TenantSlug(tenantSlug)
-      bumpAuthRevision()
-      void queryClient.invalidateQueries()
-    },
-    [authMode, bumpAuthRevision, devState, persistDevState],
-  )
-
-  const signInWithPersona = useCallback(
-    (persona: DevPersona) => {
-      if (authMode !== 'dev_bypass') return
-      const next: DevAuthState = {
-        ...devState,
-        signedOut: false,
-        userId: persona.user_id,
-        email: persona.email,
-        groupSlug: persona.group_slug,
-      }
-      persistDevState(next)
       bumpAuthRevision()
       void queryClient.invalidateQueries()
     },
@@ -732,8 +286,7 @@ function AuthSession({
 
   const signOut = useCallback(() => {
     if (authMode === 'dev_bypass') {
-      const next: DevAuthState = { ...devState, signedOut: true }
-      persistDevState(next)
+      persistDevState({ ...devState, signedOut: true })
       bumpAuthRevision()
       queryClient.clear()
       return
@@ -766,7 +319,7 @@ function AuthSession({
       selectPersona,
       selectTenant,
       signOut,
-      signInWithPersona,
+      signInWithPersona: selectPersona,
       refreshDevPersonas,
       openNewWorkspace,
     }),
@@ -784,14 +337,13 @@ function AuthSession({
       refreshDevPersonas,
       selectPersona,
       selectTenant,
-      signInWithPersona,
       signOut,
     ],
   )
 
   const gate =
     authMode === 'dev_bypass' && devState.signedOut ? (
-      <DevSignInCard personas={devPersonas} onSignIn={signInWithPersona} />
+      <DevSignInCard personas={devPersonas} onSignIn={selectPersona} />
     ) : authMode === 'auth0' && isSignedOut ? (
       <Auth0SignInCard
         onSignIn={() => {
@@ -812,7 +364,7 @@ function AuthSession({
       <NewWorkspaceDialog
         open={workspaceOpen}
         onOpenChange={setWorkspaceOpen}
-        config={config}
+        availableBlueprints={config.available_blueprints}
         authMode={authMode}
         onCreatedDevTenant={(slug) => {
           void refreshDevPersonas().then(() => {
@@ -850,15 +402,18 @@ function Auth0Bridge({
   const invitationHandled = useRef(false)
   const oauthRedirectHandled = useRef(false)
 
+  // Register synchronously before rendering AuthSession so its initial
+  // /v1/auth/me request already has an Authorization bearer token.
+  configureAuthFetch({
+    mode: 'auth0',
+    auth0TokenGetter: async () => getAccessTokenSilently(),
+  })
+
   useEffect(() => {
-    auth0TokenGetter = async () => {
-      const token = await getAccessTokenSilently()
-      return token
-    }
     return () => {
-      auth0TokenGetter = null
+      configureAuthFetch({ auth0TokenGetter: null })
     }
-  }, [getAccessTokenSilently])
+  }, [])
 
   useEffect(() => {
     if (isLoading || invitationHandled.current) return
@@ -960,7 +515,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthSession authMode="dev_bypass" config={config} isSignedOut={false} devState={devState} setDevState={setDevState}>
+    <AuthSession
+      authMode="dev_bypass"
+      config={config}
+      isSignedOut={false}
+      devState={devState}
+      setDevState={setDevState}
+    >
       {children}
     </AuthSession>
   )

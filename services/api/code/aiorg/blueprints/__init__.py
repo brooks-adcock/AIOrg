@@ -39,78 +39,70 @@ def load_blueprint(blueprint_slug: str = DEFAULT_BLUEPRINT_SLUG) -> dict[str, An
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _inbound_sdr_variant_config() -> dict[str, Any]:
-    from aiorg import seed
-
-    return {
-        "max_duration_sec": 900,
-        "variants": {
-            "A": {
-                "label": "SPICED consultative",
-                "weight": 50,
-                "prompt": seed.VARIANT_A_PROMPT,
-                "replica_id": seed.DEFAULT_STUDIO_FACE_ID,
-                "tts_speed": 1.15,
-                "greeting": (
-                    "Hi! Thanks for checking out AIOrg — I'm the inbound SDR. "
-                    "What brought you here today?"
-                ),
-            },
-            "B": {
-                "label": "BANT direct",
-                "weight": 50,
-                "prompt": seed.VARIANT_B_PROMPT,
-                "replica_id": seed.DEFAULT_STUDIO_FACE_ID,
-                "tts_speed": 1.15,
-                "greeting": (
-                    "Hey there — quick chat to see if AIOrg is a fit. "
-                    "What's the main problem you're trying to solve?"
-                ),
-            },
-        },
-    }
-
-
-def _in_app_support_variant_config() -> dict[str, Any]:
-    from aiorg import seed
-
-    return {
-        "max_duration_sec": 600,
-        "variants": {
-            "A": {
-                "label": "Doc-grounded concise",
-                "weight": 50,
-                "prompt": seed.IN_APP_VARIANT_A_PROMPT,
-                "replica_id": seed.DEFAULT_STUDIO_FACE_ID,
-                "tts_speed": 1.15,
-                "greeting": "Hi! I'm your AIOrg product guide. What can I help you with today?",
-            },
-            "B": {
-                "label": "Step-by-step guided",
-                "weight": 50,
-                "prompt": seed.IN_APP_VARIANT_B_PROMPT,
-                "replica_id": seed.DEFAULT_STUDIO_FACE_ID,
-                "tts_speed": 1.10,
-                "greeting": (
-                    "Welcome! I can walk you through any AIOrg feature step by step — "
-                    "where should we start?"
-                ),
-            },
-        },
-    }
-
-
-def _agent_version_config(spec: dict[str, Any]) -> dict[str, Any]:
-    config: dict[str, Any] = {"canvas_subtitle": spec.get("subtitle", "")}
-    slug = spec["slug"]
+def _specialist_variant_config(slug: str, seed_mod: Any) -> dict[str, Any] | None:
     if slug == "inbound-sdr":
-        config.update(_inbound_sdr_variant_config())
-    elif slug == "in-app-ai-support":
-        config.update(_in_app_support_variant_config())
-    elif spec.get("executor_kind") == "python_connector":
-        connector_type = spec.get("connector_type")
-        if connector_type:
-            config["connector_type"] = connector_type
+        return {
+            "max_duration_sec": 900,
+            "variants": {
+                "A": {
+                    "label": "SPICED consultative",
+                    "weight": 50,
+                    "prompt": seed_mod.VARIANT_A_PROMPT,
+                    "replica_id": seed_mod.DEFAULT_STUDIO_FACE_ID,
+                    "tts_speed": 1.15,
+                    "greeting": (
+                        "Hi! Thanks for checking out AIOrg — I'm the inbound SDR. "
+                        "What brought you here today?"
+                    ),
+                },
+                "B": {
+                    "label": "BANT direct",
+                    "weight": 50,
+                    "prompt": seed_mod.VARIANT_B_PROMPT,
+                    "replica_id": seed_mod.DEFAULT_STUDIO_FACE_ID,
+                    "tts_speed": 1.15,
+                    "greeting": (
+                        "Hey there — quick chat to see if AIOrg is a fit. "
+                        "What's the main problem you're trying to solve?"
+                    ),
+                },
+            },
+        }
+    if slug == "in-app-ai-support":
+        return {
+            "max_duration_sec": 600,
+            "variants": {
+                "A": {
+                    "label": "Doc-grounded concise",
+                    "weight": 50,
+                    "prompt": seed_mod.IN_APP_VARIANT_A_PROMPT,
+                    "replica_id": seed_mod.DEFAULT_STUDIO_FACE_ID,
+                    "tts_speed": 1.15,
+                    "greeting": "Hi! I'm your AIOrg product guide. What can I help you with today?",
+                },
+                "B": {
+                    "label": "Step-by-step guided",
+                    "weight": 50,
+                    "prompt": seed_mod.IN_APP_VARIANT_B_PROMPT,
+                    "replica_id": seed_mod.DEFAULT_STUDIO_FACE_ID,
+                    "tts_speed": 1.10,
+                    "greeting": (
+                        "Welcome! I can walk you through any AIOrg feature step by step — "
+                        "where should we start?"
+                    ),
+                },
+            },
+        }
+    return None
+
+
+def _agent_version_config(spec: dict[str, Any], seed_mod: Any) -> dict[str, Any]:
+    config: dict[str, Any] = {"canvas_subtitle": spec.get("subtitle", "")}
+    variant_cfg = _specialist_variant_config(str(spec["slug"]), seed_mod)
+    if variant_cfg is not None:
+        config.update(variant_cfg)
+    elif spec.get("executor_kind") == "python_connector" and spec.get("connector_type"):
+        config["connector_type"] = spec["connector_type"]
     return config
 
 
@@ -120,10 +112,8 @@ def _handler_ref_for_blueprint_agent(spec: dict[str, Any]) -> str | None:
         return None
     if spec.get("handler_ref"):
         return str(spec["handler_ref"])
-    if executor_kind == "python_connector":
-        connector_type = spec.get("connector_type")
-        if connector_type:
-            return f"connector.{connector_type}"
+    if executor_kind == "python_connector" and spec.get("connector_type"):
+        return f"connector.{spec['connector_type']}"
     return None
 
 
@@ -141,8 +131,14 @@ def _output_slot_name(path: str) -> str:
     return path.replace("/", "-")
 
 
+def _resolve_context_id(path_to_id: dict[str, UUID], path: str) -> UUID:
+    if path not in path_to_id:
+        raise ValueError(f"unknown context path in blueprint wiring: {path}")
+    return path_to_id[path]
+
+
 def _ensure_blueprint_context(
-    conn,
+    conn: Any,
     *,
     tenant_id: UUID,
     spec: dict[str, Any],
@@ -152,11 +148,12 @@ def _ensure_blueprint_context(
     title = str(spec["title"])
     subtitle = str(spec.get("subtitle", ""))
     department = str(spec["department"])
-    collection_mode = spec.get("collection_mode")
-    if node_kind == "collection" and not collection_mode:
-        collection_mode = "keyed"
+    collection_mode = spec.get("collection_mode") or (
+        "keyed" if node_kind == "collection" else None
+    )
     metadata = db.jsonb({"canvas_subtitle": subtitle})
     current_version_id = None
+
     with conn.cursor() as cur:
         cur.execute(
             "select id, current_version_id from contexts where tenant_id = %s and path = %s",
@@ -178,15 +175,7 @@ def _ensure_blueprint_context(
                     updated_at = now()
                 where id = %s
                 """,
-                (
-                    node_kind,
-                    title,
-                    subtitle,
-                    collection_mode,
-                    department,
-                    metadata,
-                    context_id,
-                ),
+                (node_kind, title, subtitle, collection_mode, department, metadata, context_id),
             )
         else:
             context_id = uuid7()
@@ -224,42 +213,158 @@ def _ensure_blueprint_context(
     return context_id
 
 
-def _resolve_context_id(path_to_id: dict[str, UUID], path: str) -> UUID:
-    if path not in path_to_id:
-        raise ValueError(f"unknown context path in blueprint wiring: {path}")
-    return path_to_id[path]
+def _upsert_agent_version(
+    cur: Any,
+    *,
+    tenant_id: UUID,
+    agent_id: UUID,
+    existing_version_id: UUID | None,
+    spec: dict[str, Any],
+    executor_kind: str,
+    handler_ref: str | None,
+    trigger_mode: str,
+    debounce_seconds: int,
+    config: dict[str, Any],
+) -> UUID:
+    prompt = (
+        spec.get("prompt", f"You are {spec['name']}. {spec.get('subtitle', '')}.")
+        if executor_kind == "llm"
+        else None
+    )
+    model = spec.get("model", "claude-sonnet-4-6") if executor_kind == "llm" else None
+    allow_internet = bool(spec.get("allow_internet_access", False)) if executor_kind == "llm" else False
+
+    if existing_version_id is not None:
+        cur.execute(
+            """
+            update agent_versions
+            set executor_kind = %s,
+                prompt = %s,
+                model = %s,
+                allow_internet_access = %s,
+                handler_ref = %s,
+                connection_id = null,
+                template_ref = null,
+                trigger_mode = %s,
+                debounce_seconds = %s,
+                config = %s::jsonb
+            where id = %s
+            """,
+            (
+                executor_kind,
+                prompt,
+                model,
+                allow_internet,
+                handler_ref,
+                trigger_mode,
+                debounce_seconds,
+                db.jsonb(config),
+                existing_version_id,
+            ),
+        )
+        return existing_version_id
+
+    version_id = uuid7()
+    cur.execute(
+        """
+        insert into agent_versions (
+          id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
+          allow_internet_access, handler_ref, connection_id, config,
+          trigger_mode, debounce_seconds, created_by
+        ) values (%s, %s, %s, 1, %s, %s, %s, %s, %s, null, %s, %s, %s, 'seed')
+        """,
+        (
+            version_id,
+            tenant_id,
+            agent_id,
+            executor_kind,
+            prompt,
+            model,
+            allow_internet,
+            handler_ref,
+            db.jsonb(config),
+            trigger_mode,
+            debounce_seconds,
+        ),
+    )
+    cur.execute(
+        "update agents set active_version_id = %s where id = %s",
+        (version_id, agent_id),
+    )
+    return version_id
+
+
+def _sync_agent_version_wiring(
+    conn: Any,
+    cur: Any,
+    *,
+    tenant_id: UUID,
+    version_id: UUID,
+    is_supervisor: bool,
+    executor_kind: str,
+    source_paths: list[str],
+    output_paths: list[str],
+    path_to_id: dict[str, UUID],
+    seed_mod: Any,
+) -> None:
+    cur.execute(
+        "delete from agent_version_sources where tenant_id = %s and agent_version_id = %s",
+        (tenant_id, version_id),
+    )
+    if is_supervisor:
+        cur.execute(
+            "delete from agent_version_outputs where tenant_id = %s and agent_version_id = %s",
+            (tenant_id, version_id),
+        )
+        return
+
+    for source_path in source_paths:
+        cur.execute(
+            """
+            insert into agent_version_sources (
+              id, tenant_id, agent_version_id, source_context_id, slot_name,
+              read_mode, triggers_run
+            ) values (%s, %s, %s, %s, %s, 'full_doc', %s)
+            """,
+            (
+                uuid7(),
+                tenant_id,
+                version_id,
+                _resolve_context_id(path_to_id, source_path),
+                _source_slot_name(source_path),
+                executor_kind == "llm",
+            ),
+        )
+    seed_mod._sync_version_context_outputs(
+        conn,
+        tenant_id=tenant_id,
+        version_id=version_id,
+        target_contexts=[
+            (_resolve_context_id(path_to_id, out_path), _output_slot_name(out_path))
+            for out_path in output_paths
+        ],
+    )
 
 
 def _ensure_blueprint_agent(
-    conn,
+    conn: Any,
     *,
     tenant_id: UUID,
     spec: dict[str, Any],
     path_to_id: dict[str, UUID],
+    seed_mod: Any,
 ) -> UUID:
-    from aiorg import seed
-
     slug = str(spec["slug"])
     is_enabled = bool(spec.get("is_enabled", False))
     executor_kind = str(spec["executor_kind"])
-    handler_ref = _handler_ref_for_blueprint_agent(spec)
-    config = _agent_version_config(spec)
-    source_paths = [str(p) for p in spec.get("source_paths") or []]
-    output_paths = [str(p) for p in spec.get("output_context_paths") or []]
     is_supervisor = slug == "agent-supervisor"
 
-    if is_supervisor:
-        trigger_mode = "reactive"
-        debounce_seconds = 2
-    elif executor_kind == "llm":
-        trigger_mode = "reactive"
-        debounce_seconds = 2
+    if is_supervisor or executor_kind == "llm":
+        trigger_mode, debounce_seconds = "reactive", 2
     elif executor_kind == "specialist" and slug == "inbound-sdr":
-        trigger_mode = "webhook"
-        debounce_seconds = 0
+        trigger_mode, debounce_seconds = "webhook", 0
     else:
-        trigger_mode = "manual"
-        debounce_seconds = 0
+        trigger_mode, debounce_seconds = "manual", 0
 
     with conn.cursor() as cur:
         cur.execute(
@@ -267,131 +372,20 @@ def _ensure_blueprint_agent(
             (tenant_id, slug),
         )
         row = cur.fetchone()
-        agent_id = row["id"] if row else uuid7()
         if row:
+            agent_id = row["id"]
             cur.execute(
                 """
                 update agents
-                set name = %s,
-                    description = %s,
-                    department = %s,
-                    is_enabled = %s,
-                    updated_at = now()
+                set name = %s, description = %s, department = %s,
+                    is_enabled = %s, updated_at = now()
                 where id = %s
                 """,
-                (
-                    spec["name"],
-                    spec.get("subtitle", ""),
-                    spec["department"],
-                    is_enabled,
-                    agent_id,
-                ),
+                (spec["name"], spec.get("subtitle", ""), spec["department"], is_enabled, agent_id),
             )
-            if row["active_version_id"]:
-                version_id = row["active_version_id"]
-                if executor_kind == "llm":
-                    cur.execute(
-                        """
-                        update agent_versions
-                        set executor_kind = 'llm',
-                            prompt = %s,
-                            model = %s,
-                            allow_internet_access = %s,
-                            handler_ref = null,
-                            connection_id = null,
-                            trigger_mode = 'reactive',
-                            debounce_seconds = 2,
-                            config = %s::jsonb
-                        where id = %s
-                        """,
-                        (
-                            spec.get(
-                                "prompt",
-                                f"You are {spec['name']}. {spec.get('subtitle', '')}.",
-                            ),
-                            spec.get("model", "claude-sonnet-4-6"),
-                            bool(spec.get("allow_internet_access", False)),
-                            db.jsonb(config),
-                            version_id,
-                        ),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        update agent_versions
-                        set executor_kind = %s,
-                            handler_ref = %s,
-                            connection_id = null,
-                            prompt = null,
-                            model = null,
-                            allow_internet_access = false,
-                            template_ref = null,
-                            trigger_mode = %s,
-                            debounce_seconds = %s,
-                            config = %s::jsonb
-                        where id = %s
-                        """,
-                        (
-                            executor_kind,
-                            handler_ref,
-                            trigger_mode,
-                            debounce_seconds,
-                            db.jsonb(config),
-                            version_id,
-                        ),
-                    )
-                if is_supervisor:
-                    cur.execute(
-                        """
-                        delete from agent_version_sources
-                        where tenant_id = %s and agent_version_id = %s
-                        """,
-                        (tenant_id, version_id),
-                    )
-                    cur.execute(
-                        """
-                        delete from agent_version_outputs
-                        where tenant_id = %s and agent_version_id = %s
-                        """,
-                        (tenant_id, version_id),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        delete from agent_version_sources
-                        where tenant_id = %s and agent_version_id = %s
-                        """,
-                        (tenant_id, version_id),
-                    )
-                    for source_path in source_paths:
-                        cur.execute(
-                            """
-                            insert into agent_version_sources (
-                              id, tenant_id, agent_version_id, source_context_id, slot_name,
-                              read_mode, triggers_run
-                            ) values (%s, %s, %s, %s, %s, 'full_doc', %s)
-                            """,
-                            (
-                                uuid7(),
-                                tenant_id,
-                                version_id,
-                                _resolve_context_id(path_to_id, source_path),
-                                _source_slot_name(source_path),
-                                executor_kind == "llm",
-                            ),
-                        )
-                    seed._sync_version_context_outputs(
-                        conn,
-                        tenant_id=tenant_id,
-                        version_id=version_id,
-                        target_contexts=[
-                            (_resolve_context_id(path_to_id, out_path), _output_slot_name(out_path))
-                            for out_path in output_paths
-                        ],
-                    )
-                return agent_id
-
-        if not row:
+            existing_version_id = row["active_version_id"]
+        else:
+            agent_id = uuid7()
             cur.execute(
                 """
                 insert into agents (
@@ -408,103 +402,48 @@ def _ensure_blueprint_agent(
                     is_enabled,
                 ),
             )
+            existing_version_id = None
 
-        version_id = uuid7()
-        if executor_kind == "llm":
-            cur.execute(
-                """
-                insert into agent_versions (
-                  id, tenant_id, agent_id, version_num, executor_kind, prompt, model,
-                  allow_internet_access, config, trigger_mode, debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, 'llm', %s, %s, %s, %s, 'reactive', 2, 'seed')
-                """,
-                (
-                    version_id,
-                    tenant_id,
-                    agent_id,
-                    spec.get(
-                        "prompt",
-                        f"You are {spec['name']}. {spec.get('subtitle', '')}.",
-                    ),
-                    spec.get("model", "claude-sonnet-4-6"),
-                    bool(spec.get("allow_internet_access", False)),
-                    db.jsonb(config),
-                ),
-            )
-        else:
-            cur.execute(
-                """
-                insert into agent_versions (
-                  id, tenant_id, agent_id, version_num, executor_kind, handler_ref,
-                  connection_id, config, trigger_mode, debounce_seconds, created_by
-                ) values (%s, %s, %s, 1, %s, %s, null, %s, %s, %s, 'seed')
-                """,
-                (
-                    version_id,
-                    tenant_id,
-                    agent_id,
-                    executor_kind,
-                    handler_ref,
-                    db.jsonb(config),
-                    trigger_mode,
-                    debounce_seconds,
-                ),
-            )
-
-        if not is_supervisor:
-            for source_path in source_paths:
-                cur.execute(
-                    """
-                    insert into agent_version_sources (
-                      id, tenant_id, agent_version_id, source_context_id, slot_name,
-                      read_mode, triggers_run
-                    ) values (%s, %s, %s, %s, %s, 'full_doc', %s)
-                    """,
-                    (
-                        uuid7(),
-                        tenant_id,
-                        version_id,
-                        _resolve_context_id(path_to_id, source_path),
-                        _source_slot_name(source_path),
-                        executor_kind == "llm",
-                    ),
-                )
-            for out_path in output_paths:
-                seed._ensure_version_output(
-                    conn,
-                    tenant_id=tenant_id,
-                    version_id=version_id,
-                    target_context_id=_resolve_context_id(path_to_id, out_path),
-                    slot_name=_output_slot_name(out_path),
-                )
-
-        cur.execute(
-            "update agents set active_version_id = %s where id = %s",
-            (version_id, agent_id),
+        version_id = _upsert_agent_version(
+            cur,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            existing_version_id=existing_version_id,
+            spec=spec,
+            executor_kind=executor_kind,
+            handler_ref=_handler_ref_for_blueprint_agent(spec),
+            trigger_mode=trigger_mode,
+            debounce_seconds=debounce_seconds,
+            config=_agent_version_config(spec, seed_mod),
+        )
+        _sync_agent_version_wiring(
+            conn,
+            cur,
+            tenant_id=tenant_id,
+            version_id=version_id,
+            is_supervisor=is_supervisor,
+            executor_kind=executor_kind,
+            source_paths=[str(p) for p in spec.get("source_paths") or []],
+            output_paths=[str(p) for p in spec.get("output_context_paths") or []],
+            path_to_id=path_to_id,
+            seed_mod=seed_mod,
         )
         return agent_id
 
 
-def _wipe_bootstrap_telemetry(conn, *, tenant_id: UUID) -> None:
+def _wipe_bootstrap_telemetry(conn: Any, *, tenant_id: UUID) -> None:
     with conn.cursor() as cur:
         cur.execute(
-            """
-            update context_versions
-            set run_id = null
-            where tenant_id = %s and run_id is not null
-            """,
+            "update context_versions set run_id = null where tenant_id = %s and run_id is not null",
             (tenant_id,),
         )
         cur.execute("delete from agent_runs where tenant_id = %s", (tenant_id,))
-        cur.execute(
-            "delete from billing_ledger_entries where tenant_id = %s",
-            (tenant_id,),
-        )
+        cur.execute("delete from billing_ledger_entries where tenant_id = %s", (tenant_id,))
         cur.execute("delete from usage_events where tenant_id = %s", (tenant_id,))
 
 
 def materialize_starter_graph(
-    conn,
+    conn: Any,
     *,
     tenant_id: UUID,
     tenant_slug: str,
@@ -538,20 +477,19 @@ def materialize_starter_graph(
             tenant_id=tenant_id,
             spec=agent_spec,
             path_to_id=path_to_id,
+            seed_mod=seed,
         )
 
     recompute_agent_dependencies(conn, tenant_id=tenant_id)
 
-    inbound_sdr_id = agents_by_slug.get("inbound-sdr")
-    if inbound_sdr_id:
+    if inbound_sdr_id := agents_by_slug.get("inbound-sdr"):
         seed._ensure_surface(
             conn,
             tenant_id=tenant_id,
             agent_id=inbound_sdr_id,
             public_key=f"pk_{tenant_slug}_inbound_sdr",
         )
-    in_app_support_id = agents_by_slug.get("in-app-ai-support")
-    if in_app_support_id:
+    if in_app_support_id := agents_by_slug.get("in-app-ai-support"):
         seed._ensure_in_app_support_surface(
             conn,
             tenant_id=tenant_id,

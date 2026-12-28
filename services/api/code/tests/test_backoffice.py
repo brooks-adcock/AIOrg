@@ -724,7 +724,7 @@ def test_backoffice_ea_tenant_creation_signup_settings_and_purge_auth0_org(
 ) -> None:
     from aiorg import auth0_mgmt
 
-    from tests.test_auth0_setup_and_mgmt import (
+    from tests.test_auth0_db_rpcs_and_rls import (
         _restore_platform_signup_settings,
         _snapshot_platform_signup_settings,
     )

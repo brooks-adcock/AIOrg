@@ -1,7 +1,8 @@
-"""Auth0 Management API v2 client with local deterministic stubs."""
+"""Auth0 Management API v2 client with deterministic local stubs."""
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -11,8 +12,14 @@ from uuid import uuid4
 
 import httpx
 
+from aiorg.jwt_verify import normalize_domain
+
+logger = logging.getLogger(__name__)
+
 _TOKEN_CACHE: dict[str, Any] = {}
 _TOKEN_LOCK = threading.Lock()
+_DB_CONNECTION_NAME = "Username-Password-Authentication"
+_SSO_PROFILE_NAME = "aiorg-sso-self-service"
 
 
 class Auth0ManagementError(RuntimeError):
@@ -22,13 +29,7 @@ class Auth0ManagementError(RuntimeError):
 
 
 def _auth0_domain() -> str:
-    return (
-        os.environ.get("AUTH0_DOMAIN", "")
-        .strip()
-        .removeprefix("https://")
-        .removeprefix("http://")
-        .rstrip("/")
-    )
+    return normalize_domain(os.environ.get("AUTH0_DOMAIN", ""))
 
 
 def _mgmt_client_id() -> str:
@@ -43,17 +44,13 @@ def _customer_client_id() -> str:
     return os.environ.get("AUTH0_CLIENT_ID", "").strip()
 
 
+def _public_ui_base() -> str:
+    return os.environ.get("PUBLIC_UI_BASE_URL", "http://localhost:3000").rstrip("/")
+
+
 def is_live_mgmt_configured() -> bool:
-    domain = _auth0_domain()
-    client_id = _mgmt_client_id()
-    client_secret = _mgmt_client_secret()
-    if not domain or not client_id or not client_secret:
-        return False
-    return not (
-        domain.startswith("dl://")
-        or client_id.startswith("dl://")
-        or client_secret.startswith("dl://")
-    )
+    values = (_auth0_domain(), _mgmt_client_id(), _mgmt_client_secret())
+    return all(v and not v.startswith("dl://") for v in values)
 
 
 def clear_token_cache() -> None:
@@ -65,15 +62,19 @@ def _build_http_client() -> httpx.Client:
     return httpx.Client(timeout=20.0)
 
 
-def _cache_key() -> str:
-    return f"{_auth0_domain()}:{_mgmt_client_id()}"
+def _is_local_id(value: str | None) -> bool:
+    if not value:
+        return False
+    return value.startswith(("org_local_", "inv_local_", "con_local_"))
 
 
 def get_mgmt_access_token(*, client: httpx.Client | None = None) -> str:
     if not is_live_mgmt_configured():
         raise Auth0ManagementError("Auth0 Management API credentials are not configured")
 
-    key = _cache_key()
+    domain = _auth0_domain()
+    client_id = _mgmt_client_id()
+    key = f"{domain}:{client_id}"
     now = time.time()
     with _TOKEN_LOCK:
         cached = _TOKEN_CACHE.get(key)
@@ -84,13 +85,12 @@ def get_mgmt_access_token(*, client: httpx.Client | None = None) -> str:
 
     owns_client = client is None
     http = client or _build_http_client()
-    domain = _auth0_domain()
     try:
         response = http.post(
             f"https://{domain}/oauth/token",
             json={
                 "grant_type": "client_credentials",
-                "client_id": _mgmt_client_id(),
+                "client_id": client_id,
                 "client_secret": _mgmt_client_secret(),
                 "audience": f"https://{domain}/api/v2/",
             },
@@ -114,9 +114,8 @@ def get_mgmt_access_token(*, client: httpx.Client | None = None) -> str:
     if not isinstance(access_token, str) or not access_token:
         raise Auth0ManagementError("Auth0 token response did not include access_token")
 
-    expires_in = payload.get("expires_in", 3600)
     try:
-        expires_at = now + float(expires_in)
+        expires_at = now + float(payload.get("expires_in", 3600))
     except (TypeError, ValueError):
         expires_at = now + 3600.0
 
@@ -151,8 +150,7 @@ def _mgmt_request(
 
     owns_client = client is None
     http = client or _build_http_client()
-    domain = _auth0_domain()
-    url = f"https://{domain}/api/v2{path}"
+    url = f"https://{_auth0_domain()}/api/v2{path}"
 
     try:
         token = get_mgmt_access_token(client=http)
@@ -198,65 +196,485 @@ def _mgmt_request_ignore_404(
         raise
 
 
-def _is_local_org_id(auth0_org_id: str) -> bool:
-    return auth0_org_id.startswith("org_local_")
+class _LocalStubAuth0Client:
+    """Deterministic offline responses when live Auth0 Management creds or orgs are absent."""
+
+    def ensure_organization(self, *, slug: str, display_name: str) -> dict[str, Any]:
+        return {
+            "id": f"org_local_{slug}",
+            "name": slug,
+            "display_name": display_name,
+            "mode": "local_stub",
+        }
+
+    def delete_organization(self, auth0_org_id: str) -> None:
+        del auth0_org_id
+
+    def add_organization_members(self, *, auth0_org_id: str, user_ids: list[str]) -> None:
+        del auth0_org_id, user_ids
+
+    def sync_self_signup_policy(self, *, allow_self_signup: bool) -> dict[str, Any]:
+        return {
+            "allow_self_signup": allow_self_signup,
+            "disable_signup": not allow_self_signup,
+            "organization_usage": "allow" if allow_self_signup else "require",
+            "mode": "local_stub",
+        }
+
+    def create_organization_invitation(
+        self,
+        *,
+        auth0_org_id: str,
+        inviter_name: str,
+        invitee_email: str,
+        client_id: str | None = None,
+        roles: list[str] | None = None,
+    ) -> dict[str, Any]:
+        del inviter_name, invitee_email, client_id, roles
+        inv_id = f"inv_local_{uuid4().hex[:12]}"
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+        return {
+            "id": inv_id,
+            "invitation_url": f"{_public_ui_base()}/?invitation={inv_id}&organization={auth0_org_id}",
+            "expires_at": expires_at,
+            "mode": "local_stub",
+        }
+
+    def revoke_organization_invitation(
+        self, *, auth0_org_id: str, auth0_invitation_id: str
+    ) -> None:
+        del auth0_org_id, auth0_invitation_id
+
+    def remove_organization_member(self, *, auth0_org_id: str, user_id: str) -> None:
+        del auth0_org_id, user_id
+
+    def create_enterprise_sso_connection(
+        self,
+        *,
+        auth0_org_id: str,
+        tenant_slug: str,
+        name: str,
+        display_name: str,
+        strategy: str,
+        domains: list[str],
+        show_as_button: bool,
+        assign_membership_on_login: bool,
+        options: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        del auth0_org_id, name, display_name, domains, show_as_button, assign_membership_on_login
+        has_direct_opts = bool(options)
+        con_id = f"con_local_{uuid4().hex[:12]}"
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        return {
+            "auth0_connection_id": con_id,
+            "status": "active" if has_direct_opts else "pending_setup",
+            "ticket_url": None if has_direct_opts else f"{_public_ui_base()}/sso-setup/{con_id}",
+            "ticket_expires_at": None if has_direct_opts else expires_at,
+            "metadata": {
+                "mode": "local_stub",
+                "tenant_slug": tenant_slug,
+                "strategy": strategy,
+            },
+        }
+
+    def update_enterprise_sso_connection(
+        self,
+        *,
+        auth0_org_id: str,
+        auth0_connection_id: str,
+        display_name: str | None,
+        domains: list[str] | None,
+        show_as_button: bool | None,
+        assign_membership_on_login: bool | None,
+        status: str | None,
+    ) -> dict[str, Any]:
+        del auth0_org_id, display_name, domains, show_as_button, assign_membership_on_login
+        return {
+            "auth0_connection_id": auth0_connection_id,
+            "status": status,
+            "mode": "local_stub",
+        }
+
+    def delete_enterprise_sso_connection(
+        self, *, auth0_org_id: str, auth0_connection_id: str
+    ) -> None:
+        del auth0_org_id, auth0_connection_id
 
 
-def _is_local_invitation_id(auth0_invitation_id: str) -> bool:
-    return auth0_invitation_id.startswith("inv_local_")
+class _LiveAuth0Client:
+    """Live Auth0 Management API v2 operations."""
 
+    def __init__(self, *, client: httpx.Client | None = None) -> None:
+        self._client = client
 
-def _is_local_connection_id(auth0_connection_id: str) -> bool:
-    return auth0_connection_id.startswith("con_local_")
-
-
-def _public_ui_base() -> str:
-    return os.environ.get("PUBLIC_UI_BASE_URL", "http://localhost:3000").rstrip("/")
-
-
-def _username_password_connection_id(*, client: httpx.Client | None = None) -> str:
-    connections = _mgmt_request(
-        "GET",
-        "/connections",
-        params={"name": "Username-Password-Authentication"},
-        client=client,
-    )
-    if not isinstance(connections, list) or not connections:
-        raise Auth0ManagementError(
-            "Username-Password-Authentication connection was not found"
+    def _username_password_connection(self) -> dict[str, Any]:
+        connections = _mgmt_request(
+            "GET",
+            "/connections",
+            params={"name": _DB_CONNECTION_NAME},
+            client=self._client,
         )
-    conn_id = connections[0].get("id")
-    if not isinstance(conn_id, str) or not conn_id:
-        raise Auth0ManagementError(
-            "Username-Password-Authentication connection is missing an id"
+        if not isinstance(connections, list) or not connections:
+            raise Auth0ManagementError(f"{_DB_CONNECTION_NAME} connection was not found")
+        conn = connections[0]
+        if not isinstance(conn, dict) or not isinstance(conn.get("id"), str) or not conn["id"]:
+            raise Auth0ManagementError(f"{_DB_CONNECTION_NAME} connection is missing an id")
+        return conn
+
+    def _enable_org_connection(
+        self,
+        *,
+        auth0_org_id: str,
+        connection_id: str,
+        assign_membership_on_login: bool,
+        show_as_button: bool | None = None,
+    ) -> None:
+        body: dict[str, Any] = {
+            "connection_id": connection_id,
+            "assign_membership_on_login": assign_membership_on_login,
+        }
+        if show_as_button is not None:
+            body["show_as_button"] = show_as_button
+        try:
+            _mgmt_request(
+                "POST",
+                f"/organizations/{auth0_org_id}/enabled_connections",
+                json_body=body,
+                client=self._client,
+            )
+        except Auth0ManagementError as exc:
+            if exc.status_code != 409:
+                raise
+
+    def ensure_organization(self, *, slug: str, display_name: str) -> dict[str, Any]:
+        try:
+            org = _mgmt_request("GET", f"/organizations/name/{slug}", client=self._client)
+        except Auth0ManagementError as exc:
+            if exc.status_code != 404:
+                raise
+            org = _mgmt_request(
+                "POST",
+                "/organizations",
+                json_body={"name": slug, "display_name": display_name},
+                client=self._client,
+            )
+
+        if not isinstance(org, dict) or not isinstance(org.get("id"), str) or not org["id"]:
+            raise Auth0ManagementError("Auth0 organization response is missing id")
+
+        db_conn = self._username_password_connection()
+        self._enable_org_connection(
+            auth0_org_id=org["id"],
+            connection_id=db_conn["id"],
+            assign_membership_on_login=False,
         )
-    return conn_id
+        return {
+            "id": org["id"],
+            "name": org.get("name", slug),
+            "display_name": org.get("display_name", display_name),
+            "mode": "live",
+        }
 
+    def delete_organization(self, auth0_org_id: str) -> None:
+        _mgmt_request_ignore_404("DELETE", f"/organizations/{auth0_org_id}", client=self._client)
 
-def _enable_org_connection(
-    *,
-    auth0_org_id: str,
-    connection_id: str,
-    assign_membership_on_login: bool,
-    show_as_button: bool | None = None,
-    client: httpx.Client | None = None,
-) -> None:
-    body: dict[str, Any] = {
-        "connection_id": connection_id,
-        "assign_membership_on_login": assign_membership_on_login,
-    }
-    if show_as_button is not None:
-        body["show_as_button"] = show_as_button
-    try:
+    def add_organization_members(self, *, auth0_org_id: str, user_ids: list[str]) -> None:
+        if not user_ids:
+            return
         _mgmt_request(
             "POST",
-            f"/organizations/{auth0_org_id}/enabled_connections",
-            json_body=body,
-            client=client,
+            f"/organizations/{auth0_org_id}/members",
+            json_body={"members": user_ids},
+            client=self._client,
         )
-    except Auth0ManagementError as exc:
-        if exc.status_code != 409:
+
+    def sync_self_signup_policy(self, *, allow_self_signup: bool) -> dict[str, Any]:
+        disable_signup = not allow_self_signup
+        organization_usage = "allow" if allow_self_signup else "require"
+
+        db_conn = self._username_password_connection()
+        existing_options = db_conn.get("options") if isinstance(db_conn.get("options"), dict) else {}
+        _mgmt_request(
+            "PATCH",
+            f"/connections/{db_conn['id']}",
+            json_body={"options": {**existing_options, "disable_signup": disable_signup}},
+            client=self._client,
+        )
+
+        customer_client_id = _customer_client_id()
+        if customer_client_id:
+            _mgmt_request(
+                "PATCH",
+                f"/clients/{customer_client_id}",
+                json_body={"organization_usage": organization_usage},
+                client=self._client,
+            )
+
+        return {
+            "allow_self_signup": allow_self_signup,
+            "disable_signup": disable_signup,
+            "organization_usage": organization_usage,
+            "mode": "live",
+        }
+
+    def create_organization_invitation(
+        self,
+        *,
+        auth0_org_id: str,
+        inviter_name: str,
+        invitee_email: str,
+        client_id: str | None = None,
+        roles: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "inviter": {"name": inviter_name},
+            "invitee": {"email": invitee_email},
+            "client_id": client_id or _customer_client_id(),
+            "send_invitation_email": True,
+        }
+        if roles:
+            body["roles"] = roles
+
+        resp = _mgmt_request(
+            "POST",
+            f"/organizations/{auth0_org_id}/invitations",
+            json_body=body,
+            client=self._client,
+        )
+        if not isinstance(resp, dict):
+            raise Auth0ManagementError("Unexpected Auth0 invitation response")
+        return {
+            "id": resp.get("id"),
+            "invitation_url": resp.get("invitation_url"),
+            "expires_at": resp.get("expires_at"),
+            "mode": "live",
+        }
+
+    def revoke_organization_invitation(
+        self, *, auth0_org_id: str, auth0_invitation_id: str
+    ) -> None:
+        _mgmt_request_ignore_404(
+            "DELETE",
+            f"/organizations/{auth0_org_id}/invitations/{auth0_invitation_id}",
+            client=self._client,
+        )
+
+    def remove_organization_member(self, *, auth0_org_id: str, user_id: str) -> None:
+        _mgmt_request_ignore_404(
+            "DELETE",
+            f"/organizations/{auth0_org_id}/members",
+            json_body={"members": [user_id]},
+            client=self._client,
+        )
+
+    def _ensure_self_service_profile(self, *, display_name: str) -> str | None:
+        profiles = _mgmt_request("GET", "/self-service-profiles", client=self._client)
+        if isinstance(profiles, list):
+            for profile in profiles:
+                if (
+                    isinstance(profile, dict)
+                    and profile.get("name") == _SSO_PROFILE_NAME
+                    and isinstance(profile.get("id"), str)
+                ):
+                    return profile["id"]
+        created = _mgmt_request(
+            "POST",
+            "/self-service-profiles",
+            json_body={"name": _SSO_PROFILE_NAME, "description": display_name},
+            client=self._client,
+        )
+        if isinstance(created, dict) and isinstance(created.get("id"), str):
+            return created["id"]
+        return None
+
+    def _try_create_sso_self_service_ticket(
+        self,
+        *,
+        auth0_connection_id: str,
+        display_name: str,
+    ) -> tuple[str | None, str | None]:
+        try:
+            profile_id = self._ensure_self_service_profile(display_name=display_name)
+            if not profile_id:
+                return None, None
+            ticket_body: dict[str, Any] = {"connection_id": auth0_connection_id}
+            customer_client_id = _customer_client_id()
+            if customer_client_id:
+                ticket_body["enabled_clients"] = [customer_client_id]
+            resp = _mgmt_request(
+                "POST",
+                f"/self-service-profiles/{profile_id}/sso-ticket",
+                json_body=ticket_body,
+                client=self._client,
+            )
+        except Auth0ManagementError as exc:
+            if exc.status_code in (403, 404):
+                logger.warning(
+                    "Auth0 self-service SSO ticket unavailable (HTTP %s) for connection %s",
+                    exc.status_code,
+                    auth0_connection_id,
+                )
+                return None, None
             raise
+
+        if not isinstance(resp, dict):
+            return None, None
+        ticket_url = resp.get("ticket") or resp.get("ticket_url") or resp.get("url")
+        expires = resp.get("expires_at") or resp.get("ticket_expires_at")
+        return (
+            ticket_url if isinstance(ticket_url, str) else None,
+            expires if isinstance(expires, str) else None,
+        )
+
+    def create_enterprise_sso_connection(
+        self,
+        *,
+        auth0_org_id: str,
+        tenant_slug: str,
+        name: str,
+        display_name: str,
+        strategy: str,
+        domains: list[str],
+        show_as_button: bool,
+        assign_membership_on_login: bool,
+        options: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        has_direct_opts = bool(options)
+        created = _mgmt_request(
+            "POST",
+            "/connections",
+            json_body={
+                "name": f"{tenant_slug}-{name}",
+                "display_name": display_name,
+                "strategy": strategy,
+                "options": {**(options or {}), "domain_aliases": domains},
+            },
+            client=self._client,
+        )
+        if not isinstance(created, dict) or not isinstance(created.get("id"), str) or not created["id"]:
+            raise Auth0ManagementError("Auth0 connection response is missing id")
+
+        con_id = created["id"]
+        self._enable_org_connection(
+            auth0_org_id=auth0_org_id,
+            connection_id=con_id,
+            assign_membership_on_login=assign_membership_on_login,
+            show_as_button=show_as_button,
+        )
+
+        ticket_url: str | None = None
+        ticket_expires_at: str | None = None
+        if not has_direct_opts:
+            ticket_url, ticket_expires_at = self._try_create_sso_self_service_ticket(
+                auth0_connection_id=con_id,
+                display_name=display_name,
+            )
+            if ticket_url is None:
+                ticket_expires_at = (
+                    datetime.now(timezone.utc) + timedelta(days=5)
+                ).isoformat()
+
+        return {
+            "auth0_connection_id": con_id,
+            "status": "active" if has_direct_opts else "pending_setup",
+            "ticket_url": ticket_url,
+            "ticket_expires_at": ticket_expires_at,
+            "metadata": {"mode": "live"},
+        }
+
+    def update_enterprise_sso_connection(
+        self,
+        *,
+        auth0_org_id: str,
+        auth0_connection_id: str,
+        display_name: str | None,
+        domains: list[str] | None,
+        show_as_button: bool | None,
+        assign_membership_on_login: bool | None,
+        status: str | None,
+    ) -> dict[str, Any]:
+        if display_name is not None or domains is not None:
+            patch_body: dict[str, Any] = {}
+            if display_name is not None:
+                patch_body["display_name"] = display_name
+            if domains is not None:
+                existing = _mgmt_request(
+                    "GET",
+                    f"/connections/{auth0_connection_id}",
+                    client=self._client,
+                )
+                existing_options = (
+                    dict(existing["options"])
+                    if isinstance(existing, dict) and isinstance(existing.get("options"), dict)
+                    else {}
+                )
+                existing_options["domain_aliases"] = domains
+                patch_body["options"] = existing_options
+            _mgmt_request(
+                "PATCH",
+                f"/connections/{auth0_connection_id}",
+                json_body=patch_body,
+                client=self._client,
+            )
+
+        if status == "disabled":
+            _mgmt_request_ignore_404(
+                "DELETE",
+                f"/organizations/{auth0_org_id}/enabled_connections/{auth0_connection_id}",
+                client=self._client,
+            )
+        elif status == "active":
+            self._enable_org_connection(
+                auth0_org_id=auth0_org_id,
+                connection_id=auth0_connection_id,
+                assign_membership_on_login=(
+                    assign_membership_on_login
+                    if assign_membership_on_login is not None
+                    else True
+                ),
+                show_as_button=show_as_button,
+            )
+        elif show_as_button is not None or assign_membership_on_login is not None:
+            org_patch: dict[str, Any] = {}
+            if show_as_button is not None:
+                org_patch["show_as_button"] = show_as_button
+            if assign_membership_on_login is not None:
+                org_patch["assign_membership_on_login"] = assign_membership_on_login
+            _mgmt_request(
+                "PATCH",
+                f"/organizations/{auth0_org_id}/enabled_connections/{auth0_connection_id}",
+                json_body=org_patch,
+                client=self._client,
+            )
+
+        return {
+            "auth0_connection_id": auth0_connection_id,
+            "status": status,
+            "mode": "live",
+        }
+
+    def delete_enterprise_sso_connection(
+        self, *, auth0_org_id: str, auth0_connection_id: str
+    ) -> None:
+        _mgmt_request_ignore_404(
+            "DELETE",
+            f"/organizations/{auth0_org_id}/enabled_connections/{auth0_connection_id}",
+            client=self._client,
+        )
+        _mgmt_request_ignore_404(
+            "DELETE",
+            f"/connections/{auth0_connection_id}",
+            client=self._client,
+        )
+
+
+def _backend(
+    *ids: str | None,
+    client: httpx.Client | None = None,
+) -> _LocalStubAuth0Client | _LiveAuth0Client:
+    if not is_live_mgmt_configured() or any(_is_local_id(i) for i in ids):
+        return _LocalStubAuth0Client()
+    return _LiveAuth0Client(client=client)
 
 
 def ensure_organization(
@@ -265,57 +683,11 @@ def ensure_organization(
     display_name: str,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    if not is_live_mgmt_configured():
-        return {
-            "id": f"org_local_{slug}",
-            "name": slug,
-            "display_name": display_name,
-            "mode": "local_stub",
-        }
-
-    try:
-        org = _mgmt_request("GET", f"/organizations/name/{slug}", client=client)
-    except Auth0ManagementError as exc:
-        if exc.status_code != 404:
-            raise
-        org = _mgmt_request(
-            "POST",
-            "/organizations",
-            json_body={"name": slug, "display_name": display_name},
-            client=client,
-        )
-
-    if not isinstance(org, dict):
-        raise Auth0ManagementError("Unexpected Auth0 organization response")
-
-    org_id = org.get("id")
-    if not isinstance(org_id, str) or not org_id:
-        raise Auth0ManagementError("Auth0 organization response is missing id")
-
-    conn_id = _username_password_connection_id(client=client)
-    _enable_org_connection(
-        auth0_org_id=org_id,
-        connection_id=conn_id,
-        assign_membership_on_login=False,
-        client=client,
-    )
-
-    return {
-        "id": org_id,
-        "name": org.get("name", slug),
-        "display_name": org.get("display_name", display_name),
-        "mode": "live",
-    }
+    return _backend(client=client).ensure_organization(slug=slug, display_name=display_name)
 
 
 def delete_organization(auth0_org_id: str, *, client: httpx.Client | None = None) -> None:
-    if not is_live_mgmt_configured() or _is_local_org_id(auth0_org_id):
-        return
-    _mgmt_request_ignore_404(
-        "DELETE",
-        f"/organizations/{auth0_org_id}",
-        client=client,
-    )
+    _backend(auth0_org_id, client=client).delete_organization(auth0_org_id)
 
 
 def add_organization_members(
@@ -324,17 +696,9 @@ def add_organization_members(
     user_ids: list[str],
     client: httpx.Client | None = None,
 ) -> None:
-    if (
-        not is_live_mgmt_configured()
-        or not user_ids
-        or _is_local_org_id(auth0_org_id)
-    ):
-        return
-    _mgmt_request(
-        "POST",
-        f"/organizations/{auth0_org_id}/members",
-        json_body={"members": user_ids},
-        client=client,
+    _backend(auth0_org_id, client=client).add_organization_members(
+        auth0_org_id=auth0_org_id,
+        user_ids=user_ids,
     )
 
 
@@ -343,60 +707,7 @@ def sync_self_signup_policy(
     allow_self_signup: bool,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    disable_signup = not allow_self_signup
-    organization_usage = "allow" if allow_self_signup else "require"
-
-    if not is_live_mgmt_configured():
-        return {
-            "allow_self_signup": allow_self_signup,
-            "disable_signup": disable_signup,
-            "organization_usage": organization_usage,
-            "mode": "local_stub",
-        }
-
-    connections = _mgmt_request(
-        "GET",
-        "/connections",
-        params={"name": "Username-Password-Authentication"},
-        client=client,
-    )
-    if not isinstance(connections, list) or not connections:
-        raise Auth0ManagementError(
-            "Username-Password-Authentication connection was not found"
-        )
-    conn = connections[0]
-    conn_id = conn.get("id")
-    if not isinstance(conn_id, str) or not conn_id:
-        raise Auth0ManagementError(
-            "Username-Password-Authentication connection is missing an id"
-        )
-
-    existing_options = conn.get("options")
-    if not isinstance(existing_options, dict):
-        existing_options = {}
-    merged_options = {**existing_options, "disable_signup": disable_signup}
-    _mgmt_request(
-        "PATCH",
-        f"/connections/{conn_id}",
-        json_body={"options": merged_options},
-        client=client,
-    )
-
-    customer_client_id = _customer_client_id()
-    if customer_client_id:
-        _mgmt_request(
-            "PATCH",
-            f"/clients/{customer_client_id}",
-            json_body={"organization_usage": organization_usage},
-            client=client,
-        )
-
-    return {
-        "allow_self_signup": allow_self_signup,
-        "disable_signup": disable_signup,
-        "organization_usage": organization_usage,
-        "mode": "live",
-    }
+    return _backend(client=client).sync_self_signup_policy(allow_self_signup=allow_self_signup)
 
 
 def create_organization_invitation(
@@ -408,43 +719,13 @@ def create_organization_invitation(
     roles: list[str] | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    if not is_live_mgmt_configured() or _is_local_org_id(auth0_org_id):
-        inv_id = f"inv_local_{uuid4().hex[:12]}"
-        expires_at = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
-        public_ui = _public_ui_base()
-        return {
-            "id": inv_id,
-            "invitation_url": (
-                f"{public_ui}/?invitation={inv_id}&organization={auth0_org_id}"
-            ),
-            "expires_at": expires_at,
-            "mode": "local_stub",
-        }
-
-    body: dict[str, Any] = {
-        "inviter": {"name": inviter_name},
-        "invitee": {"email": invitee_email},
-        "client_id": client_id or _customer_client_id(),
-        "send_invitation_email": True,
-    }
-    if roles:
-        body["roles"] = roles
-
-    resp = _mgmt_request(
-        "POST",
-        f"/organizations/{auth0_org_id}/invitations",
-        json_body=body,
-        client=client,
+    return _backend(auth0_org_id, client=client).create_organization_invitation(
+        auth0_org_id=auth0_org_id,
+        inviter_name=inviter_name,
+        invitee_email=invitee_email,
+        client_id=client_id,
+        roles=roles,
     )
-    if not isinstance(resp, dict):
-        raise Auth0ManagementError("Unexpected Auth0 invitation response")
-
-    return {
-        "id": resp.get("id"),
-        "invitation_url": resp.get("invitation_url"),
-        "expires_at": resp.get("expires_at"),
-        "mode": "live",
-    }
 
 
 def revoke_organization_invitation(
@@ -453,16 +734,9 @@ def revoke_organization_invitation(
     auth0_invitation_id: str,
     client: httpx.Client | None = None,
 ) -> None:
-    if (
-        not is_live_mgmt_configured()
-        or _is_local_org_id(auth0_org_id)
-        or _is_local_invitation_id(auth0_invitation_id)
-    ):
-        return
-    _mgmt_request_ignore_404(
-        "DELETE",
-        f"/organizations/{auth0_org_id}/invitations/{auth0_invitation_id}",
-        client=client,
+    _backend(auth0_org_id, auth0_invitation_id, client=client).revoke_organization_invitation(
+        auth0_org_id=auth0_org_id,
+        auth0_invitation_id=auth0_invitation_id,
     )
 
 
@@ -472,71 +746,10 @@ def remove_organization_member(
     user_id: str,
     client: httpx.Client | None = None,
 ) -> None:
-    if not is_live_mgmt_configured() or _is_local_org_id(auth0_org_id):
-        return
-
-    owns_client = client is None
-    http = client or _build_http_client()
-    domain = _auth0_domain()
-    url = f"https://{domain}/api/v2/organizations/{auth0_org_id}/members"
-    try:
-        token = get_mgmt_access_token(client=http)
-        response = http.request(
-            "DELETE",
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            json={"members": [user_id]},
-        )
-        if response.status_code == 404:
-            return
-        if response.status_code < 200 or response.status_code >= 300:
-            raise Auth0ManagementError(
-                _auth0_error_message(
-                    response,
-                    method="DELETE",
-                    path=f"/organizations/{auth0_org_id}/members",
-                ),
-                status_code=response.status_code,
-            )
-    finally:
-        if owns_client:
-            http.close()
-
-
-def _try_create_sso_self_service_ticket(
-    *,
-    auth0_connection_id: str,
-    tenant_slug: str,
-    display_name: str,
-    client: httpx.Client | None = None,
-) -> tuple[str | None, str | None]:
-    customer_client_id = _customer_client_id()
-    body: dict[str, Any] = {
-        "name": f"{tenant_slug}-sso-self-service",
-        "description": display_name,
-    }
-    if customer_client_id:
-        body["enabled_clients"] = [customer_client_id]
-        body["connection_id"] = auth0_connection_id
-
-    try:
-        resp = _mgmt_request(
-            "POST",
-            "/self-service-profiles",
-            json_body=body,
-            client=client,
-        )
-    except Auth0ManagementError:
-        return None, None
-
-    if not isinstance(resp, dict):
-        return None, None
-
-    ticket_url = resp.get("ticket_url") or resp.get("url")
-    expires = resp.get("expires_at") or resp.get("ticket_expires_at")
-    if isinstance(ticket_url, str):
-        return ticket_url, expires if isinstance(expires, str) else None
-    return None, None
+    _backend(auth0_org_id, client=client).remove_organization_member(
+        auth0_org_id=auth0_org_id,
+        user_id=user_id,
+    )
 
 
 def create_enterprise_sso_connection(
@@ -552,75 +765,17 @@ def create_enterprise_sso_connection(
     options: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    has_direct_opts = bool(options)
-
-    if not is_live_mgmt_configured() or _is_local_org_id(auth0_org_id):
-        con_id = f"con_local_{uuid4().hex[:12]}"
-        expires_at = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
-        public_ui = _public_ui_base()
-        return {
-            "auth0_connection_id": con_id,
-            "status": "active" if has_direct_opts else "pending_setup",
-            "ticket_url": None
-            if has_direct_opts
-            else f"{public_ui}/sso-setup/{con_id}",
-            "ticket_expires_at": None if has_direct_opts else expires_at,
-            "metadata": {
-                "mode": "local_stub",
-                "tenant_slug": tenant_slug,
-                "strategy": strategy,
-            },
-        }
-
-    merged_options: dict[str, Any] = {**(options or {}), "domain_aliases": domains}
-    created = _mgmt_request(
-        "POST",
-        "/connections",
-        json_body={
-            "name": f"{tenant_slug}-{name}",
-            "display_name": display_name,
-            "strategy": strategy,
-            "options": merged_options,
-        },
-        client=client,
-    )
-    if not isinstance(created, dict):
-        raise Auth0ManagementError("Unexpected Auth0 connection response")
-
-    con_id = created.get("id")
-    if not isinstance(con_id, str) or not con_id:
-        raise Auth0ManagementError("Auth0 connection response is missing id")
-
-    _enable_org_connection(
+    return _backend(auth0_org_id, client=client).create_enterprise_sso_connection(
         auth0_org_id=auth0_org_id,
-        connection_id=con_id,
-        assign_membership_on_login=assign_membership_on_login,
+        tenant_slug=tenant_slug,
+        name=name,
+        display_name=display_name,
+        strategy=strategy,
+        domains=domains,
         show_as_button=show_as_button,
-        client=client,
+        assign_membership_on_login=assign_membership_on_login,
+        options=options,
     )
-
-    status = "active" if has_direct_opts else "pending_setup"
-    ticket_url: str | None = None
-    ticket_expires_at: str | None = None
-    if not has_direct_opts:
-        ticket_url, ticket_expires_at = _try_create_sso_self_service_ticket(
-            auth0_connection_id=con_id,
-            tenant_slug=tenant_slug,
-            display_name=display_name,
-            client=client,
-        )
-        if ticket_url is None:
-            ticket_expires_at = (
-                datetime.now(timezone.utc) + timedelta(days=5)
-            ).isoformat()
-
-    return {
-        "auth0_connection_id": con_id,
-        "status": status,
-        "ticket_url": ticket_url,
-        "ticket_expires_at": ticket_expires_at,
-        "metadata": {"mode": "live"},
-    }
 
 
 def update_enterprise_sso_connection(
@@ -634,79 +789,15 @@ def update_enterprise_sso_connection(
     status: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    resolved_status = status or "active"
-
-    if (
-        not is_live_mgmt_configured()
-        or _is_local_org_id(auth0_org_id)
-        or _is_local_connection_id(auth0_connection_id)
-    ):
-        return {
-            "auth0_connection_id": auth0_connection_id,
-            "status": resolved_status,
-            "mode": "local_stub",
-        }
-
-    if display_name is not None or domains is not None:
-        patch_body: dict[str, Any] = {}
-        if display_name is not None:
-            patch_body["display_name"] = display_name
-        if domains is not None:
-            existing = _mgmt_request(
-                "GET",
-                f"/connections/{auth0_connection_id}",
-                client=client,
-            )
-            existing_options: dict[str, Any] = {}
-            if isinstance(existing, dict) and isinstance(existing.get("options"), dict):
-                existing_options = dict(existing["options"])
-            existing_options["domain_aliases"] = domains
-            patch_body["options"] = existing_options
-        _mgmt_request(
-            "PATCH",
-            f"/connections/{auth0_connection_id}",
-            json_body=patch_body,
-            client=client,
-        )
-
-    if status == "disabled":
-        _mgmt_request_ignore_404(
-            "DELETE",
-            f"/organizations/{auth0_org_id}/enabled_connections/{auth0_connection_id}",
-            client=client,
-        )
-        resolved_status = "disabled"
-    elif status == "active":
-        _enable_org_connection(
-            auth0_org_id=auth0_org_id,
-            connection_id=auth0_connection_id,
-            assign_membership_on_login=(
-                assign_membership_on_login
-                if assign_membership_on_login is not None
-                else True
-            ),
-            show_as_button=show_as_button,
-            client=client,
-        )
-        resolved_status = "active"
-    elif show_as_button is not None or assign_membership_on_login is not None:
-        org_patch: dict[str, Any] = {}
-        if show_as_button is not None:
-            org_patch["show_as_button"] = show_as_button
-        if assign_membership_on_login is not None:
-            org_patch["assign_membership_on_login"] = assign_membership_on_login
-        _mgmt_request(
-            "PATCH",
-            f"/organizations/{auth0_org_id}/enabled_connections/{auth0_connection_id}",
-            json_body=org_patch,
-            client=client,
-        )
-
-    return {
-        "auth0_connection_id": auth0_connection_id,
-        "status": resolved_status,
-        "mode": "live",
-    }
+    return _backend(auth0_org_id, auth0_connection_id, client=client).update_enterprise_sso_connection(
+        auth0_org_id=auth0_org_id,
+        auth0_connection_id=auth0_connection_id,
+        display_name=display_name,
+        domains=domains,
+        show_as_button=show_as_button,
+        assign_membership_on_login=assign_membership_on_login,
+        status=status,
+    )
 
 
 def delete_enterprise_sso_connection(
@@ -715,22 +806,9 @@ def delete_enterprise_sso_connection(
     auth0_connection_id: str,
     client: httpx.Client | None = None,
 ) -> None:
-    if (
-        not is_live_mgmt_configured()
-        or _is_local_org_id(auth0_org_id)
-        or _is_local_connection_id(auth0_connection_id)
-    ):
-        return
-
-    _mgmt_request_ignore_404(
-        "DELETE",
-        f"/organizations/{auth0_org_id}/enabled_connections/{auth0_connection_id}",
-        client=client,
-    )
-    _mgmt_request_ignore_404(
-        "DELETE",
-        f"/connections/{auth0_connection_id}",
-        client=client,
+    _backend(auth0_org_id, auth0_connection_id, client=client).delete_enterprise_sso_connection(
+        auth0_org_id=auth0_org_id,
+        auth0_connection_id=auth0_connection_id,
     )
 
 

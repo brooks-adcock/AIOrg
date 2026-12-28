@@ -509,6 +509,8 @@ def run_setup(
         CUSTOMER_SPA_NAME,
         CUSTOMER_SPA_ORIGINS,
         CUSTOMER_SPA_INITIATE_LOGIN_URI,
+        organization_usage="require",
+        organization_require_behavior="pre_login_prompt",
     )
     backoffice_spa, backoffice_spa_created = setup_client.ensure_spa_client(
         BACKOFFICE_SPA_NAME,

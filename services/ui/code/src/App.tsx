@@ -18,14 +18,6 @@ import { OrgGraph } from '@/components/graph/org-graph'
 import { useAuth } from '@/lib/auth'
 import type { NodeKind } from '@/lib/graph-types'
 
-const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
-
-type RbacMeResponse = {
-  is_admin: boolean
-  is_tenant_admin?: boolean
-  can_manage_secrets: boolean
-}
-
 function nodeTypeFromFlow(node: GraphFlowNode): 'agent' | 'context' {
   if (node.data.nodeType === 'agent' || node.data.nodeType === 'context') {
     return node.data.nodeType
@@ -60,8 +52,10 @@ function initialAppView(): AppView {
 
 export default function App() {
   const queryClient = useQueryClient()
-  const { authRevision, activeTenantSlug } = useAuth()
+  const { me, activeTenantSlug } = useAuth()
   const [activeView, setActiveView] = useState<AppView>(initialAppView)
+  const isAdmin = me ? Boolean(me.is_admin ?? me.is_tenant_admin) : true
+  const canManageSecrets = me ? Boolean(me.can_manage_secrets) : true
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
@@ -95,27 +89,6 @@ export default function App() {
   const [drawerHistory, setDrawerHistory] = useState<SelectedGraphNode[]>([])
   const [expandOpen, setExpandOpen] = useState(false)
   const [expandContextId, setExpandContextId] = useState<string | null>(null)
-  const [isAdmin, setIsAdmin] = useState(true)
-  const [canManageSecrets, setCanManageSecrets] = useState(true)
-
-  useEffect(() => {
-    let cancelled = false
-    void (async () => {
-      try {
-        const res = await fetch(`${apiBase}/v1/rbac/me`)
-        if (!res.ok || cancelled) return
-        const data = (await res.json()) as RbacMeResponse
-        if (cancelled) return
-        setIsAdmin(Boolean(data.is_admin ?? data.is_tenant_admin))
-        setCanManageSecrets(Boolean(data.can_manage_secrets))
-      } catch {
-        // Keep permissive defaults while API is unavailable.
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [authRevision, activeTenantSlug])
 
   useEffect(() => {
     setDrawerOpen(false)

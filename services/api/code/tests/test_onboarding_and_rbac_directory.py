@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from aiorg import auth0_mgmt, db
 from aiorg.uuid7 import uuid7
 from app import create_app
-from tests.test_auth0_setup_and_mgmt import (
+from tests.test_auth0_db_rpcs_and_rls import (
     _purge_tenant,
     _restore_platform_signup_settings,
     platform_signup_snapshot,
@@ -664,12 +664,22 @@ def test_rbac_sso_connections_crud_and_tenant_isolation(
         assert rows_b is not None
         assert not any(str(r.get("id")) == conn_id for r in rows_b)
 
+        renamed = client.patch(
+            f"/v1/rbac/sso-connections/{conn_id}",
+            headers=admin_a,
+            json={"display_name": "Acme Okta Renamed"},
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["display_name"] == "Acme Okta Renamed"
+        assert renamed.json()["status"] == "pending_setup"
+
         patched = client.patch(
             f"/v1/rbac/sso-connections/{conn_id}",
             headers=admin_a,
             json={"status": "active"},
         )
         assert patched.status_code == 200, patched.text
+        assert patched.json()["status"] == "active"
 
         deleted = client.delete(
             f"/v1/rbac/sso-connections/{conn_id}",

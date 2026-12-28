@@ -69,14 +69,15 @@ function Auth0BackofficeGate() {
   const { isLoading, isAuthenticated, user, getAccessTokenSilently, loginWithRedirect, logout } =
     useAuth0()
 
+  // Register synchronously before rendering BackofficeShell so its initial
+  // /v1/backoffice/me query already attaches a Bearer token.
+  setBackofficeTokenGetter(
+    isAuthenticated ? async () => (await getAccessTokenSilently()) || '' : null,
+  )
+
   useEffect(() => {
-    if (!isAuthenticated) {
-      setBackofficeTokenGetter(null)
-      return
-    }
-    setBackofficeTokenGetter(async () => (await getAccessTokenSilently()) || '')
     return () => setBackofficeTokenGetter(null)
-  }, [isAuthenticated, getAccessTokenSilently])
+  }, [])
 
   if (isLoading) {
     return (
@@ -218,40 +219,11 @@ function BackofficeShell({
             </div>
           </div>
 
-          {isAuth0 ? (
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              {meQuery.data ? (
-                <div className="text-right">
-                  <div className="font-medium text-foreground">{meQuery.data.display_name}</div>
-                  <div className="text-muted-foreground">
-                    {meQuery.data.email} · {meQuery.data.role}
-                  </div>
-                </div>
-              ) : meQuery.isLoading ? (
-                <span className="inline-flex items-center gap-1 text-muted-foreground">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Verifying staff session…
-                </span>
-              ) : (
-                <span className="text-destructive">Unauthorized staff session</span>
-              )}
-              {onSignOut ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="backoffice-sign-out-btn"
-                  onClick={onSignOut}
-                >
-                  Sign Out
-                </Button>
-              ) : null}
-            </div>
-          ) : (
-            <div
-              className="flex flex-wrap items-center gap-3 text-xs"
-              data-testid="backoffice-staff-switcher"
-            >
+          <div
+            className="flex flex-wrap items-center gap-3 text-xs"
+            data-testid={isAuth0 ? undefined : 'backoffice-staff-switcher'}
+          >
+            {!isAuth0 ? (
               <label className="flex items-center gap-2 text-muted-foreground">
                 <span className="font-medium text-foreground">Staff</span>
                 <select
@@ -266,34 +238,36 @@ function BackofficeShell({
                   ))}
                 </select>
               </label>
-              {meQuery.data ? (
-                <div className="text-right">
-                  <div className="font-medium text-foreground">{meQuery.data.display_name}</div>
-                  <div className="text-muted-foreground">
-                    {meQuery.data.email} · {meQuery.data.role}
-                  </div>
+            ) : null}
+            {meQuery.data ? (
+              <div className="text-right">
+                <div className="font-medium text-foreground">{meQuery.data.display_name}</div>
+                <div className="text-muted-foreground">
+                  {meQuery.data.email} · {meQuery.data.role}
                 </div>
-              ) : meQuery.isLoading ? (
-                <span className="inline-flex items-center gap-1 text-muted-foreground">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Verifying…
-                </span>
-              ) : (
-                <span className="text-destructive">Unauthorized</span>
-              )}
-              {onSignOut ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="backoffice-sign-out-btn"
-                  onClick={onSignOut}
-                >
-                  Sign Out
-                </Button>
-              ) : null}
-            </div>
-          )}
+              </div>
+            ) : meQuery.isLoading ? (
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {isAuth0 ? 'Verifying staff session…' : 'Verifying…'}
+              </span>
+            ) : (
+              <span className="text-destructive">
+                {isAuth0 ? 'Unauthorized staff session' : 'Unauthorized'}
+              </span>
+            )}
+            {onSignOut ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="backoffice-sign-out-btn"
+                onClick={onSignOut}
+              >
+                Sign Out
+              </Button>
+            ) : null}
+          </div>
         </div>
       </header>
 

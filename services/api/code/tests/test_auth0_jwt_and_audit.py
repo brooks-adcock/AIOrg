@@ -20,7 +20,7 @@ from aiorg import db
 from aiorg.security_audit import LOG_GROUP, SECURITY_AUDIT_LOGGER_NAME
 from aiorg.uuid7 import uuid7
 from app import create_app
-from tests.test_auth0_setup_and_mgmt import (
+from tests.test_auth0_db_rpcs_and_rls import (
     STAFF_EMAIL,
     _create_tenant_via_rpc,
     _purge_tenant,

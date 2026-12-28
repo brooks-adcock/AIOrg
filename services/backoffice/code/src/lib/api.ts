@@ -135,7 +135,11 @@ export type CreateBackofficeTenantResponse = {
   auth0_org_id?: string | null
   token_balance: number
   blueprint_slug?: string
-  invitation?: { id?: string; email?: string; invite_url?: string | null } | null
+  initial_invitation?: {
+    invitation_id?: string
+    email?: string
+    invite_url?: string | null
+  } | null
 }
 
 export type TenantSummary = {
