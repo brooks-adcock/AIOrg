@@ -6,6 +6,7 @@ import { AppShell, type AppView } from '@/components/app-shell'
 import { ChatSidebar, type ChatUiEffects } from '@/components/chat/chat-sidebar'
 import { UsersAccessView } from '@/components/access/users-access-view'
 import { AccountsView } from '@/components/crm/accounts-view'
+import { UsageBillingView } from '@/components/billing/usage-billing-view'
 import { ReportsView } from '@/components/reports/reports-view'
 import { RedFlagsView } from '@/components/flags/red-flags-view'
 import { ConnectionSecretsView } from '@/components/secrets/connection-secrets-view'
@@ -122,6 +123,9 @@ export default function App() {
             break
           case 'secrets':
             void queryClient.invalidateQueries({ queryKey: ['secrets'] })
+            break
+          case 'billing':
+            void queryClient.invalidateQueries({ queryKey: ['billing'] })
             break
         }
       }
@@ -243,6 +247,8 @@ export default function App() {
         return <ReportsView />
       case 'access':
         return <UsersAccessView />
+      case 'billing':
+        return <UsageBillingView />
     }
   }
 
@@ -274,7 +280,8 @@ export default function App() {
                 view === 'flags' ||
                 view === 'crm' ||
                 view === 'reports' ||
-                view === 'access'
+                view === 'access' ||
+                view === 'billing'
               ) {
                 setActiveView(view)
               }

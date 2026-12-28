@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from aiorg import blobs, db
+from aiorg.metering import UsageEvent, usage_meter
 from aiorg.uuid7 import uuid7
 
 PROPERTIES_PREFIX = "<!-- aiorg-properties: "
@@ -207,6 +209,59 @@ def commit_document(
             parent_context_id=ctx["parent_context_id"],
             metadata=wave_metadata,
         )
+
+    blob_sha256 = (
+        stored["sha256"]
+        if isinstance(stored, dict)
+        else getattr(stored, "sha256", "")
+    )
+    if isinstance(stored, dict):
+        byte_size = stored.get("raw_byte_size") or stored.get("stored_byte_size")
+    else:
+        byte_size = getattr(stored, "raw_byte_size", None) or getattr(
+            stored, "stored_byte_size", None
+        )
+    if byte_size is None:
+        byte_size = len(blob_text.encode("utf-8"))
+    kb = max(
+        Decimal("0.01"),
+        (Decimal(byte_size) / Decimal("1024")).quantize(Decimal("0.01")),
+    )
+    commit_metadata = {
+        "context_id": str(context_id),
+        "actor_type": actor_type,
+        "blob_sha256": blob_sha256,
+    }
+    usage_meter.record(
+        conn,
+        UsageEvent(
+            tenant_id=tenant_id,
+            provider="aws",
+            meter_kind="document_commit",
+            meter_key="aws:document_commit",
+            quantity=1,
+            unit="commit",
+            source_type="document_commit",
+            source_id=version_id,
+            agent_version_id=agent_version_id,
+            metadata=commit_metadata,
+        ),
+    )
+    usage_meter.record(
+        conn,
+        UsageEvent(
+            tenant_id=tenant_id,
+            provider="aws",
+            meter_kind="document_kilobytes",
+            meter_key="aws:document_kilobytes",
+            quantity=kb,
+            unit="kilobyte",
+            source_type="document_commit",
+            source_id=version_id,
+            agent_version_id=agent_version_id,
+            metadata={"context_id": str(context_id), "bytes": int(byte_size)},
+        ),
+    )
 
     return version_id
 

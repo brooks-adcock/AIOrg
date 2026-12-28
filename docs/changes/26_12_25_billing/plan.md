@@ -29,7 +29,7 @@
 - `services/api/code/aiorg/seed.py` (modify)
 **Test criteria:** Migration `011` applies cleanly; `POST /v1/seed/dogfood` leaves `dogfood` with `token_balance = 5,000,000` and one `seed_grant` ledger entry; `UsageMeter.record` computes `raw_cost_usd`, `cost_usd`, and `aiorg_tokens` from `provider_base_costs` and effective `margin_pct` and debits `tenants.token_balance`; `UsageMeter.check_allowance` returns `False` when `token_balance <= 0` or `status != 'active'`. Do not write test files in this step.
 **Depends on:** —
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 1B (Impl Delegee) — Holistic Metering Call-Sites (Commits, Compute, Tavus) & `402` Allowance Gate
 **What:**
@@ -56,7 +56,7 @@
 - `services/api/code/handlers/embed.py` (modify)
 **Test criteria:** Document commits emit `document_commit` + `document_kilobytes` events; agent/supervisor/chat/MCP executions emit `lambda_gb_seconds` compute events; depleted (`token_balance <= 0`) or non-active tenants receive `402 Payment Required` on `/v1/agents/{id}/run`, `/v1/chat/threads/{id}/messages` (`stream=True` and `stream=False`, without inserting orphaned user messages), and `/v1/embed/sessions`, and fail worker runs non-retryably. Do not write test files in this step.
 **Depends on:** Step 1A
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 1C (Test Delegee) — Spec-Driven Unit & Integration Tests for Holistic Metering, Seed & `402` Gate (`test_usage_meter.py`)
 **What:** Extend `services/api/code/tests/test_usage_meter.py` from the Phase 1 spec to verify:
@@ -69,7 +69,7 @@
 - `services/api/code/tests/test_usage_meter.py` (modify)
 **Test criteria:** `pytest services/api/code/tests/test_usage_meter.py` and existing `test_chat.py`, `test_supervisor.py`, and `test_mcp_tools_and_server.py` pass with zero regressions.
 **Depends on:** Step 1B
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -93,7 +93,7 @@
 - `scripts/setup_stripe_sandbox.py` (create)
 **Test criteria:** `/v1/billing/overview` returns token balance, pack tiers, usage rollups, and ledger history for all tenant users; mutating `/v1/billing/*` endpoints enforce `is_admin`; Stripe Checkout/Setup/Portal sessions, off-session auto-reload, and `/v1/webhooks/stripe` credit tokens once and never abort caller transactions on Stripe errors. Do not write test files in this step.
 **Depends on:** Step 1C
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 2B (Test Delegee) — Spec-Driven Unit & Integration Tests for Customer Stripe Billing (`test_billing.py`)
 **What:** Write `services/api/code/tests/test_billing.py` directly from the Phase 2 spec to verify:
@@ -106,7 +106,7 @@
 - `services/api/code/tests/test_billing.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_billing.py` passes with zero regressions.
 **Depends on:** Step 2A
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -132,7 +132,7 @@
 - `services/api/code/app.py` (modify)
 **Test criteria:** `/v1/backoffice/*` rejects customer tokens (`401`/`403`) and missing `reason` payloads (`400`/`422`); serves P&L + AWS Cost Explorer insight; updates `provider_base_costs` and global/per-tenant `margin_pct`; executes manual token adjustments and §9.5 flag/restore/purge operations; records every mutation in `backoffice_audit_log`. Do not write test files in this step.
 **Depends on:** Step 2A
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 3B (Test Delegee) — Spec-Driven Unit & Integration Tests for `/v1/backoffice/*` (`test_backoffice.py`)
 **What:** Write `services/api/code/tests/test_backoffice.py` directly from the Phase 3 spec to verify:
@@ -147,7 +147,7 @@
 - `services/api/code/tests/test_backoffice.py` (create)
 **Test criteria:** `pytest services/api/code/tests/test_backoffice.py` passes along with the full API pytest suite.
 **Depends on:** Step 3A
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -167,7 +167,7 @@
 - `services/ui/code/src/components/billing/usage-billing-view.tsx` (create)
 **Test criteria:** `npm --prefix services/ui/code run lint` (`oxlint` + `check-tokens.mjs`) and `npm --prefix services/ui/code run build` pass with zero errors. Do not write test files in this step.
 **Depends on:** Step 2B
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 4B (Impl Delegee) — Standalone Ception Labs `services/backoffice` Service & SPA (`:3002`)
 **What:**
@@ -192,7 +192,7 @@
 - `services/backoffice/code/src/App.tsx` (create)
 **Test criteria:** `npm --prefix services/backoffice/code run lint` (`oxlint` + `check-tokens.mjs`) and `npm --prefix services/backoffice/code run build` pass with zero errors, and `services/backoffice` serves on `http://localhost:3002`. Do not write test files in this step.
 **Depends on:** Step 3B
-**Status:** ⬜
+**Status:** ✅
 
 ---
 
@@ -207,7 +207,7 @@
 - `services/ui/code/e2e/billing.spec.ts` (create)
 **Test criteria:** `npx --prefix services/ui/code playwright test e2e/billing.spec.ts` passes with zero regressions.
 **Depends on:** Step 4A, Step 4B
-**Status:** ⬜
+**Status:** ✅
 
 ### Step 5B (Impl Delegee) — PRD, Architecture, DevOps Plan & Decisions Documentation Sync
 **What:** Update `docs/prd/prd.md`, `docs/architecture/api_contract.md`, `docs/architecture/auth.md`, `docs/architecture/data_architecture.md`, `docs/architecture/data_dictionary.md`, `docs/devops_plan.md`, and `docs/decisions.md` to document holistic AIOrg Token metering (`10,000 AIOrg Tokens = $1.00`), materialized `provider_base_costs`, global `platform_billing_settings.default_margin_pct` + per-tenant `tenants.margin_pct`, Stripe prepaid token packs & off-session auto-reload invoicing, and the isolated `services/backoffice` + `/v1/backoffice/*` architecture.
@@ -222,4 +222,4 @@
 - `docs/decisions.md` (modify)
 **Test criteria:** Documentation accurately reflects all shipped tables, columns, endpoints, and services.
 **Depends on:** Step 5A
-**Status:** ⬜
+**Status:** ✅

@@ -95,7 +95,33 @@ A **Reports** section in the left-hand menu surfaces operational views built fro
 
 ## Metering and billing
 
-Metering has two product use cases to define after the graph discussion.
+Metering has two product use cases: **AIOrg usage and billing** (shipped on `26_12_25_billing`) and **customer metering** (future).
 
-- **AIOrg usage and billing.** Define how AIOrg measures its own usage, how external vendors and Langfuse contribute, and what users see about usage and billing in the application. MCP tool calls and in-app assistant turns already ledger to **`usage_events`** (`source_type = 'mcp_tool' | 'chat_turn'`) alongside agent runs, **`Agent Supervisor`** Tier B runs (`metadata.category = 'supervision'`), and embeddings.
-- **Customer metering.** Define how customers can use AIOrg's metering capabilities for their own usage via segmented metering streams. Account-level product usage (catching silent churn and quiet expansion) belongs here rather than in standalone product-analytics connectors, rolling directly into `Account Updater`, `Account Manager Assistant`, and the `Account Health` and `Upcoming Renewals` reports.
+### AIOrg usage and billing (holistic AIOrg Tokens)
+
+AIOrg is sold on metered consumption. Tenants hold a prepaid balance denominated strictly in **AIOrg Tokens** (`tenants.token_balance`; **`10,000 AIOrg Tokens = $1.00`** par value; no separate USD balance column).
+
+- **Materialized provider COGS (`provider_base_costs`):** Vendor unit rates (LLM input/output, Tavus `video_seconds`, Lambda `lambda_gb_seconds`, document commit / storage KB / embedding tokens, etc.) are stored in Postgres and synced regularly and on demand from the Ception Labs **backoffice** console. `llm.py` and all metered call sites resolve `raw_unit_cost_usd` from this table (in-memory TTL cache with catalog fallback in tests).
+- **Single cost+ margin pipeline (`UsageMeter.record`):** `platform_billing_settings.default_margin_pct` is **`30%`** gross margin platform-wide; `tenants.margin_pct` (`nullable`) overrides per tenant (`effective_margin_pct = coalesce(tenants.margin_pct, default_margin_pct)`). Every `usage_events` row: (1) **`raw_cost_usd`** = `quantity × raw_unit_cost_usd`; (2) **`cost_usd`** = `raw_cost_usd / (1 − effective_margin_pct / 100)`; (3) **`aiorg_tokens`** = `cost_usd × 10,000`, atomically debited from `tenants.token_balance` with a matching `billing_ledger_entries` row (`entry_type = 'usage_debit'`).
+- **Holistic resource coverage:** Normal LLM agents (`executor.py`), **`Agent Supervisor`** (`supervisor/runner.py`, including supervision telemetry with `metadata.category = 'supervision'`), in-app chat (`chat_turn`), MCP tools (`mcp_tool`), Tavus conversational video (`agent_session` / `video_seconds`), document commits and compressed storage (`document_commit`), embeddings (`embedding`), and execution wall-clock × memory (`compute` / `lambda_gb_seconds`, including zero-LLM `python_connector` runs).
+- **Allowance enforcement:** `UsageMeter.check_allowance` blocks when `tenants.token_balance <= 0`, `tenants.status != 'active'`, or an optional `monthly_token_budget` cap is exceeded for the current month. The API returns **`402 Payment Required`** on manual agent runs, chat turns (`stream=true` and `stream=false`), and specialist embed sessions; workers fail pending runs cleanly before invoking providers.
+- **Stripe buy-ahead token packs (zero PCI):** Hosted Checkout (`payment` with `setup_future_usage = off_session` and invoice creation), card setup (`setup`), and **Stripe Billing Portal** for self-service. Pack catalog:
+
+| Pack ID | Paid (USD) | Bonus | AIOrg Tokens granted |
+|---|---:|---:|---:|
+| `starter_100` | $100 | 0% | 1,000,000 |
+| `growth_500` | $500 | +5% | 5,250,000 |
+| `scale_2000` | $2,000 | +10% | 22,000,000 |
+| `enterprise_10000` | $10,000 | +15% | 115,000,000 |
+| `custom` | $25–$100,000 | tier-matched | `$X × (1 + bonus) × 10,000` |
+
+- **Auto-reload:** When enabled with a saved default payment method, crossing below `auto_reload_threshold_tokens` (default **500,000** AIOrg Tokens) triggers an off-session Stripe Invoice (`auto_advance`, `charge_automatically`). Stripe webhooks (`checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `setup_intent.succeeded`) credit packs idempotently via `billing_ledger_entries.stripe_event_id`.
+- **Customer `Usage & Billing` UI (`services/ui`, `view = 'billing'`):** Wired in the left nav; shows **AIOrg Tokens** on balances, KPIs, and usage breakdowns (by source category, department swimlane, and node/agent). **USD appears only** on Stripe pack checkout cards and invoice history. All authenticated tenant users have read visibility; mutating billing settings, checkout, portal, and auto-reload require **Tenant Admin** (`is_admin = true`). The `dogfood` tenant is seeded with **5,000,000 AIOrg Tokens** (`$500` value).
+
+### Ception Labs backoffice (`services/backoffice`)
+
+Standalone React/Vite SPA for Ception Labs staff only — **`http://localhost:3002`** locally, **`https://backoffice.aiorg.ceptionlabs.ai`** in production — so customer bundles on `app.aiorg.ceptionlabs.ai` never ship backoffice routes, COGS tables, or margin controls. The console exposes platform P&L (prepaid cash, token liability, earned consumption, metered COGS, gross profit, **`Project=aiorg`** AWS Cost Explorer and **$50** monthly budget insight), materialized `provider_base_costs` view/edit/sync, global default and per-tenant `margin_pct`, manual token adjustments, tenant **flag for deletion / restore / purge** (§9.5 lifecycle), and an append-only **audit log** (mandatory `reason` on every mutation).
+
+### Customer metering (future)
+
+Define how customers can use AIOrg's metering capabilities for their own usage via segmented metering streams. Account-level product usage (catching silent churn and quiet expansion) belongs here rather than in standalone product-analytics connectors, rolling directly into `Account Updater`, `Account Manager Assistant`, and the `Account Health` and `Upcoming Renewals` reports.

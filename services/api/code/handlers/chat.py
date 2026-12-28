@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from aiorg import chat, db
 from aiorg import llm
 from aiorg.auth import AuthContext, app_env, get_auth_context
+from aiorg.metering import AllowanceExceededError, usage_meter
 
 router = APIRouter(tags=["chat"])
 
@@ -44,6 +45,8 @@ def _http_from_chat_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, AllowanceExceededError):
+        return HTTPException(status_code=402, detail=str(exc))
     if isinstance(exc, PermissionError):
         return HTTPException(status_code=403, detail=str(exc))
     raise exc
@@ -63,6 +66,7 @@ def _optional_deterministic_provider(
 def _ensure_thread_exists(auth: AuthContext, thread_id: UUID) -> None:
     with db.connect(tenant_id=auth.tenant_id) as conn:
         chat.get_thread(conn, auth=auth, thread_id=thread_id)
+        usage_meter.require_allowance(conn, tenant_id=auth.tenant_id)
 
 
 @router.get("/v1/chat/threads")
@@ -129,7 +133,7 @@ def post_thread_message_route(
 
     try:
         _ensure_thread_exists(auth, thread_id)
-    except (LookupError, ValueError, PermissionError) as exc:
+    except (LookupError, ValueError, PermissionError, AllowanceExceededError) as exc:
         raise _http_from_chat_error(exc) from exc
 
     if not body.stream:
@@ -144,7 +148,7 @@ def post_thread_message_route(
                 provider=provider,
                 simulate_saturation=body.simulate_saturation,
             )
-        except (LookupError, ValueError, PermissionError) as exc:
+        except (LookupError, ValueError, PermissionError, AllowanceExceededError) as exc:
             raise _http_from_chat_error(exc) from exc
 
     def event_generator():

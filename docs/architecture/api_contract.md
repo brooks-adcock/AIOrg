@@ -16,8 +16,9 @@ Authoritative HTTP REST contract for `services/api` (FastAPI on `:8888` locally;
   - `/healthz`, `/v1/health`
   - `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server`
   - `POST /v1/oauth/register`, `GET /v1/oauth/authorize` (redirect to UI consent), `POST /v1/oauth/token`
-  - `/v1/embed/sessions` and `/v1/embed/sessions/{session_id}/complete` (authenticated via `embed_key` + CORS `Origin` allowlist + per-IP token bucket)
+  - `/v1/embed/sessions` and `/v1/embed/sessions/{session_id}/complete` (authenticated via `embed_key` + CORS `Origin` allowlist + per-IP token bucket; tenant **`402 Payment Required`** when embed tenant allowance is exhausted)
   - `/v1/webhooks/tavus` (authenticated via HMAC-SHA256 `X-Tavus-Signature`)
+  - `POST /v1/webhooks/stripe` (authenticated via `Stripe-Signature` HMAC; idempotent ledger via `billing_ledger_entries.stripe_event_id`)
 - **Session-authenticated OAuth consent (browser UI):** `GET /v1/oauth/authorize-info`, `POST /v1/oauth/authorize` require the same session/dev headers or JWT as other `/v1/*` routes.
 - **MCP JSON-RPC:** `POST /mcp` requires `Bearer` (`aiorg_mcp_…` or `aiorg_pat_…`). `401` responses include `WWW-Authenticate: Bearer resource_metadata="{PUBLIC_API_BASE_URL}/.well-known/oauth-protected-resource"`; CORS exposes `WWW-Authenticate` and `Mcp-Session-Id` (`services/api/code/app.py`).
 
@@ -49,7 +50,7 @@ All `4xx`/`5xx` responses return FastAPI's standard JSON error payload:
 Common status codes:
 - `400 Bad Request` — Invalid payload, self-loop edge, cycle detected in `agent_dependencies`, violating context write rules (e.g. wiring an agent output to a `guidance` context), enabling a `python_connector` whose active version has no bound `connection_id`, or violating **`Agent Supervisor` platform guardrails** (`NodeValidationError` detail string): deleting the supervisor, minting/reverting its versions, wiring it as an upstream/downstream graph target, or targeting it via another agent's `target_agent_id`.
 - `401 Unauthorized` — Missing/invalid JWT or webhook signature.
-- `402 Payment Required` — Tenant usage allowance exceeded.
+- `402 Payment Required` — Tenant **AIOrg Token** allowance exhausted or billing gate tripped (`tenants.token_balance <= 0`, `tenants.status != 'active'`, or optional `monthly_token_budget` cap). Returned on `POST /v1/agents/{id}/run`, `POST /v1/chat/threads/{thread_id}/messages` (`stream=true` and `stream=false`), and `POST /v1/embed/sessions` (and before worker LLM invocation on depleted tenants).
 - `403 Forbidden` — Insufficient RBAC permission level (`minimum`/`view`/`edit`/`admin`) or disallowed embed `Origin`.
 - `404 Not Found` — Target resource does not exist in caller's tenant.
 - `409 Conflict` — Single-writer conflict on a `document` context, locked Salesforce commercial field edit, or deleting a `Connection Secret` currently bound to an agent.
@@ -72,7 +73,7 @@ Common status codes:
 | | `PATCH /v1/agents/{agent_id}` | `edit` (`admin` for `is_enabled`) | Update shared spine (`name`, `description`, `department`, `is_enabled`) |
 | | `DELETE /v1/agents/{agent_id}` | `admin` | Delete an agent node, detaching any upstream `target_agent_id` edges and cleaning up layout coordinates |
 | | `POST /v1/agents/{agent_id}/coedit` | `edit` | Generate a non-persisted draft (`prompt`, `model`, `allow_internet_access`, `config`) via template or chat instruction |
-| | `POST /v1/agents/{agent_id}/run` | `edit` | Enqueue an immediate manual run for an enabled `llm` agent or `Agent Supervisor` (`specialist.agent_supervisor`) (`202 Accepted`) |
+| | `POST /v1/agents/{agent_id}/run` | `edit` | Enqueue an immediate manual run for an enabled `llm` agent or `Agent Supervisor` (`specialist.agent_supervisor`) (`202 Accepted`; **`402`** when tenant token allowance is exhausted) |
 | | `POST /v1/agents/{agent_id}/stop` | `edit` | Cancel any `pending` or `running` runs on the agent (`200 OK`) |
 | | `GET /v1/agents/{agent_id}/versions` | `view` | List version history (`agent_versions`) for this agent |
 | | `POST /v1/agents/{agent_id}/versions` | `edit` | Mint and activate a new `agent_version` (cloning current inputs/outputs) |
@@ -113,7 +114,7 @@ Common status codes:
 | | `POST /v1/secrets` | `can_manage_secrets` | Create a write-only secret in `SecretVault` and register `connector_connections` |
 | | `PATCH /v1/secrets/{connection_id}` | `can_manage_secrets` | Rotate secret value in place and/or update `name`/`metadata` |
 | | `DELETE /v1/secrets/{connection_id}` | `can_manage_secrets` | Delete secret (`409 Conflict` if bound to any agent version) |
-| **Specialist Embeds** *(Provisional — High Probability of Revision)* | `POST /v1/embed/sessions` | Public (`embed_key`) | Start a live specialist session (e.g. Tavus Inbound SDR / In-App Support) |
+| **Specialist Embeds** *(Provisional — High Probability of Revision)* | `POST /v1/embed/sessions` | Public (`embed_key`) | Start a live specialist session (e.g. Tavus Inbound SDR / In-App Support); **`402`** when embed tenant allowance is exhausted |
 | | `POST /v1/embed/sessions/{session_id}/complete` | Public (`session_id`) | Poll/complete a session and commit its transcript to the output collection |
 | | `POST /v1/webhooks/tavus` | Public (HMAC) | Receive Tavus `application.transcription_ready` webhook |
 | **CRM & Reports** | `GET/POST /v1/crm/accounts`, `GET/PATCH /v1/crm/accounts/{context_id}` | CRM accounts `view` / `edit` | Typed projections; RBAC via Accounts collection swimlane |
@@ -134,9 +135,33 @@ Common status codes:
 | | `GET /mcp` | — | `405` (`Allow: POST, DELETE`) |
 | | `DELETE /mcp` | — | `204` (stateless; no session teardown) |
 | **In-app Chat** | `GET/POST /v1/chat/threads`, `GET/DELETE /v1/chat/threads/{thread_id}` | Session | Per-user threads |
-| | `POST /v1/chat/threads/{thread_id}/messages` | Session | SSE (`stream=true`) or JSON (`stream=false`) |
+| | `POST /v1/chat/threads/{thread_id}/messages` | Session | SSE (`stream=true`) or JSON (`stream=false`); **`402`** before streaming or persisting when allowance is exhausted |
 | | `POST /v1/chat/threads/{thread_id}/confirm-draft` | Session | SME `force` / `cancel` on assistant `ui_cards` |
-| **Usage & Billing** *(Unreviewed)* | `GET /v1/usage/summary` | Tenant Admin / `view` | *(Unreviewed)* Aggregate `usage_events` by provider, `meter_kind`, and `variant_key` |
+| **Usage & Billing** | `GET /v1/billing/overview` | Authenticated (read); billing mutations Tenant Admin | Token balance, packs, usage summary (`aiorg_tokens`), ledger, `is_admin` |
+| | `PATCH /v1/billing/settings` | Tenant Admin | Auto-reload threshold/pack, `billing_email`, enable/disable auto-reload |
+| | `POST /v1/billing/checkout-session` | Tenant Admin | Stripe Hosted Checkout for buy-ahead token pack (`starter_100`, `growth_500`, `scale_2000`, `enterprise_10000`, or `custom` USD) |
+| | `POST /v1/billing/setup-session` | Tenant Admin | Stripe Hosted Checkout `mode=setup` to save/replace card on file |
+| | `POST /v1/billing/portal-session` | Tenant Admin | Stripe Billing Portal session URL |
+| | `POST /v1/billing/auto-reload/trigger` | Tenant Admin | Manually trigger off-session auto-reload invoice (when configured) |
+| | `POST /v1/webhooks/stripe` | Public (`Stripe-Signature`) | Idempotent webhook handler for checkout, invoices, and setup intents |
+| **Ception Labs Backoffice** | `GET /v1/backoffice/me` | Backoffice staff | Verify staff identity |
+| | `GET /v1/backoffice/overview` | Backoffice staff | Platform P&L, usage rollups, per-tenant summary |
+| | `GET /v1/backoffice/aws-billing` | Backoffice staff | `Project=aiorg` AWS Cost Explorer + budget insight |
+| | `GET /v1/backoffice/rates` | Backoffice staff | List materialized `provider_base_costs` |
+| | `PATCH /v1/backoffice/rates/{meter_key}` | Backoffice staff | Edit a unit rate (`reason` required) |
+| | `POST /v1/backoffice/rates/sync` | Backoffice staff | On-demand provider rate sync |
+| | `GET /v1/backoffice/margins` | Backoffice staff | Global default + per-tenant margin snapshot |
+| | `PATCH /v1/backoffice/margins/global` | Backoffice staff | Update `platform_billing_settings.default_margin_pct` (`reason` required) |
+| | `PUT /v1/backoffice/tenants/{tenant_id}/margin` | Backoffice staff | Set/clear `tenants.margin_pct` override (`reason` required) |
+| | `GET /v1/backoffice/tenants` | Backoffice staff | Cross-tenant list |
+| | `GET /v1/backoffice/tenants/{tenant_id}` | Backoffice staff | Tenant drill-down (economics, balance, status) |
+| | `POST /v1/backoffice/tenants/{tenant_id}/adjust-tokens` | Backoffice staff | Manual grant/debit AIOrg Tokens (`reason` required) |
+| | `POST /v1/backoffice/tenants/{tenant_id}/flag-deletion` | Backoffice staff | §9.5 flag for deletion (`reason` required) |
+| | `POST /v1/backoffice/tenants/{tenant_id}/restore` | Backoffice staff | Restore flagged tenant (`reason` required) |
+| | `POST /v1/backoffice/tenants/{tenant_id}/purge` | Backoffice staff | Immediate/scheduled idempotent purge (`reason` required) |
+| | `GET /v1/backoffice/audit-log` | Backoffice staff | Append-only `backoffice_audit_log` entries |
+
+Staff routes use `require_backoffice_staff` ([`auth.md`](./auth.md) §5); they are disjoint from customer `/v1/*` session and bearer auth.
 
 ---
 
@@ -416,7 +441,7 @@ Returns `400 Bad Request` (`NodeValidationError`) when the caller sets `is_enabl
 **Response `200 OK`:** Returns updated `GET /v1/agents/{agent_id}` payload.
 
 #### `POST /v1/agents/{agent_id}/run`
-Enqueues or refreshes an immediate `pending` `agent_run` on the agent's active `agent_version` with `trigger_reason = 'manual'` and `has_direct_change = true`. Supported when the agent is **enabled** and either `executor_kind = 'llm'` **or** the platform **`Agent Supervisor`** (`slug = agent-supervisor` / `handler_ref = specialist.agent_supervisor`). Requires `effective_permission >= edit`. Returns `400` when the agent is disabled, has no `active_version_id`, or is neither an `llm` executor nor the supervisor.
+Enqueues or refreshes an immediate `pending` `agent_run` on the agent's active `agent_version` with `trigger_reason = 'manual'` and `has_direct_change = true`. Supported when the agent is **enabled** and either `executor_kind = 'llm'` **or** the platform **`Agent Supervisor`** (`slug = agent-supervisor` / `handler_ref = specialist.agent_supervisor`). Requires `effective_permission >= edit`. Returns **`402 Payment Required`** when `UsageMeter.check_allowance` fails for the tenant. Returns `400` when the agent is disabled, has no `active_version_id`, or is neither an `llm` executor nor the supervisor.
 
 On succeeded supervisor runs, `GET /v1/agents/{supervisor_id}` → `status.recent_runs[].status_message` falls back to the run's stored audit summary (`agent_runs.error_message` on success — the omniscient JSON `summary`) when `change_summary` is empty, so the drawer **Status** tab shows the latest audit outcome instead of `Completed (no output changes)`. `_run_error_message` still returns `null` for `succeeded` runs.
 
@@ -1339,6 +1364,8 @@ Session-authenticated; threads are private per `auth.actor_id` within the tenant
 
 #### `POST /v1/chat/threads/{thread_id}/messages`
 
+Checks tenant **AIOrg Token** allowance immediately after the thread is resolved for the caller (preserving **`404`** on unknown or other-user threads) and before `StreamingResponse` or inserting into `chat_messages`. Returns **`402 Payment Required`** when allowance is exhausted for both `stream=true` and `stream=false`.
+
 Body:
 ```json
 {
@@ -1379,4 +1406,47 @@ Body `{ message_id, card_id, decision: "force" | "cancel" }`. **`200`** applies 
 ### 3.10 CRM opportunity detail (`GET /v1/crm/opportunities/{context_id}`)
 
 **`GET /v1/crm/opportunities/{context_id}`** — requires CRM opportunities collection `view`. **`200`** opportunity detail projection from `crm.get_opportunity_detail`. **`403`** insufficient RBAC; **`404`** not found.
+
+---
+
+### 3.11 Customer Usage & Billing (`/v1/billing/*`, `/v1/webhooks/stripe`)
+
+Session-authenticated tenant routes (same `get_auth_context` as other `/v1/*` except webhook). Balances and usage are denominated in **AIOrg Tokens** (`10,000 AIOrg Tokens = $1.00`); Stripe pack checkout and invoice records include USD cash amounts.
+
+| Route | Auth | Notes |
+|---|---|---|
+| `GET /v1/billing/overview` | Any authenticated user in tenant | `billing` (`token_balance`, `monthly_token_budget`, saved `payment_method`, `auto_reload`), catalog `packs` (`tokens_granted`, `paid_usd`), `usage_summary` (burn in `aiorg_tokens` by source, department, node, daily), `ledger`, `is_admin` |
+| `PATCH /v1/billing/settings` | Tenant Admin | `auto_reload_enabled`, `auto_reload_threshold_tokens`, `auto_reload_pack_id`, `billing_email` |
+| `POST /v1/billing/checkout-session` | Tenant Admin | Body `{ "pack_id": "growth_500" }` or `{ "pack_id": "custom", "amount_usd": number }` ($25–$100,000) → `{ "url": "<stripe_checkout_url>" }` |
+| `POST /v1/billing/setup-session` | Tenant Admin | Save/replace default payment method via Hosted Checkout `setup` |
+| `POST /v1/billing/portal-session` | Tenant Admin | Stripe Customer Portal URL |
+| `POST /v1/billing/auto-reload/trigger` | Tenant Admin | Off-session invoice when auto-reload is enabled and a card is on file |
+| `POST /v1/webhooks/stripe` | `Stripe-Signature` | Processes `checkout.session.completed`, `invoice.paid`, `invoice.payment_failed`, `setup_intent.succeeded`; credits `billing_ledger_entries` idempotently |
+
+Mutating billing routes return **`403`** for non–tenant-admin callers. Pack IDs: `starter_100` ($100 / 1M tokens), `growth_500` ($500 / 5.25M, +5%), `scale_2000` ($2,000 / 22M, +10%), `enterprise_10000` ($10,000 / 115M, +15%), `custom` (tier-matched bonus).
+
+---
+
+### 3.12 Ception Labs Backoffice (`/v1/backoffice/*`)
+
+Isolated staff control plane ([`auth.md`](./auth.md) §5). Cross-tenant reads and writes execute through dedicated `SECURITY DEFINER` Postgres functions. Every mutating route requires a non-empty JSON **`reason`** string, appends to `backoffice_audit_log` (before/after JSON), and emits a structured event to **`aiorg-prod-security-audit`**.
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/backoffice/me` | Staff identity (`email`, `display_name`, `role`) |
+| `GET /v1/backoffice/overview?days=` | Platform KPIs: prepaid cash, token liability, earned consumption, COGS by resource, gross profit/margin %, per-tenant rollup |
+| `GET /v1/backoffice/aws-billing?days=` | Top-down `Project=aiorg` AWS Cost Explorer spend and `$50` monthly budget summary |
+| `GET /v1/backoffice/rates` | Materialized `provider_base_costs` rows |
+| `PATCH /v1/backoffice/rates/{meter_key}` | Update `raw_unit_cost_usd` (`reason` required) |
+| `POST /v1/backoffice/rates/sync` | On-demand catalog sync into `provider_base_costs` |
+| `GET /v1/backoffice/margins` | `platform_billing_settings.default_margin_pct` and per-tenant overrides |
+| `PATCH /v1/backoffice/margins/global` | Set global default margin % (`reason` required; default **30%**) |
+| `PUT /v1/backoffice/tenants/{tenant_id}/margin` | Set or clear `tenants.margin_pct` (`reason` required) |
+| `GET /v1/backoffice/tenants` | Cross-tenant index |
+| `GET /v1/backoffice/tenants/{tenant_id}` | Drill-down: balance, margin, Stripe metadata, lifecycle status, usage economics |
+| `POST /v1/backoffice/tenants/{tenant_id}/adjust-tokens` | Manual grant/debit (`delta_tokens`, `reason`) |
+| `POST /v1/backoffice/tenants/{tenant_id}/flag-deletion` | `status = flagged_for_deletion`, schedule purge (default +30 days), block traffic (`reason`) |
+| `POST /v1/backoffice/tenants/{tenant_id}/restore` | Restore flagged tenant (`reason`) |
+| `POST /v1/backoffice/tenants/{tenant_id}/purge` | Idempotent immediate purge (`reason`) |
+| `GET /v1/backoffice/audit-log?limit=` | Append-only staff audit log |
 

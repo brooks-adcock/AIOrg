@@ -15,7 +15,7 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 | **Executors & templates** | Unified `agents` / `agent_versions` (`executor_kind`: `llm`, `python_connector`, or `specialist`), `allow_internet_access` on `llm`, plus extended global `node_templates` (agent + context catalogs, Pull/Push connector templates, recommended Context paths) and global chat co-editing | Standard `llm` agents cover distillation, web-enabled research (`allow_internet_access`), and tool handoffs via materialized best-practice templates; `specialist` is reserved for live Tavus Conversation embeds (`Inbound SDR`, `In-App AI Support`) and `Agent Supervisor`; the Node Creation Wizard filters `node_templates` by `target_type`, kind, provider, and `direction`; accepting a co-edited draft creates a new `agent_version`. |
 | **Node flags & RBAC** | `node_flags` (AI/human red flags with address lifecycle) + 4-level group RBAC (`minimum` \| `view` \| `edit` \| `admin`) on department swimlanes or individual nodes (more specific wins) | `Agent Supervisor` and humans attach actionable concerns directly to nodes; swimlane defaults avoid per-node ACL drudgery while node overrides handle sensitive contexts or connectors. |
 | **Specialist agent surfaces & sessions** | `agent_surfaces` (public embed keys) + `agent_sessions` (live external correlation) | Interactive specialist agents expose embeds/webhooks without putting Tavus/provider keys in the browser; sessions pin `agent_version_id`, `variant_key`, and upstream `source_version_ids` for provenance. |
-| **Usage metering** | Append-only `usage_events` ledger shared by LLM runs and specialist sessions | Tenant billing needs one place for `llm_*_tokens`, `video_seconds`, etc.; enforcement (`UsageMeter.check_allowance`) can stub while recording stays real. |
+| **Usage metering & billing** | Holistic **AIOrg Token** currency (`10,000 AIOrg Tokens = $1.00`) on `tenants.token_balance`; materialized `provider_base_costs`; append-only `usage_events` + RLS `billing_ledger_entries`; cost+ margin via `coalesce(tenants.margin_pct, platform_billing_settings.default_margin_pct, 30.00)` | One ledger covers LLM, chat, MCP, Tavus, document commits, embeddings, and Lambda compute; `UsageMeter.check_allowance` gates on `status = 'active'`, `token_balance > 0`, and `monthly_token_budget` (`402`); Stripe credits via webhook-idempotent ledger rows. |
 | **Canvas layout** | Separate `graph_node_positions` table | Moving boxes on the canvas persists layout without creating new `agent_versions` or triggering runs. |
 | **Versioning & lineage** | Append-only `context_versions` + normalized `version_sources` (no branching) | Full time-travel, diffs, blame, and replay in simple relational tables without reinventing Git branching/merging. |
 | **Blob storage** | Immutable `zstd`-compressed full snapshots in S3 keyed by `sha256` | O(1) reads, tiny cost for right-sized whole docs, keeps Postgres lean; `storage_mode` allows transparent background delta compaction later if needed. |
@@ -32,7 +32,11 @@ Designed to stay modular (no monolithic server requirement) while keeping Postgr
 ## 2. Entity Relationship Overview
 
 ```
-tenants (mcp_policy, api_policy)
+tenants (mcp_policy, api_policy, token_balance, margin_pct, Stripe metadata, auto_reload, status lifecycle)
+ ├── platform_billing_settings (singleton default_margin_pct)
+ ├── provider_base_costs (meter_key → raw_unit_cost_usd)
+ ├── billing_ledger_entries (token credits/debits, Stripe idempotency keys)
+ ├── backoffice_staff | backoffice_audit_log (staff-only; no app_user table grants)
  ├── mcp_oauth_clients (global, no RLS) ──► referenced by mcp_oauth_codes / grants
  ├── mcp_oauth_codes (PKCE authorization codes, tenant RLS)
  ├── mcp_oauth_grants (access + refresh token hashes, tenant RLS)
@@ -57,7 +61,7 @@ tenants (mcp_policy, api_policy)
  ├── node_templates (target_type agent|context, executor_kind|null, context_node_kind|null, direction pull|push, handler_ref, defaults + recommended_input_paths/output_paths)
  ├── node_flags (agent_id OR context_id, concern, author_type, author_id, addressed, addressed_by, addressed_at)
  ├── rbac_groups ──► rbac_swimlane_permissions (department, permission_level) & rbac_node_permissions (agent_id OR context_id, permission_level)
- ├── usage_events (source_type: agent_run | agent_session | embedding | mcp_tool | chat_turn)
+ ├── usage_events (source_type: agent_run | agent_session | embedding | mcp_tool | chat_turn | document_commit | compute; raw_cost_usd, aiorg_tokens, margin_pct)
  ├── connector_connections (secret_ref ──► AWS Secrets Manager / platform env)
  │    ├── connector_cursors (polling checkpoints)
  │    └── external_object_links (context_id ◄──► external_system/external_id, last_synced_version_id)
@@ -865,6 +869,88 @@ Cross-tenant lookups run on a connection **without** `app.current_tenant_id` set
 
 All resolver functions `SET search_path = public`.
 
+### 3.2 Additive migration: `services/db/migrations/011_usage_and_billing.sql`
+
+Shipped in change `26_12_25_billing`. Extends `tenants` and `usage_events`, adds platform billing catalog tables, tenant-visible ledger, backoffice staff/audit tables, widens `agent_runs.status`, updates `claim_ready_agent_runs`, and installs billing + backoffice `SECURITY DEFINER` helpers (granted `EXECUTE` to `app_user` where noted).
+
+#### `tenants` — AIOrg Token balance, margin, Stripe, auto-reload, §9.5 lifecycle
+
+| Column | Type | Default / notes |
+|---|---|---|
+| `token_balance` | `numeric(18, 2)` | `NOT NULL DEFAULT 0` — sole prepaid balance in **AIOrg Tokens** |
+| `margin_pct` | `numeric(5, 2)` | `NULL` — per-tenant cost+ margin override; `CHECK` ∈ `[0, 100)` when set |
+| `stripe_customer_id` | `text` | unique partial index when not null |
+| `stripe_default_payment_method_id`, `payment_method_brand`, `payment_method_last4`, `payment_method_exp_month`, `payment_method_exp_year` | card metadata for UI / off-session auto-reload |
+| `auto_reload_enabled` | `boolean` | `NOT NULL DEFAULT false` |
+| `auto_reload_threshold_tokens` | `numeric(18, 2)` | `NOT NULL DEFAULT 500000.00`, `>= 0` |
+| `auto_reload_pack_id` | `text` | `NOT NULL DEFAULT 'growth_500'` |
+| `billing_email` | `text` | optional receipt email |
+| `status` | `text` | `NOT NULL DEFAULT 'active'` — `active \| flagged_for_deletion \| purged` |
+| `flagged_for_deletion_at`, `purge_scheduled_at`, `purged_at` | `timestamptz` | §9.5 tenant offboarding (`docs/devops_plan.md`) |
+
+Effective sell margin: `coalesce(tenants.margin_pct, platform_billing_settings.default_margin_pct, 30.00)`.
+
+#### `platform_billing_settings` (singleton, **no RLS**)
+
+Single row (`id boolean PRIMARY KEY DEFAULT true CHECK (id)`): `default_margin_pct numeric(5, 2) NOT NULL DEFAULT 30.00`, `updated_at`, `updated_by`. `GRANT SELECT` to `app_user`.
+
+#### `provider_base_costs` (global catalog, **no RLS**)
+
+Materialized vendor unit rates keyed by `meter_key` (e.g. `anthropic:claude-sonnet-4-6:input`, `tavus:video_seconds`, `aws:lambda_gb_seconds`, `aws:document_commit`). Columns: `provider`, `meter_kind`, `unit`, `display_unit`, `display_multiplier`, `raw_unit_cost_usd`, `source`, `last_synced_at`, `updated_at`. Seeded at migration; synced/edited via backoffice. `GRANT SELECT` to `app_user`.
+
+#### `usage_events` extensions
+
+- `source_type` check widened to include `'document_commit'` and `'compute'` (alongside `'agent_run'`, `'agent_session'`, `'embedding'`, `'mcp_tool'`, `'chat_turn'`).
+- `raw_cost_usd numeric(12, 6) NOT NULL DEFAULT 0` — vendor COGS for the row.
+- `aiorg_tokens numeric(18, 2) NOT NULL DEFAULT 0` — customer burn at `10,000` tokens per billed USD.
+- `margin_pct numeric(5, 2) NOT NULL DEFAULT 30.00` — margin snapshot used when the row was recorded.
+
+#### `billing_ledger_entries` (tenant RLS)
+
+Append-only tenant ledger for credits and debits: `entry_type` ∈ `seed_grant`, `checkout_purchase`, `auto_reload`, `manual_adjustment`, `usage_debit`, `refund`; `amount_tokens`, `balance_after_tokens`, `paid_amount_usd`, `bonus_pct`, optional `pack_id`, optional `usage_event_id`, `description`, `actor_id`, `metadata`.
+
+Stripe idempotency (multi-key deduplication):
+
+| Key column | Index |
+|---|---|
+| `stripe_event_id` | `UNIQUE` |
+| `stripe_invoice_id` | unique partial where not null |
+| `stripe_checkout_session_id` | unique partial where not null |
+
+Also optional `stripe_payment_intent_id`, `invoice_pdf_url`, `hosted_invoice_url`. Policy `tenant_isolation_policy` on `tenant_id`.
+
+#### `backoffice_staff` / `backoffice_audit_log` (staff-only)
+
+- **`backoffice_staff`:** `email` PK, `display_name`, `role` (default `founder`), `is_active`, `created_at`. No `GRANT` to `app_user` — verified via `backoffice_verify_staff`.
+- **`backoffice_audit_log`:** append-only `id`, `actor_id`, `action`, `target_tenant_id`, `resource_id`, **`reason` (required)**, `before_state`, `after_state`, `ip_address`, `request_id`, `created_at`. No direct `app_user` table access; written via `backoffice_insert_audit_log`.
+
+#### `agent_runs.status`
+
+Check constraint adds `'cancelled'` (e.g. tenant flag-for-deletion cancels `pending`/`running` runs).
+
+#### `claim_ready_agent_runs(p_limit, p_worker_id)`
+
+`SECURITY DEFINER` claim path joins `tenants t` and requires **`t.status = 'active'`** in addition to existing pending/debounce/upstream/concurrency rules.
+
+#### `SECURITY DEFINER` billing & backoffice functions (granted `EXECUTE` to `app_user`)
+
+| Function | Purpose |
+|---|---|
+| `get_tenant_billing_state(uuid)` | Billing snapshot + effective margin under tenant context |
+| `apply_tenant_token_delta(uuid, numeric)` | Atomic `token_balance` update |
+| `update_tenant_billing_settings(...)` | Customer PATCH targets (auto-reload, budget, billing email) |
+| `update_tenant_stripe_metadata(...)` | Stripe customer / payment-method metadata |
+| `resolve_tenant_by_stripe_customer(text)` | Webhook tenant lookup (no tenant context) |
+| `backoffice_verify_staff(text)` | Staff allowlist gate |
+| `backoffice_list_tenants()`, `backoffice_get_tenant_detail(uuid)`, `backoffice_platform_overview(integer)` | Cross-tenant P&L and rollups |
+| `backoffice_update_provider_base_cost(...)`, `backoffice_upsert_provider_base_cost(...)` | Rate edit / sync |
+| `backoffice_update_default_margin(...)`, `backoffice_update_tenant_margin(...)` | Global and per-tenant margin |
+| `backoffice_adjust_tenant_tokens(...)` | Manual token grant/debit + ledger row |
+| `backoffice_flag_tenant_for_deletion(uuid, integer)`, `backoffice_restore_tenant(uuid)`, `backoffice_list_tenant_purge_artifacts(uuid)`, `backoffice_mark_tenant_purged(uuid)` | §9.5 lifecycle (Postgres tombstone after app-layer S3/vault cleanup) |
+| `backoffice_insert_audit_log(...)`, `backoffice_list_audit_log(...)` | Mandatory-reason staff audit trail |
+
+All functions `SET search_path = public`.
+
 ---
 
 ## 4. Row-Level Security (RLS)
@@ -875,7 +961,7 @@ Every tenant-scoped table enforces database-level isolation. Wrap `current_setti
 -- Applied to every tenant-owned table:
 -- blobs, contexts, connector_connections, agents, agent_versions,
 -- agent_version_sources, agent_version_outputs, agent_dependencies,
--- agent_runs, agent_surfaces, agent_sessions, usage_events,
+-- agent_runs, agent_surfaces, agent_sessions, usage_events, billing_ledger_entries,
 -- node_flags, rbac_groups, rbac_group_members, rbac_swimlane_permissions, rbac_node_permissions,
 -- context_versions, version_sources, context_chunks, version_citations,
 -- graph_node_positions, graph_edge_routes, connector_cursors, external_object_links,
@@ -972,6 +1058,7 @@ with ready as (
   from agent_runs r
   join tenants t on t.id = r.tenant_id
   where r.status = 'pending'
+    and t.status = 'active'
     and r.run_after <= now()
     and not exists (
       select 1
@@ -1087,7 +1174,7 @@ limit 20;
 
 - **Key structure:** `<tenant_id>/blobs/<sha256>.zst`
 - **Write order:** Upload blob to S3 first (idempotent `PutObject` on content hash) -> insert `blobs` + `context_versions` + wave update in one Postgres transaction. An orphaned S3 object from a crashed write is harmless and safe to garbage-collect if unreferenced.
-- **Deletion / retention:** `context_versions` are append-only; archiving a context sets `contexts.is_archived = true` while preserving historical provenance. Tenant offboarding deletes the Postgres `tenants` row (cascading all rows) and deletes S3 prefix `<tenant_id>/`.
+- **Deletion / retention:** `context_versions` are append-only; archiving a context sets `contexts.is_archived = true` while preserving historical provenance. Tenant offboarding (§9.5) flags `tenants.status = 'flagged_for_deletion'`, blocks new work, cancels in-flight runs, then purges S3 prefix `<tenant_id>/`, connector vault secrets, and tenant rows via `backoffice_mark_tenant_purged` (idempotent `purged` tombstone retaining `stripe_customer_id` for audit).
 
 ---
 

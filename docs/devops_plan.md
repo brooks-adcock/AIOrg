@@ -96,6 +96,7 @@ No idle ECS/EC2 workers. Compute is $0 when no requests and no queue messages.
 | `www.ceptionlabs.ai` | 301 to apex | Same distribution, edge function |
 | `aiorg.ceptionlabs.ai` | AIOrg product marketing site (`services/website`) | New CloudFront + private S3 |
 | `app.aiorg.ceptionlabs.ai` | Graph editor (`services/ui`) | New CloudFront + private S3 |
+| `backoffice.aiorg.ceptionlabs.ai` | Ception Labs control plane (`services/backoffice`) | New CloudFront + private S3 (prod); local dev `:3002` |
 | `api.aiorg.ceptionlabs.ai` | Control plane (`services/api`) | API Gateway custom domain |
 
 DNS: Route 53 Alias `A`/`AAAA` in zone `Z0411450L3O9VYZQHN6J`. ACM certificates in `us-east-1` (required for CloudFront; same region as the API). One AIOrg cert can cover `aiorg.ceptionlabs.ai`, `app.aiorg.ceptionlabs.ai`, and `api.aiorg.ceptionlabs.ai`. Do not add those names to the existing `ceptionlabs.ai` apex cert.
@@ -196,7 +197,7 @@ AIOrg adds its own buckets, distributions, cert, Lambdas, Aurora, SQS, and roles
 
 ## 3. What exists today vs this topology
 
-Local Compose already splits website `:3001`, UI `:3000`, API `:8888`, worker, Postgres, MinIO.
+Local Compose already splits website `:3001`, customer UI `:3000`, Ception Labs backoffice `:3002` (`services/backoffice`, `BACKOFFICE_PORT=3002`), API `:8888`, worker, Postgres, MinIO. `devops/local/.env` carries Stripe Dashlane refs (`STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`) and `BACKOFFICE_STAFF_ALLOWLIST`; edge **`BACKOFFICE_ALLOWED_CIDRS`** allowlisting remains a future todo.
 
 CDK today: blob bucket, one UI bucket + CloudFront (no custom domain, 403/404→`index.html`), isolated VPC, Aurora + Data API, SQS + DLQ. Missing: website distribution, custom domains, API/Worker/dispatcher Lambdas, API Gateway, EventBridge, Bedrock IAM, Data API client, Mangum, Auth0, nodelet fan-out.
 
@@ -265,7 +266,8 @@ One-time setup is still human: IAM bootstrap, CDK bootstrap, CloudTrail verify/e
 | `services/api` | `pytest` under `services/api/code/tests/` (graph, CRM, LLM runtime, secrets, seed, usage meter, and related). Tests expect local Postgres and `AUTH_MODE=dev_bypass`. |
 | `services/worker` | Thin poll loop over shared `aiorg` code. No separate worker test suite. |
 | `devops/prod/cdk` | `cdk synth` / `cdk diff`. `deploy.sh` currently only `cdk deploy`. |
-| Schema | Numbered SQL in `services/db/migrations/` (`001`–`009`). Local Compose applies them at initdb. Prod has no migrate path yet. |
+| Schema | Numbered SQL in `services/db/migrations/` (`001`–`011`, including `011_usage_and_billing.sql`). Local Compose applies them at initdb. Prod has no migrate path yet. |
+| `services/backoffice` | `npm ci`, `npm run lint`, `npm run build` (same Tailwind/shadcn bar as `services/ui`). Playwright when wired. |
 
 ### 7.2 Pull requests (never deploy)
 
@@ -492,8 +494,8 @@ OK actions notify recovery on the same topic. Missing data on idle Lambda/SQS is
 ### 8.3 Langfuse and tenant cost attribution
 
 - Langfuse is the trace sink (`agent_runs.langfuse_trace_id`) and System Prompt store. Tag traces with `tenant_id`, `agent_id`, `agent_version_id`, `agent_run_id`.
-- Postgres `usage_events` remains the billing ledger. Langfuse is not the invoice source.
-- `UsageMeter.check_allowance` is stubbed `True` today. Prod must enforce `tenants.monthly_token_budget` and `tenants.max_concurrent_runs` before Bedrock invoke.
+- Postgres `usage_events` + `billing_ledger_entries` + `tenants.token_balance` are the billing source of truth. Langfuse is not the invoice source.
+- Shipped (`26_12_25_billing`): `UsageMeter.check_allowance` enforces `tenants.status = 'active'`, `token_balance > 0`, and `monthly_token_budget` when set (`402 Payment Required`); workers skip non-`active` tenants in `claim_ready_agent_runs`. Prod must still respect `tenants.max_concurrent_runs` before Bedrock invoke.
 - CloudWatch dashboard `aiorg-prod`: API 5xx/latency, Lambda errors, queue depth/DLQ, Aurora ACU, Bedrock tokens if available, estimated charges.
 
 Langfuse Cloud is an approved subprocessor and the default host. Traces emit when keys exist. Day-one prod should have keys; missing keys must not crash a run.
@@ -504,8 +506,9 @@ Account `371544405947` is shared with Ception Labs. Filter budgets and anomaly d
 
 - AWS Budget `aiorg-prod-monthly`: $50/month for `Project=aiorg`. Alerts at 50%, 80%, 100%, and forecasted 100%.
 - AWS Cost Anomaly Detection monitor on `Project=aiorg`.
+- **Backoffice top-down insight (shipped `26_12_25_billing`):** `GET /v1/backoffice/overview` and `GET /v1/backoffice/aws-billing` call AWS Cost Explorer (and Budgets where configured) with filter **`Project=aiorg`**, surfacing service breakdown and the `$50` monthly budget bar alongside bottom-up metered COGS from `usage_events` / `provider_base_costs` in the Ception Labs `services/backoffice` SPA (`:3002` / `backoffice.aiorg.ceptionlabs.ai`). Requires IAM Cost Explorer read on the API Lambda role in prod; locally optional when AWS credentials are absent.
 - Hard runtime caps: Worker reserved concurrency, `max_concurrent_runs` (default 5), debounce, `skipped_noop`, Aurora `MaxCapacity=2`, no NAT Gateway.
-- Bedrock is the main variable cost. A tenant that hits `monthly_token_budget` stops new LLM runs; in-flight runs finish.
+- Bedrock is the main variable cost. A tenant that hits `monthly_token_budget` or exhausts `token_balance` stops new metered work (`402`); in-flight runs finish unless cancelled by tenant lifecycle.
 
 ### 8.5 Alert routing
 
@@ -562,36 +565,31 @@ Settled restore drill (section 13): quarterly, and after any restore-path change
 
 ### 9.5 Tenant deletion and purge
 
-Tenant offboarding is a first-class product operation, not a manual runbook. It is exposed only on a private/internal admin API. Tenant user JWTs, embed keys, and public webhook callers cannot flag, restore, or purge a tenant.
+Tenant offboarding is a first-class product operation, not a manual runbook. **Shipped (`26_12_25_billing`)** on the Ception Labs backoffice boundary: staff-only **`POST /v1/backoffice/tenants/{tenant_id}/flag-deletion`**, **`POST .../restore`**, and **`POST .../purge`** (each requires a mandatory `reason`, `backoffice_audit_log` row, and `aiorg-prod-security-audit` event). Customer tenant JWTs, embed keys, PATs/MCP tokens, and Stripe callers cannot invoke these routes (`require_backoffice_staff`, `aud: aiorg-backoffice`).
 
-Current schema has no deletion fields. `tenants` needs an expand migration for status and `purge_scheduled_at`. Architecture today only says delete the `tenants` row and S3 prefix `<tenant_id>/`.
+Schema migration `011_usage_and_billing.sql` adds `tenants.status` (`active` | `flagged_for_deletion` | `purged`), `flagged_for_deletion_at`, `purge_scheduled_at`, and `purged_at`, plus `SECURITY DEFINER` helpers `backoffice_flag_tenant_for_deletion`, `backoffice_restore_tenant`, `backoffice_list_tenant_purge_artifacts`, and `backoffice_mark_tenant_purged`.
 
 **Flag for deletion**
 
-Private API marks the tenant `flagged_for_deletion` and sets `purge_scheduled_at` (default `now() + 30 days`). Immediately:
+Backoffice flag sets `status = flagged_for_deletion` and `purge_scheduled_at` (default `now() + 30 days`). Immediately via DB + allowance gate:
 
-- Block new runs and tenant API traffic, including embed sessions.
-- Cancel pending and running `agent_runs`.
-- Leave data in place so an operator can restore the tenant before purge.
+- Block new metered work and tenant API traffic (`UsageMeter` rejects non-`active`); `claim_ready_agent_runs` requires `tenants.status = 'active'`.
+- Cancel `pending` and `running` `agent_runs` (`status = cancelled`).
+- Leave tenant data in place for restore before purge.
 
-Restore clears the flag and `purge_scheduled_at` and re-enables traffic. Restore is allowed only while the tenant is still flagged and purge has not started.
+**Restore**
 
-**Execute delete**
+Backoffice restore clears flag timestamps and sets `status = active` only while still `flagged_for_deletion` (not after purge starts).
 
-Same purge path in both modes:
+**Execute purge**
 
-- **Scheduled:** EventBridge / Worker sweep purges any tenant where `status = flagged_for_deletion` and `now() >= purge_scheduled_at`.
-- **Immediate override:** private API with `now=true` (or equivalent explicit override) runs that purge without waiting for the schedule.
+Same idempotent path for scheduled EventBridge sweep (still planned for prod) and immediate backoffice purge:
 
-**Purge execution**
-
-Idempotent. Safe to retry. Order:
-
-1. Delete every S3 object under `<tenant_id>/`.
-2. Delete external subprocessor traces where the vendor API allows it (Langfuse traces for that tenant; Tavus session artifacts; Auth0 Organization). Record any vendor that cannot be deleted.
-3. Revoke connector secrets under `aiorg/prod/<tenant_id>/...`.
-4. Delete the Postgres `tenants` row and cascade tenant-owned rows.
-5. Write a durable, PII-free audit event to the 365-day security audit log: `tenant_id`, actor, mode (`scheduled` or `immediate_override`), timestamp, completion status. No names, emails, prompts, or secret values.
+1. **`backoffice_list_tenant_purge_artifacts`** — enumerate blob `storage_uri`s and `secret_ref`s (`connector_connections`, `secret_vault_entries`).
+2. Application layer deletes S3/MinIO objects under `<tenant_id>/` and removes vault secrets (local) / Secrets Manager prefixes (prod).
+3. Best-effort delete external subprocessor traces where APIs allow (Langfuse, Tavus, Auth0 Organization); record vendors that cannot be deleted.
+4. **`backoffice_mark_tenant_purged`** — delete tenant-owned Postgres rows, then tombstone the `tenants` row (`status = purged`, `purged_at`, zeroed balance, cleared payment metadata; **`stripe_customer_id` retained** for audit).
+5. PII-free completion event in `backoffice_audit_log` and the 365-day security audit log.
 
 Deleted tenant rows remain in Aurora PITR until the 7-day backup window expires.
 
@@ -658,7 +656,7 @@ Public routes today: `/healthz`, `/v1/health`, `/v1/embed/sessions`, `/v1/embed/
 - Prod LLM path is Bedrock Converse. AWS does not use Bedrock inputs/outputs to train foundation models. Confirm the account Bedrock data-retention setting at provision time.
 - Approved subprocessors: Langfuse Cloud, Tavus, and Auth0. Tenant prompts and context leave AWS when those products are called. Document that in the vendor list.
 - Gemini stays off in prod until Bedrock IDs exist; local `direct` Gemini is not a prod processor.
-- Implement the section 9.5 private flag/restore/purge API, schema fields, EventBridge sweep, and 365-day PII-free audit event.
+- Wire prod **EventBridge scheduled purge sweep** (schema + backoffice immediate purge shipped; account-wide scheduler enqueue still open).
 - Individual user/contact deletion and export is a first-class API, designed later (section 9.6).
 - Default retention: keep tenant data until an operator flags the tenant for deletion. Purge then runs at `purge_scheduled_at` (default +30 days) or immediately with override.
 - GDPR/ISO 27701 day-0 notes (pinned Langfuse US host, trace retention, 7-day Aurora PITR expiry) are in section 13.
@@ -735,7 +733,6 @@ All architectural and policy decisions in this plan are settled. This branch doe
 - App DB path is TCP; this topology requires Data API.
 - Current UI CloudFront maps 403/404 to `index.html`; this topology uses extensionless SPA rewrite and real asset 404s.
 - HTTP routes are already `/v1/...`, but `/embed` is unversioned, there is no CI guard for additive-only `/v1` or required `/v2` on breaks, and there is no SQS envelope/`schema_version` yet.
-- `docs/architecture/data_architecture.md` still describes tenant offboarding as a one-shot delete of the `tenants` row and S3 prefix. This plan replaces that with the section 9.5 flag/restore/purge API.
 - `docs/architecture/` has no ISMS scope, asset inventory, risk register, vendor DPA records, application security audit log, Dependabot, PITR restore-drill procedure, individual DSAR API, or ISO 42001 / GDPR notes. Section 13 is the plan for those day-0 certification notes. Architecture docs are not edited on this branch.
 - Prod `.env` leaves `LANGFUSE_HOST` empty. This plan pins it to `https://us.cloud.langfuse.com`.
 
