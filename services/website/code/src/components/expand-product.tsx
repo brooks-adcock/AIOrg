@@ -9,16 +9,25 @@ export function ExpandProduct() {
     <section id="product" className="scroll-mt-20 border-y border-border bg-surface/40">
       <div className="mx-auto grid max-w-6xl gap-14 px-6 py-24 lg:grid-cols-2 lg:gap-20">
         <div>
-          <h2 className="text-3xl sm:text-4xl">Then make it heard by product</h2>
+          <span
+            className="inline-flex items-center gap-2 text-sm font-medium"
+            style={{ color: 'var(--node-collection)' }}
+          >
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: 'var(--node-collection)' }}
+            />
+            Product
+          </span>
+          <h2 className="mt-4 text-3xl sm:text-4xl">Gaps and bugs, ranked by revenue</h2>
           <p className="mt-4 text-lg leading-relaxed text-muted-foreground">
-            The next stage of the pipe is why DIY agents and chatbots fall short.
-            Every conversation becomes structured gap-and-bug data, tied to
-            accounts, with revenue attached — so product can separate loud from
-            revenue-risk and prioritize PRDs with a clear sense of impact.
+            This is where DIY agents and chatbots fall short. Every conversation becomes
+            structured gap-and-bug data, tied to accounts, with revenue attached — so product
+            can separate loud from revenue-risk and prioritize PRDs with a clear sense of impact.
           </p>
           <p className="mt-4 max-w-md leading-relaxed text-muted-foreground">
-            That is the expansion story: RevOps lands the SDR, and the same graph
-            feeds the roadmap.
+            And nothing is a black box: any PRD traces back through the distillations to the
+            exact calls that justified it. Your PM sees the evidence, not just the output.
           </p>
         </div>
 
@@ -49,8 +58,9 @@ export function ExpandProduct() {
               ))}
             </div>
             <p className="mt-7 border-t border-border pt-5 leading-relaxed text-muted-foreground">
-              Same call that qualified the prospect also updates what product should
-              build next — with the account and revenue still attached.
+              The same call that qualified the prospect also updates what product should
+              build next — with the account and revenue still attached, and the source call
+              one click away.
             </p>
           </div>
         </div>

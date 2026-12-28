@@ -1,19 +1,23 @@
 const ITEMS = [
   {
-    q: 'We’ll just build agents / use a chatbot',
-    a: 'You’re buying the pipe into product — and the infra to run company-scale ops. DIY usually stops at a chat layer; Claude alone won’t carry enterprise operations.',
+    q: 'Our execs want AI, not a reorg',
+    a: 'AIOrg is the AI mandate delivered as one system across the org — not another scattered pilot to defend at the next board meeting. If the goal is to say “we did AI” without changing how work gets done, this is the wrong fit.',
   },
   {
-    q: 'It’ll feel uncanny',
-    a: 'A bit, for now. That cost is still lower than product ignorance and bad CRM data — which this is built to fix.',
+    q: 'We’ll just build agents / use a chatbot',
+    a: 'You’re buying the pipe between functions — and the infrastructure to run company-scale ops. DIY usually stops at a chat layer; a raw model alone won’t carry enterprise operations end to end.',
+  },
+  {
+    q: 'Won’t the AI give customers wrong answers?',
+    a: 'It answers from your shipped product behavior and current docs, updated as you ship, with humans in the loop. Every answer is grounded in source and traceable back to it.',
   },
   {
     q: 'Can we trust it?',
-    a: 'Everything is visible on the graph, logged, and overridable. You stay in command.',
+    a: 'Everything is visible on the graph, logged, and overridable. The supervisor flags its own concerns for you. You hold final authority over every decision.',
   },
   {
     q: 'What about our people?',
-    a: 'Roles change. If the goal is “AI” without changing how work gets done, AIOrg is the wrong fit.',
+    a: 'Roles change — the quotidian work leaves, the judgment stays human. AIOrg is built to enable people to the maximum, not to quietly replace the hard parts.',
   },
 ]
 

@@ -20,7 +20,7 @@ export function OrgGraph({ ambient = false, className }: OrgGraphProps) {
       className={className}
       role={ambient ? 'presentation' : 'img'}
       aria-hidden={ambient || undefined}
-      aria-label={ambient ? undefined : 'AIOrg company graph: inbound connectors flow through call documents and department agents into distilled knowledge, PRDs, and outbound connectors.'}
+      aria-label={ambient ? undefined : 'AIOrg company graph: a closed loop where calls flow through department agents into distilled knowledge, PRDs, engineering, and documentation, feeding the live inbound SDR whose own calls re-enter the org.'}
       preserveAspectRatio="xMidYMid meet"
     >
       <defs>

@@ -33,6 +33,11 @@ services:
       - CHOKIDAR_USEPOLLING=true
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
       - VITE_SDR_EMBED_KEY=${VITE_SDR_EMBED_KEY}
+      # Server-side only (no VITE_ prefix) — never inlined into the client bundle.
+      # Backs /api/form_request (Early Access + any later intake forms).
+      - FORM_REQUEST_API_KEY=${FORM_REQUEST_API_KEY}
+      - FORM_REQUEST_CONTEXT_ID=${FORM_REQUEST_CONTEXT_ID}
+      - FORM_REQUEST_API_URL=${FORM_REQUEST_API_URL:-http://api:8888}
 
   backoffice:
   # profiles: ["disabled"] # Uncomment to turn off

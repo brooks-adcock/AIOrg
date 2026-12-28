@@ -1,27 +1,42 @@
+import { useSiteState } from '@/lib/site-state'
+
 const WINS = [
   {
     title: 'A/B the role, not the headcount',
-    body: 'Run SPICED against BANT (or your own playbook), measure which variant books and qualifies, and ship the winner without hiring another pod.',
+    body: 'Run SPICED against BANT (or your own playbook), measure which variant books and qualifies, and ship the winner — without hiring another pod.',
   },
   {
-    title: 'Perfect product knowledge',
-    body: 'The virtual SDR works from the same enablement context every time — pricing, ICP, objections — instead of whatever the last standup covered.',
+    title: 'Perfect product knowledge, every call',
+    body: 'The virtual SDR works from the same enablement context every time — pricing, ICP, objections — instead of whatever the last standup happened to cover.',
   },
   {
-    title: 'Perfect data entry',
-    body: 'Qualification and notes land in the graph the way a real prospect call should: structured, complete, and usable downstream.',
+    title: 'CRM hygiene with no rep data entry',
+    body: 'Qualification and notes land in the system the way a prospect call should: structured, complete, and usable downstream. Compliance stops being a nag and becomes a byproduct.',
   },
 ]
 
 export function LandSdr() {
+  const { openSdr, openEarlyAccess } = useSiteState()
+
   return (
-    <section id="sdr" className="mx-auto max-w-6xl scroll-mt-20 px-6 py-24">
+    <section id="sales" className="mx-auto max-w-6xl scroll-mt-20 px-6 py-24">
       <div className="max-w-2xl">
-        <h2 className="text-3xl sm:text-4xl">Land where the labor hurts: SDR and BDR</h2>
+        <span
+          className="inline-flex items-center gap-2 text-sm font-medium"
+          style={{ color: 'var(--node-agent-specialist)' }}
+        >
+          <span
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: 'var(--node-agent-specialist)' }}
+          />
+          Sales / RevOps
+        </span>
+        <h2 className="mt-4 text-3xl sm:text-4xl">CRM compliance that finally sticks</h2>
         <p className="mt-4 text-lg leading-relaxed text-muted-foreground">
-          RevOps and sales leaders feel this first. Automate the high-cost,
-          low-yield top of funnel with a virtual employee you can watch, A/B, and
-          override — then expand from there.
+          RevOps and sales leaders feel the top-of-funnel cost first. AIOrg runs the
+          high-cost, low-yield front of the funnel as a virtual employee you can watch,
+          A/B, and overrule — and every conversation lands structured, complete, and
+          downstream-ready.
         </p>
       </div>
 
@@ -46,16 +61,36 @@ export function LandSdr() {
         ))}
       </ul>
 
-      <div className="mt-14">
-        <a
-          href="#dogfood"
-          className="inline-flex rounded-lg bg-brand px-5 py-2.5 font-medium text-brand-foreground transition-opacity hover:opacity-90"
-        >
-          Start a sales call
-        </a>
-        <p className="mt-3 text-sm text-muted-foreground">
-          Talk to the inbound SDR that runs on this site.
-        </p>
+      <div className="mt-14 rounded-xl border border-border bg-surface/50 p-7 sm:flex sm:items-center sm:justify-between sm:gap-8">
+        <div className="max-w-md">
+          <p className="font-display text-lg">
+            This isn&rsquo;t a mockup. The inbound SDR runs on this very site.
+          </p>
+          <p className="mt-2 leading-relaxed text-muted-foreground">
+            Jump on a live video call and watch it qualify you from our own enablement
+            playbook — then log the conversation into the graph like a real prospect call.
+          </p>
+        </div>
+        <div className="mt-5 flex shrink-0 flex-wrap gap-3 sm:mt-0">
+          <button
+            type="button"
+            onClick={openSdr}
+            className="inline-flex items-center gap-2 rounded-lg bg-brand px-5 py-2.5 font-medium text-brand-foreground transition-opacity hover:opacity-90"
+          >
+            <span className="relative flex h-2 w-2">
+              <span className="node-glow absolute inline-flex h-full w-full rounded-full bg-node-agent-specialist" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-node-agent-specialist" />
+            </span>
+            Talk to the AI SDR
+          </button>
+          <button
+            type="button"
+            onClick={() => openEarlyAccess('sales')}
+            className="rounded-lg border border-border-strong px-5 py-2.5 font-medium text-foreground transition-colors hover:bg-surface"
+          >
+            Request access
+          </button>
+        </div>
       </div>
     </section>
   )

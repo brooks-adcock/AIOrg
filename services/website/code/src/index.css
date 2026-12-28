@@ -96,6 +96,33 @@
   }
 }
 
+/* Early Access form controls — quiet, product-consistent. */
+.ea-input {
+  width: 100%;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border-strong);
+  background: var(--background);
+  color: var(--foreground);
+  padding: 0.6rem 0.75rem;
+  font-size: 0.95rem;
+  font-family: var(--font-body);
+}
+
+.ea-input::placeholder {
+  color: var(--muted-foreground);
+}
+
+.ea-input:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+select.ea-input {
+  appearance: none;
+  cursor: pointer;
+}
+
 /* The single orchestrated motion: current flowing along the graph edges,
    plus a slow breathing glow on nodes. Depicts wave propagation through
    the org. All of it stops for reduced-motion. */

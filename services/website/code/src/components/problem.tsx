@@ -1,15 +1,15 @@
 const PAINS = [
   {
-    title: 'Siloed AI that never adds up',
-    body: 'A bot for sales, a tool for support, a pilot in engineering — none of them become a company that actually runs differently.',
+    title: 'Siloed AI that never compounds',
+    body: 'A bot for sales, a tool for support, a pilot in engineering. None of them become an organization that actually operates differently — they just add tools to explain at the next board review.',
   },
   {
-    title: 'SDR/BDR burns cash at the top of the funnel',
-    body: 'High labor, low early hit rate, lower-skilled work that is hard to A/B and easy to staff with inconsistent product knowledge and messy CRM entry.',
+    title: 'The expensive work is still manual',
+    body: 'Top-of-funnel SDR labor, CRM hygiene, ticket triage, doc upkeep — high-cost, low-yield work that is easy to staff badly, hard to improve, and never quite done.',
   },
   {
-    title: 'Loud feedback beats revenue risk',
-    body: 'Product hears whoever yelled last. The calls that should set the roadmap stay trapped in notes, Gong clips, and tribal memory.',
+    title: 'The roadmap runs on whoever yelled last',
+    body: 'The calls that should set priorities stay trapped in Gong clips, notes, and tribal memory. Revenue risk loses to volume, and product hears the loudest voice instead of the costliest problem.',
   },
 ]
 
@@ -22,9 +22,9 @@ export function Problem() {
             You wanted an AI transformation. You got a pile of pilots.
           </h2>
           <p className="mt-4 text-lg leading-relaxed text-muted-foreground">
-            The companies we talk to already bought tools and spun up agents. The
-            work still doesn’t compound — and the expensive early funnel is still
-            human.
+            Executives are told to &ldquo;do AI.&rdquo; The mandate gets hand-waved to an
+            expert or scattered across teams, and the work never adds up to a company that
+            runs differently. Meanwhile the expensive, manual work stays exactly where it was.
           </p>
         </div>
 
