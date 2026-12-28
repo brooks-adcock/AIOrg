@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
@@ -1788,6 +1790,7 @@ def record_mcp_tool_usage(
     tool_name: str,
     ok: bool,
     metadata: dict[str, Any] | None = None,
+    duration_seconds: float | None = None,
 ) -> None:
     meta = {
         "tool": tool_name,
@@ -1809,6 +1812,12 @@ def record_mcp_tool_usage(
             metadata=meta,
         ),
     )
+    usage_meter.record_compute(
+        conn,
+        tenant_id=auth.tenant_id,
+        duration_seconds=float(duration_seconds or 0.0),
+        metadata={"tool": tool_name, "ok": ok, "origin": "mcp_tool"},
+    )
 
 
 def call_mcp_tool(
@@ -1829,6 +1838,7 @@ def call_mcp_tool(
 
     ok = True
     metadata: dict[str, Any] | None = None
+    started = time.monotonic()
     try:
         result = spec.handler(conn, auth, arguments or {})
         payload = jsonable(result) if isinstance(result, dict) else result
@@ -1839,6 +1849,7 @@ def call_mcp_tool(
                 tool_name=name,
                 ok=True,
                 metadata=metadata,
+                duration_seconds=time.monotonic() - started,
             )
         return payload
     except Exception as exc:
@@ -1852,6 +1863,7 @@ def call_mcp_tool(
                         tool_name=name,
                         ok=False,
                         metadata=metadata,
+                        duration_seconds=time.monotonic() - started,
                     )
             except Exception:
                 pass

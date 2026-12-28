@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
 from decimal import Decimal
 from typing import Any
@@ -493,11 +494,14 @@ def iter_chat_turn_events(
     if not text:
         raise ValueError("message must not be empty")
 
+    turn_started = time.monotonic()
+
     ref_ids = list(referenced_thread_ids or [])
     active_provider = provider or llm.get_llm_provider()
 
     with db.connect(tenant_id=auth.tenant_id) as conn:
         thread = _fetch_thread_row(conn, auth=auth, thread_id=thread_id)
+        usage_meter.require_allowance(conn, tenant_id=auth.tenant_id)
         history = _load_recent_messages(
             conn,
             tenant_id=auth.tenant_id,
@@ -841,6 +845,7 @@ def iter_chat_turn_events(
                 source_type="chat_turn",
                 source_id=assistant_msg_id,
                 unit_cost_usd=unit_cost,
+                raw_unit_cost_usd=unit_cost,
                 metadata={
                     "thread_id": str(thread_id),
                     "model": active_model,
@@ -850,6 +855,17 @@ def iter_chat_turn_events(
                     "saturation_pct": saturation_pct,
                 },
             ),
+        )
+        usage_meter.record_compute(
+            conn,
+            tenant_id=auth.tenant_id,
+            source_id=assistant_msg_id,
+            duration_seconds=time.monotonic() - turn_started,
+            metadata={
+                "thread_id": str(thread_id),
+                "model": active_model,
+                "origin": "chat_turn",
+            },
         )
 
     serialized_assistant = _message_dict(

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from aiorg import db
+from aiorg.metering import usage_meter
 from aiorg.llm import (
     LlmProvider,
     LlmRequest,
@@ -603,6 +605,7 @@ def execute_supervisor_run(
     agent_id = _as_uuid(run["agent_id"])
     agent_version_id = _as_uuid(run["agent_version_id"])
     nodelet_count = int(run.get("nodelet_count") or 1)
+    run_started = time.monotonic()
 
     # Phase 1: short transaction to verify run state, build snapshot, and commit
     # progress message so UI polling sees it and Stop is never blocked on a row lock.
@@ -633,6 +636,10 @@ def execute_supervisor_run(
                 "run_id": str(run_id),
                 "reason": stop_reason,
             }
+
+        usage_meter.require_allowance(
+            conn, tenant_id=tenant_id, agent_id=agent_id
+        )
 
         snapshot = _build_supervisor_snapshot(conn, tenant_id=tenant_id)
         with conn.cursor() as cur:
@@ -681,6 +688,15 @@ def execute_supervisor_run(
                 "category": "supervision",
                 "agent_slug": SUPERVISOR_SLUG,
             },
+        )
+        usage_meter.record_compute(
+            conn,
+            tenant_id=tenant_id,
+            source_id=run_id,
+            duration_seconds=time.monotonic() - run_started,
+            agent_id=agent_id,
+            agent_version_id=agent_version_id,
+            metadata={"category": "supervision", "agent_slug": SUPERVISOR_SLUG},
         )
 
         active, stop_reason = _check_run_still_active(

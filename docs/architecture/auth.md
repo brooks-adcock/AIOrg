@@ -116,3 +116,36 @@ Reports call `reports.require_report_permission`: `pipeline-forecast` and `prici
 ### UI redirect target
 
 `PUBLIC_UI_BASE_URL` (default `http://localhost:3000`) is the base for OAuth authorization redirects and the mounted `OAuthConsentDialog` (`oauth_authorize=1` query params).
+
+---
+
+## 5. Ception Labs Backoffice Staff Auth (`aiorg/backoffice_auth.py`)
+
+The standalone **`services/backoffice`** SPA (`http://localhost:3002`, `https://backoffice.aiorg.ceptionlabs.ai`) calls **`/v1/backoffice/*`** only. These routes use a **disjoint** FastAPI dependency, **`require_backoffice_staff`**, that never shares customer session resolution with `get_auth_context`.
+
+### `BackofficeStaffContext`
+
+Resolved staff principal: `email`, `display_name`, `role`, plus request `ip_address` and `request_id` for audit correlation.
+
+### Verification pipeline
+
+1. **`Origin` allowlist:** When an `Origin` header is present, it must match `http://localhost:3002`, `http://127.0.0.1:3002`, or `https://backoffice.aiorg.ceptionlabs.ai` (overridable via `BACKOFFICE_ALLOWED_ORIGINS`). Other browser origins → **`403`** (`Origin not allowed on /v1/backoffice/*`).
+2. **Unconditional rejection of customer credentials:**
+   - Bearer tokens with prefix `aiorg_pat_…` or `aiorg_mcp_…` → **`403`** (`Customer tokens are forbidden on /v1/backoffice/*`).
+   - Customer Auth0 app JWTs (wrong `aud`, typically the main `app` audience) → **`403`** with the same message via `jwt.InvalidAudienceError` handling.
+   - Local dev customer headers `X-Dev-User-Id` / `X-Dev-Group-Slug` → **`403`** (`Customer auth headers are forbidden on /v1/backoffice/*`).
+3. **Staff identity:**
+   - **Production / `AUTH_MODE=auth0`:** `Authorization: Bearer <Auth0 RS256 JWT>` with **`aud: aiorg-backoffice`** (`BACKOFFICE_AUTH0_AUDIENCE`, default `aiorg-backoffice`). Email claim required.
+   - **Local `AUTH_MODE=dev_bypass`:** `X-Backoffice-Staff: <email>` or dev staff bearer `bo_dev_<email>` (customer `Bearer` tokens are still rejected).
+4. **`BACKOFFICE_STAFF_ALLOWLIST`:** Normalized email must appear in the comma-separated env allowlist (default `brooks@ceptionlabs.ai,dev-staff`). Mismatch → **`403`** (`Principal is not in BACKOFFICE_STAFF_ALLOWLIST`).
+5. **`backoffice_verify_staff()`:** `SECURITY DEFINER` lookup in `backoffice_staff`; inactive or missing row → **`403`** (`Backoffice staff account is not active`).
+
+Customer routes continue to run as Postgres `app_user` with RLS. Backoffice cross-tenant queries and mutations use dedicated **`SECURITY DEFINER`** functions only.
+
+### Mutation audit invariants
+
+Every backoffice write (rate edit, margin change, token adjustment, tenant flag/restore/purge) requires a non-empty **`reason`** in the JSON body. Handlers record immutable **before/after** state in **`backoffice_audit_log`** and emit structured security audit events to **`aiorg-prod-security-audit`** (per `docs/devops_plan.md` §13.1.1).
+
+### Future: edge CIDR allowlisting
+
+**`BACKOFFICE_ALLOWED_CIDRS`** (VPN / zero-trust egress filtering at the edge) is documented as a **future todo**; staff auth and origin allowlisting are enforced in the API today.

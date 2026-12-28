@@ -10,6 +10,7 @@ from uuid import UUID
 from psycopg.errors import CheckViolation, UniqueViolation
 
 from aiorg import blobs, commit, db, sme, supervisor
+from aiorg.metering import usage_meter
 from aiorg.auth import AuthContext
 from aiorg.llm import get_llm_runtime
 from aiorg.secrets import SUPPORTED_CONNECTOR_TYPES
@@ -2500,6 +2501,8 @@ def trigger_agent_run(conn, *, auth: AuthContext, agent_id: UUID) -> dict[str, A
         raise NodeValidationError(
             "manual run is only supported for llm agents and Agent Supervisor"
         )
+
+    usage_meter.require_allowance(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
 
     with conn.cursor() as cur:
         cur.execute(

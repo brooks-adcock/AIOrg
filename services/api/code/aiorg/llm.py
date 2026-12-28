@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from aiorg.metering import get_provider_base_cost
+
 
 def _app_env() -> str:
     return os.environ.get("APP_ENV", "local").strip().lower()
@@ -158,26 +160,37 @@ def _map_bedrock_model(model_id: str) -> str:
     return _bedrock_model_map().get(model_id, model_id)
 
 
-_MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float]] = {
-    "claude-sonnet-4-6": (3.0, 15.0),
-    "claude-opus-4-6": (15.0, 75.0),
-    "gemini-2.5-pro": (1.25, 10.0),
-    "gemini-2.5-flash": (0.30, 2.50),
-}
+_MILLION = Decimal("1000000")
+
+
+def _per_million_from_meter_key(meter_key: str, fallback_per_million: float) -> float:
+    raw = get_provider_base_cost(None, meter_key)
+    if raw is None:
+        return fallback_per_million
+    return float((raw * _MILLION).quantize(Decimal("0.000001")))
+
+
+def _llm_rates_per_million(model_id: str, catalog_provider: str) -> tuple[float, float]:
+    in_rate = _per_million_from_meter_key(f"{catalog_provider}:{model_id}:input", 1.0)
+    out_rate = _per_million_from_meter_key(f"{catalog_provider}:{model_id}:output", 5.0)
+    return in_rate, out_rate
 
 
 def _model_spec(model_id: str) -> ModelSpec:
-    in_rate, out_rate = _MODEL_PRICING_PER_MILLION.get(model_id, (1.0, 5.0))
+    in_rate, out_rate = (1.0, 5.0)
     for entry in MODEL_CATALOG:
         if entry["id"] == model_id:
+            provider = str(entry["provider"])
+            in_rate, out_rate = _llm_rates_per_million(model_id, provider)
             return ModelSpec(
                 id=entry["id"],
                 label=entry["label"],
-                provider=entry["provider"],
+                provider=provider,
                 input_cost_per_million=in_rate,
                 output_cost_per_million=out_rate,
                 context_window_tokens=int(entry.get("context_window_tokens", 200000)),
             )
+    in_rate, out_rate = _llm_rates_per_million(model_id, "unknown")
     return ModelSpec(
         id=model_id,
         label=model_id,

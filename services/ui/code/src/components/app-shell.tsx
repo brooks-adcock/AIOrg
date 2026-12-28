@@ -15,7 +15,14 @@ import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
 
-export type AppView = 'map' | 'secrets' | 'flags' | 'crm' | 'reports' | 'access'
+export type AppView =
+  | 'map'
+  | 'secrets'
+  | 'flags'
+  | 'crm'
+  | 'reports'
+  | 'access'
+  | 'billing'
 
 interface NavItem {
   icon: LucideIcon
@@ -39,7 +46,7 @@ const NAV: NavEntry[] = [
   { icon: BarChart3Icon, label: 'Reports', view: 'reports' },
   { divider: true },
   { icon: ShieldIcon, label: 'Users & Access', view: 'access' },
-  { icon: ReceiptIcon, label: 'Usage & Billing' },
+  { icon: ReceiptIcon, label: 'Usage & Billing', view: 'billing' },
 ]
 
 const SUBTITLE: Record<AppView, string> = {
@@ -49,6 +56,7 @@ const SUBTITLE: Record<AppView, string> = {
   crm: 'Accounts & Prospects',
   reports: 'Reports',
   access: 'Users & Access',
+  billing: 'Usage & Billing',
 }
 
 /** App chrome: top bar + left rail. `children` fills the work area. */

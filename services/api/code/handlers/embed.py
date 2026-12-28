@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Requ
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aiorg import db
+from aiorg.metering import AllowanceExceededError
 from aiorg.auth import AuthContext, app_env, get_auth_context
 from aiorg.nodes import has_min_permission, resolve_node_permission
 from aiorg.jsonutil import jsonable
@@ -152,7 +153,7 @@ async def create_embed_session(
         )
     except HTTPException:
         raise
-    except PermissionError as exc:
+    except (AllowanceExceededError, PermissionError) as exc:
         raise HTTPException(status_code=402, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

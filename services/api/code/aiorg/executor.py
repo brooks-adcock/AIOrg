@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
@@ -14,8 +15,8 @@ import httpx
 import psycopg
 
 from aiorg import blobs, commit, crm, db, supervisor
-from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, _model_spec, get_llm_provider
-from aiorg.metering import UsageEvent, usage_meter
+from aiorg.llm import LlmProvider, LlmRequest, LlmResponse, get_llm_provider
+from aiorg.metering import AllowanceExceededError, UsageEvent, usage_meter
 from aiorg.uuid7 import uuid7
 
 SPECIALIST_RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
@@ -34,10 +35,8 @@ def record_run_llm_usage(
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """Record LLM token usage in usage_events and accumulate totals on agent_runs."""
-    spec = _model_spec(resp.model)
-    in_unit_cost = Decimal(str(spec.input_cost_per_million)) / Decimal("1000000")
-    out_unit_cost = Decimal(str(spec.output_cost_per_million)) / Decimal("1000000")
     event_meta = dict(metadata or {})
+    event_meta.setdefault("model", resp.model)
     if resp.input_tokens > 0:
         usage_meter.record(
             conn,
@@ -51,7 +50,6 @@ def record_run_llm_usage(
                 source_id=run_id,
                 agent_id=agent_id,
                 agent_version_id=agent_version_id,
-                unit_cost_usd=in_unit_cost,
                 metadata=event_meta,
             ),
         )
@@ -68,7 +66,6 @@ def record_run_llm_usage(
                 source_id=run_id,
                 agent_id=agent_id,
                 agent_version_id=agent_version_id,
-                unit_cost_usd=out_unit_cost,
                 metadata=event_meta,
             ),
         )
@@ -279,6 +276,9 @@ def _classify_run_failure(
     exc: Exception,
     resp: LlmResponse | None,
 ) -> tuple[str, bool]:
+    if isinstance(exc, AllowanceExceededError):
+        return ("Usage allowance exceeded (insufficient AIOrg Token balance)", False)
+
     stop_reason = (_extract_stop_reason(resp) or "").lower()
     if stop_reason == "max_tokens":
         return ("LLM call failure (token limit exceeded)", True)
@@ -567,6 +567,7 @@ def execute_agent_run(
         }
 
     resp: LlmResponse | None = None
+    run_started = time.monotonic()
     try:
         source_version_ids: list[UUID] = []
         upstream_blocks: list[str] = []
@@ -612,6 +613,18 @@ def execute_agent_run(
                 if specialist_runner is None and supervisor.is_supervisor_agent(agent):
                     specialist_runner = supervisor.execute_supervisor_run
                 if specialist_runner is None:
+                    usage_meter.record_compute(
+                        conn,
+                        tenant_id=tenant_id,
+                        source_id=run_id,
+                        duration_seconds=time.monotonic() - run_started,
+                        agent_id=agent_id,
+                        agent_version_id=agent_version_id,
+                        metadata={
+                            "executor_kind": str(agent_version.get("executor_kind") or "non_llm"),
+                            "agent_slug": str(agent.get("slug") or ""),
+                        },
+                    )
                     _mark_skipped_noop(conn, run_id)
                     _finalize_run_supervision(
                         conn, tenant_id=tenant_id, agent_id=agent_id
@@ -623,6 +636,10 @@ def execute_agent_run(
                     }
 
         if specialist_runner is not None:
+            with db.connect(tenant_id=tenant_id) as conn:
+                usage_meter.require_allowance(
+                    conn, tenant_id=tenant_id, agent_id=agent_id
+                )
             return specialist_runner(run, provider=provider)
 
         with db.connect(tenant_id=tenant_id) as conn:
@@ -836,6 +853,11 @@ def execute_agent_run(
         user_parts.append("\n\n## Allowed output targets\n")
         user_parts.append("\n".join(target_lines) if target_lines else "(none — sink-only run)")
         user_message = _truncate_text("".join(user_parts), MAX_USER_CHARS)
+
+        with db.connect(tenant_id=tenant_id) as conn:
+            usage_meter.require_allowance(
+                conn, tenant_id=tenant_id, agent_id=agent_id
+            )
 
         llm = provider or get_llm_provider()
         resp = llm.invoke(
@@ -1127,6 +1149,18 @@ def execute_agent_run(
                         """,
                         (run_id, tenant_id, committed_version_ids),
                     )
+                usage_meter.record_compute(
+                    conn,
+                    tenant_id=tenant_id,
+                    source_id=run_id,
+                    duration_seconds=time.monotonic() - run_started,
+                    agent_id=agent_id,
+                    agent_version_id=agent_version_id,
+                    metadata={
+                        "executor_kind": str(agent_version.get("executor_kind") or "llm"),
+                        "agent_slug": str(agent.get("slug") or ""),
+                    },
+                )
                 cur.execute(
                     """
                     update agent_runs

@@ -30,6 +30,21 @@ services:
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
       - VITE_SDR_EMBED_KEY=${VITE_SDR_EMBED_KEY}
 
+  backoffice:
+  # profiles: ["disabled"] # Uncomment to turn off
+    build:
+      context: ./backoffice
+      dockerfile: Dockerfile.dev
+    ports:
+      - "${BACKOFFICE_PORT:-3002}:3002"
+    volumes:
+      - ./backoffice/code:/app
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - VITE_API_BASE_URL=${VITE_API_BASE_URL}
+      - VITE_BACKOFFICE_STAFF_EMAIL=${VITE_BACKOFFICE_STAFF_EMAIL:-brooks@ceptionlabs.ai}
+
   api:
   # profiles: ["disabled"] # Uncomment to turn off
     build:
@@ -62,6 +77,10 @@ services:
       - S3_REGION=${S3_REGION}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
       - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - BACKOFFICE_STAFF_ALLOWLIST=${BACKOFFICE_STAFF_ALLOWLIST:-brooks@ceptionlabs.ai,dev-staff}
     depends_on:
       - db
       - minio
@@ -90,6 +109,9 @@ services:
       - LLM_BACKEND=${LLM_BACKEND:-local_deterministic}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
     depends_on:
       - db
       - minio

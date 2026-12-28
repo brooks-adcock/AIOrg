@@ -122,5 +122,17 @@ Decision: **Wave-settled coalescing** for reactive **`Agent Supervisor`** enqueu
 Background/Problem: Enqueueing the supervisor on every commit would run it mid-wave (zero dependency edges) and re-trigger on every downstream wave commit.
 Decision Reason: One audit after wave settlement matches operator intent, avoids duplicate LLM spend, and prevents supervisor output from racing incomplete downstream LLM commits.
 
+Decision: Holistic **AIOrg Token** currency (`10,000 AIOrg Tokens = $1.00`) with a single `tenants.token_balance`, materialized `provider_base_costs`, and one cost+ margin hierarchy `coalesce(tenants.margin_pct, platform_billing_settings.default_margin_pct, 30.00)`.
+Background/Problem: Partial `usage_events`, hardcoded LLM pricing, and non-LLM spend (Tavus video, document commits/storage, Lambda compute) were not unified into customer-visible burn or enforceable allowances.
+Decision Reason: One token balance and ledger (`usage_events` + `billing_ledger_entries`) covers every meter; vendor unit rates live in Postgres for sync/backoffice edit; cost+ margin avoids category sell-price tables while preserving per-tenant overrides.
+
+Decision: Zero-PCI Stripe integration via direct `httpx` REST and `hmac` webhooks — Hosted Checkout (SaaS tax code `txcd_10103001`), Billing Portal, post-commit fault-isolated off-session auto-reload invoicing (`db.after_commit`), and multi-key ledger deduplication (`stripe_event_id`, `stripe_invoice_id`, `stripe_checkout_session_id`).
+Background/Problem: Customers need buy-ahead token packs and saved cards without card data touching AIOrg infrastructure; synchronous checkout confirmation and webhook delivery must never double-credit, and external payment HTTP calls must not hold tenant row locks or fire on rolled-back transactions.
+Decision Reason: Stripe-hosted flows keep PCI scope off-platform; unique partial indexes on all Stripe correlation ids make credits idempotent; running auto-reload strictly after `conn.commit()` in a fresh connection isolates failures and avoids holding `FOR UPDATE` locks during network I/O.
+
+Decision: Standalone Ception Labs **`services/backoffice`** SPA (`:3002` / `backoffice.aiorg.ceptionlabs.ai`) with `/v1/backoffice/*`, disjoint staff auth (`require_backoffice_staff`), `SECURITY DEFINER` cross-tenant helpers, mandatory `reason` audit log, and §9.5 tenant purge lifecycle.
+Background/Problem: Ception Labs needs an internal control plane for P&L, AWS cost telemetry, rates/margins, and tenant lifecycle without colliding with customer admin surfaces or bypassing tenant RLS for normal users.
+Decision Reason: Separate origin + JWT audience, staff allowlist, and audited `SECURITY DEFINER` mutations deliver cross-tenant ops while `app_user` RLS stays intact; flag/restore/purge reuses `docs/devops_plan.md` §9.5 with S3/vault cleanup and an idempotent `purged` tombstone.
+
 
 

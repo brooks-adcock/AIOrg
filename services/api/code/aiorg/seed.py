@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -18,6 +19,10 @@ from aiorg.uuid7 import uuid7
 log = logging.getLogger(__name__)
 
 TENANT_SLUG = "dogfood"
+DOGFOOD_SEED_GRANT_TOKENS = Decimal("5000000.00")
+DOGFOOD_SEED_GRANT_DESCRIPTION = (
+    "Initial dogfood AIOrg Token grant (5,000,000 AIOrg Tokens)"
+)
 EMBED_PUBLIC_KEY = "pk_dogfood_inbound_sdr"
 IN_APP_EMBED_PUBLIC_KEY = "pk_dogfood_in_app_support"
 ENABLEMENT_PATH = "sales/sdr-enablement"
@@ -247,7 +252,7 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
                     insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
                     values (%s, %s, %s, %s, %s)
                     """,
-                    (tenant_id, TENANT_SLUG, "AIOrg Dogfood", 1_000_000, 5),
+                    (tenant_id, TENANT_SLUG, "AIOrg Dogfood", None, 5),
                 )
                 log.info("created dogfood tenant %s", tenant_id)
 
@@ -292,6 +297,9 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
                     "delete from agent_runs where tenant_id = %s and status = 'pending'",
                     (tenant_id,),
                 )
+            _reset_dogfood_billing_grant(conn, tenant_id=tenant_id)
+        else:
+            _ensure_dogfood_seed_grant_if_missing(conn, tenant_id=tenant_id)
 
     return {
         "tenant_id": str(tenant_id),
@@ -1465,6 +1473,79 @@ _SEEDED_CRM_OPPORTUNITY_NAMES = (
 )
 
 
+def _insert_dogfood_seed_grant(cur, *, tenant_id: UUID) -> None:
+    grant_id = uuid7()
+    cur.execute(
+        """
+        insert into billing_ledger_entries (
+            id, tenant_id, entry_type, amount_tokens, balance_after_tokens,
+            paid_amount_usd, bonus_pct, description, actor_id
+        )
+        values (%s, %s, 'seed_grant', %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            grant_id,
+            tenant_id,
+            DOGFOOD_SEED_GRANT_TOKENS,
+            DOGFOOD_SEED_GRANT_TOKENS,
+            Decimal("0"),
+            Decimal("0"),
+            DOGFOOD_SEED_GRANT_DESCRIPTION,
+            "system:seed",
+        ),
+    )
+
+
+def _reset_dogfood_billing_grant(conn, *, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "delete from billing_ledger_entries where tenant_id = %s",
+            (tenant_id,),
+        )
+        cur.execute("delete from usage_events where tenant_id = %s", (tenant_id,))
+        cur.execute(
+            """
+            update tenants
+            set token_balance = %s,
+                monthly_token_budget = null,
+                margin_pct = null,
+                status = 'active',
+                flagged_for_deletion_at = null,
+                purge_scheduled_at = null,
+                purged_at = null
+            where id = %s
+            """,
+            (DOGFOOD_SEED_GRANT_TOKENS, tenant_id),
+        )
+        _insert_dogfood_seed_grant(cur, tenant_id=tenant_id)
+
+
+def _ensure_dogfood_seed_grant_if_missing(conn, *, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select 1
+            from billing_ledger_entries
+            where tenant_id = %s and entry_type = 'seed_grant'
+            limit 1
+            """,
+            (tenant_id,),
+        )
+        if cur.fetchone():
+            return
+        cur.execute(
+            """
+            update tenants
+            set token_balance = %s,
+                monthly_token_budget = null,
+                status = 'active'
+            where id = %s
+            """,
+            (DOGFOOD_SEED_GRANT_TOKENS, tenant_id),
+        )
+        _insert_dogfood_seed_grant(cur, tenant_id=tenant_id)
+
+
 def _wipe_dogfood_reset_state(conn, *, tenant_id: UUID) -> None:
     """Clear transient run/output state while preserving seeded CRM and issue tickets."""
     with conn.cursor() as cur:
@@ -1478,6 +1559,10 @@ def _wipe_dogfood_reset_state(conn, *, tenant_id: UUID) -> None:
         )
         cur.execute("delete from agent_runs where tenant_id = %s", (tenant_id,))
         cur.execute("delete from usage_events where tenant_id = %s", (tenant_id,))
+        cur.execute(
+            "delete from billing_ledger_entries where tenant_id = %s",
+            (tenant_id,),
+        )
         cur.execute(
             """
             select c.id
