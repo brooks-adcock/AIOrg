@@ -13,3 +13,4 @@ COPY migrations/010_mcp_api_access_and_chat.sql /docker-entrypoint-initdb.d/010_
 COPY migrations/011_usage_and_billing.sql /docker-entrypoint-initdb.d/011_usage_and_billing.sql
 COPY migrations/012_backoffice_functions.sql /docker-entrypoint-initdb.d/012_backoffice_functions.sql
 COPY migrations/013_auth0_and_tenant_onboarding.sql /docker-entrypoint-initdb.d/013_auth0_and_tenant_onboarding.sql
+COPY migrations/014_embed_rate_limits.sql /docker-entrypoint-initdb.d/014_embed_rate_limits.sql

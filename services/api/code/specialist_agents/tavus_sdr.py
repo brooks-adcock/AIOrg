@@ -331,8 +331,14 @@ class TavusSdrHandler:
 
 
 def verify_tavus_signature(body: bytes, signature: str | None) -> bool:
+    app_env_val = os.environ.get("APP_ENV", "local").strip().lower()
     secret = os.environ.get("TAVUS_WEBHOOK_SECRET") or ""
-    allow_unsigned = os.environ.get("ALLOW_UNSIGNED_WEBHOOKS", "0") == "1"
+    allow_unsigned = os.environ.get("ALLOW_UNSIGNED_WEBHOOKS", "0").strip() == "1"
+    if app_env_val in {"prod", "production"}:
+        if allow_unsigned:
+            raise RuntimeError("ALLOW_UNSIGNED_WEBHOOKS=1 is forbidden when APP_ENV=prod")
+        if not secret or secret.startswith("dl://"):
+            return False
     if not secret:
         return allow_unsigned
     if not signature:

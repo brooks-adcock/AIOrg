@@ -1,0 +1,125 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InvokeMigrateAndSmoke",
+      "Effect": "Allow",
+      "Action": ["lambda:InvokeFunction"],
+      "Resource": [
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda:live",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-api-lambda:live"
+      ]
+    },
+    {
+      "Sid": "PublishLambdaVersionsAndShiftLiveAliases",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:PublishVersion",
+        "lambda:UpdateAlias",
+        "lambda:GetFunction",
+        "lambda:GetAlias",
+        "lambda:ListVersionsByFunction",
+        "codedeploy:CreateDeployment",
+        "codedeploy:GetDeployment",
+        "codedeploy:GetDeploymentConfig",
+        "codedeploy:RegisterApplicationRevision",
+        "codedeploy:GetApplicationRevision"
+      ],
+      "Resource": [
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-api-lambda*",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-worker-lambda*",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-dispatcher-lambda*",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda*",
+        "arn:aws:codedeploy:us-east-1:371544405947:application:aiorg-prod-lambdas*",
+        "arn:aws:codedeploy:us-east-1:371544405947:deploymentgroup:aiorg-prod-lambdas*",
+        "arn:aws:codedeploy:us-east-1:371544405947:deploymentconfig:*"
+      ]
+    },
+    {
+      "Sid": "PublishSpaObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:ListBucket",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": [
+        "arn:aws:s3:::aiorg-website-prod-371544405947",
+        "arn:aws:s3:::aiorg-website-prod-371544405947/*",
+        "arn:aws:s3:::aiorg-ui-prod-371544405947",
+        "arn:aws:s3:::aiorg-ui-prod-371544405947/*",
+        "arn:aws:s3:::aiorg-backoffice-prod-371544405947",
+        "arn:aws:s3:::aiorg-backoffice-prod-371544405947/*"
+      ]
+    },
+    {
+      "Sid": "InvalidateIndexHtmlOnly",
+      "Effect": "Allow",
+      "Action": ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"],
+      "Resource": "arn:aws:cloudfront::371544405947:distribution/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "aiorg"
+        }
+      }
+    },
+    {
+      "Sid": "ReadStackOutputs",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DescribeStacks",
+        "cloudformation:ListStackResources",
+        "cloudformation:GetTemplate"
+      ],
+      "Resource": "arn:aws:cloudformation:us-east-1:371544405947:stack/AIOrgProdStack/*"
+    },
+    {
+      "Sid": "DenyInfraProvisioning",
+      "Effect": "Deny",
+      "Action": [
+        "cloudformation:CreateStack",
+        "cloudformation:UpdateStack",
+        "cloudformation:DeleteStack",
+        "cloudformation:CreateChangeSet",
+        "cloudformation:ExecuteChangeSet",
+        "iam:*",
+        "route53:*",
+        "acm:*",
+        "rds:*",
+        "ec2:*",
+        "apigateway:POST",
+        "apigateway:PUT",
+        "apigateway:PATCH",
+        "apigateway:DELETE"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyCeptionlabsResources",
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ceptionlabs"
+        }
+      }
+    },
+    {
+      "Sid": "DenyRoleChaining",
+      "Effect": "Deny",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::371544405947:role/aiorg-*",
+      "Condition": {
+        "StringLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::371544405947:role/aiorg-*",
+            "arn:aws:sts::371544405947:assumed-role/aiorg-*/*"
+          ]
+        }
+      }
+    }
+  ]
+}

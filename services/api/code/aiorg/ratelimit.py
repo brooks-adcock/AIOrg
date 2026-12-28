@@ -1,4 +1,4 @@
-"""Simple in-memory token-bucket rate limiter for embed session creation."""
+"""Token-bucket rate limiter for embed session creation (in-memory and Postgres-backed)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from threading import Lock
+from typing import Any
+
+from aiorg import db
+from aiorg.auth import app_env
 
 
 @dataclass
@@ -38,4 +42,61 @@ class TokenBucketLimiter:
             return True
 
 
-embed_session_limiter = TokenBucketLimiter()
+class PostgresTokenBucketLimiter:
+    """Shared token buckets via check_embed_rate_limit() for stateless API workers."""
+
+    def __init__(self) -> None:
+        self._fallback = TokenBucketLimiter()
+
+    def allow(
+        self,
+        key: str,
+        *,
+        rate_per_minute: float = 5.0,
+        burst: float | None = None,
+        conn: Any = None,
+    ) -> bool:
+        burst_arg = burst if burst is not None else rate_per_minute
+        production = app_env() in {"prod", "production"}
+        try:
+            if conn is not None:
+                return self._allow_postgres(
+                    conn,
+                    key,
+                    rate_per_minute=rate_per_minute,
+                    burst_arg=burst_arg,
+                )
+            with db.connect() as owned:
+                return self._allow_postgres(
+                    owned,
+                    key,
+                    rate_per_minute=rate_per_minute,
+                    burst_arg=burst_arg,
+                )
+        except Exception:
+            if production:
+                raise
+            return self._fallback.allow(
+                key,
+                rate_per_minute=rate_per_minute,
+                burst=burst,
+            )
+
+    @staticmethod
+    def _allow_postgres(
+        conn: Any,
+        key: str,
+        *,
+        rate_per_minute: float,
+        burst_arg: float,
+    ) -> bool:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select check_embed_rate_limit(%s, %s, %s) as allowed",
+                (key, rate_per_minute, burst_arg),
+            )
+            row = cur.fetchone()
+        return bool(row and row["allowed"])
+
+
+embed_session_limiter = PostgresTokenBucketLimiter()

@@ -3,27 +3,481 @@ set -euo pipefail
 
 PROD_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEVOPS_DIR="$(cd "$PROD_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$PROD_DIR/../.." && pwd)"
 CDK_DIR="$PROD_DIR/cdk"
+VERIFY_SH="$PROD_DIR/verify.sh"
 
-if ! resolved_exports="$("$DEVOPS_DIR/resolve_secrets.sh" prod)"; then
-  echo "Failed to resolve prod environment" >&2
-  exit 1
-fi
-eval "$resolved_exports"
-unset resolved_exports
+DRY_RUN=0
+SKIP_CHECKS=0
+VERIFY_ONLY=0
+INITIAL_DEPLOY=0
+SYNC_SECRETS=0
+DEPLOY_STEPS="checks,infra,schema,backend,frontends,verify"
 
-if ! command -v cdk >/dev/null 2>&1; then
-  echo "AWS CDK CLI (cdk) is not installed. Install with: npm install -g aws-cdk" >&2
-  exit 1
-fi
+AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-371544405947}"
+AWS_REGION="${AWS_REGION:-us-east-1}"
+CDK_STACK_NAME="${CDK_STACK_NAME:-AIOrgProdStack}"
 
-if [[ ! -d "$CDK_DIR/.venv" ]]; then
-  python3 -m venv "$CDK_DIR/.venv"
-fi
+LAMBDA_FUNCTIONS=(
+  aiorg-api-lambda
+  aiorg-worker-lambda
+  aiorg-dispatcher-lambda
+  aiorg-migrate-lambda
+  aiorg-website-form-lambda
+)
+CODEDEPLOY_LINEAR="CodeDeployDefault.LambdaLinear10PercentEvery1Minute"
 
-# shellcheck disable=SC1091
-source "$CDK_DIR/.venv/bin/activate"
-pip install --quiet -r "$CDK_DIR/requirements.txt"
+usage() {
+  cat <<'EOF'
+Usage: devops/prod/deploy.sh [options]
 
-cd "$CDK_DIR"
-cdk deploy --require-approval broadening "$@"
+Options:
+  --dry-run        Run cdk diff instead of deploy; skip mutating rollout steps
+  --skip-checks    Skip lint/build/test/cdk synth (CI may run these separately)
+  --verify-only    Run devops/prod/verify.sh only
+  --initial        Atomic alias update for API/Worker (:live) instead of CodeDeploy
+  --sync-secrets   Resolve dl:// refs via devops/resolve_secrets.sh prod (local only)
+  --steps LIST     Comma-separated subset: checks,infra,schema,backend,frontends,verify
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --skip-checks) SKIP_CHECKS=1; shift ;;
+    --verify-only) VERIFY_ONLY=1; DEPLOY_STEPS="verify"; shift ;;
+    --initial) INITIAL_DEPLOY=1; shift ;;
+    --sync-secrets) SYNC_SECRETS=1; shift ;;
+    --steps)
+      DEPLOY_STEPS="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+step_enabled() {
+  local name="$1"
+  [[ ",$DEPLOY_STEPS," == *",$name,"* ]]
+}
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Missing required command: $1" >&2
+    exit 1
+  fi
+}
+
+load_env_file() {
+  local env_file="$PROD_DIR/.env"
+  [[ -f "$env_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+    local key="${line%%=*}"
+    local value="${line#*=}"
+    if [[ "$value" =~ ^dl:// ]]; then
+      continue
+    fi
+    if [[ "$value" =~ ^\{\{[[:space:]]*dl:// ]]; then
+      continue
+    fi
+    export "$key=$value"
+  done <"$env_file"
+}
+
+load_environment() {
+  if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+    load_env_file
+    export AWS_REGION AWS_ACCOUNT_ID CDK_STACK_NAME
+    return
+  fi
+  load_env_file
+  if [[ "$SYNC_SECRETS" -eq 1 ]]; then
+    if resolved_exports="$("$DEVOPS_DIR/resolve_secrets.sh" prod)"; then
+      eval "$resolved_exports"
+      unset resolved_exports
+    else
+      echo "Failed to resolve prod secrets (--sync-secrets)" >&2
+      exit 1
+    fi
+  fi
+}
+
+run_checks() {
+  echo "=== Step 1: checks ==="
+  require_cmd npm
+  require_cmd python3
+  require_cmd pip
+
+  (cd "$REPO_ROOT/services/ui/code" && npm ci && npm run lint && npm run build)
+  (cd "$REPO_ROOT/services/website/code" && npm ci && npm run build)
+  (cd "$REPO_ROOT/services/backoffice/code" && npm ci && npm run lint && npm run build)
+
+  if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+    echo "API tests are expected to run in GitHub Actions; skipping local pytest in CI deploy script."
+  else
+    if command -v pytest >/dev/null 2>&1; then
+      (
+        export LLM_BACKEND=local_deterministic AUTH_MODE=dev_bypass APP_ENV=local
+        cd "$REPO_ROOT/services/api/code" && pytest
+      )
+    else
+      echo "pytest not installed; skipping API tests (install services/api requirements to run)"
+    fi
+  fi
+
+  setup_cdk_venv
+  (cd "$CDK_DIR" && cdk synth >/dev/null)
+  echo "Checks passed."
+}
+
+setup_cdk_venv() {
+  require_cmd cdk
+  if [[ ! -d "$CDK_DIR/.venv" ]]; then
+    python3 -m venv "$CDK_DIR/.venv"
+  fi
+  # shellcheck disable=SC1091
+  source "$CDK_DIR/.venv/bin/activate"
+  pip install --quiet -r "$CDK_DIR/requirements.txt"
+}
+
+run_infra() {
+  echo "=== Step 2: infra (CDK) ==="
+  setup_cdk_venv
+  cd "$CDK_DIR"
+  export AWS_REGION AWS_ACCOUNT_ID CDK_STACK_NAME
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    cdk diff "$CDK_STACK_NAME" || true
+    echo "Dry run: skipped cdk deploy"
+    return
+  fi
+  cdk deploy "$CDK_STACK_NAME" --require-approval never
+}
+
+invoke_migrate_lambda() {
+  local outfile
+  outfile="$(mktemp)"
+  local invoke_result
+  if ! invoke_result="$(aws lambda invoke \
+    --region "$AWS_REGION" \
+    --function-name "aiorg-migrate-lambda:live" \
+    --payload '{}' \
+    --cli-binary-format raw-in-base64-out \
+    "$outfile" \
+    --output json)"; then
+    echo "migrate lambda invoke failed" >&2
+    cat "$outfile" >&2 || true
+    rm -f "$outfile"
+    exit 1
+  fi
+  local fn_error status_code
+  fn_error="$(jq -r '.FunctionError // empty' <<<"$invoke_result")"
+  if [[ -n "$fn_error" ]]; then
+    echo "migrate lambda FunctionError=$fn_error" >&2
+    cat "$outfile" >&2 || true
+    rm -f "$outfile"
+    exit 1
+  fi
+  if jq -e '.ok == false or (.error != null and .error != "")' "$outfile" >/dev/null 2>&1; then
+    echo "migrate lambda returned failure payload" >&2
+    cat "$outfile" >&2
+    rm -f "$outfile"
+    exit 1
+  fi
+  rm -f "$outfile"
+  echo "migrate lambda ok"
+}
+
+publish_lambda_version() {
+  local fn="$1"
+  aws lambda publish-version \
+    --region "$AWS_REGION" \
+    --function-name "$fn" \
+    --query Version \
+    --output text
+}
+
+get_alias_version() {
+  local fn="$1"
+  local alias="$2"
+  aws lambda get-alias \
+    --region "$AWS_REGION" \
+    --function-name "$fn" \
+    --name "$alias" \
+    --query FunctionVersion \
+    --output text 2>/dev/null || echo ""
+}
+
+update_alias_atomic() {
+  local fn="$1"
+  local alias="$2"
+  local version="$3"
+  aws lambda update-alias \
+    --region "$AWS_REGION" \
+    --function-name "$fn" \
+    --name "$alias" \
+    --function-version "$version" \
+    >/dev/null
+}
+
+codedeploy_appspec() {
+  local fn="$1"
+  local alias="$2"
+  local target_version="$3"
+  jq -n \
+    --arg fn "$fn" \
+    --arg alias "$alias" \
+    --arg ver "$target_version" \
+    '{
+      version: 0.0,
+      Resources: [
+        {
+          ($fn): {
+            Type: "AWS::Lambda::Function",
+            Properties: {
+              Name: $fn,
+              Alias: $alias,
+              TargetVersion: $ver
+            }
+          }
+        }
+      ]
+    }'
+}
+
+find_codedeploy_group() {
+  local fn="$1"
+  local -a candidates=(
+    "aiorg-prod-lambdas"
+    "$fn"
+    "${fn}-live"
+    "${fn}:live"
+    "aiorg-${fn}"
+  )
+  local app dg
+  for app in "${candidates[@]}"; do
+    local groups_json
+    groups_json="$(aws deploy list-deployment-groups \
+      --region "$AWS_REGION" \
+      --application-name "$app" \
+      --output json 2>/dev/null || true)"
+    if [[ -n "$groups_json" ]]; then
+      dg="$(jq -r --arg target "${fn}-live" '
+        (.deploymentGroups // [])
+        | (map(select(. == $target))[0] // .[0] // empty)
+      ' <<<"$groups_json")"
+      if [[ -n "$dg" ]]; then
+        echo "$app"$'\t'"$dg"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+shift_alias_codedeploy() {
+  local fn="$1"
+  local alias="$2"
+  local target_version="$3"
+  local mapping app dg appspec deployment_id
+  if ! mapping="$(find_codedeploy_group "$fn" "$alias")"; then
+    echo "CodeDeploy deployment group not found for $fn (use --initial for first bring-up)" >&2
+    exit 1
+  fi
+  app="${mapping%%$'\t'*}"
+  dg="${mapping#*$'\t'}"
+  appspec="$(codedeploy_appspec "$fn" "$alias" "$target_version")"
+  local revision_file
+  revision_file="$(mktemp)"
+  jq -n --arg content "$appspec" \
+    '{revisionType:"AppSpecContent",appSpecContent:{content:$content}}' >"$revision_file"
+  deployment_id="$(aws deploy create-deployment \
+    --region "$AWS_REGION" \
+    --application-name "$app" \
+    --deployment-group-name "$dg" \
+    --revision "file://$revision_file" \
+    --deployment-config-name "$CODEDEPLOY_LINEAR" \
+    --description "AIOrg deploy shift $fn:$alias -> $target_version" \
+    --query deploymentId \
+    --output text)"
+  rm -f "$revision_file"
+  echo "CodeDeploy $fn deployment $deployment_id (app=$app group=$dg)"
+  if ! aws deploy wait deployment-successful \
+    --region "$AWS_REGION" \
+    --deployment-id "$deployment_id"; then
+    echo "CodeDeploy shift failed for $fn" >&2
+    exit 1
+  fi
+}
+
+shift_lambda_live() {
+  local fn="$1"
+  local use_codedeploy="$2"
+  local new_version prev
+  new_version="$(publish_lambda_version "$fn")"
+  echo "Published $fn version $new_version"
+  prev="$(get_alias_version "$fn" live)"
+  if [[ -z "$prev" || "$prev" == "None" ]]; then
+    aws lambda create-alias \
+      --region "$AWS_REGION" \
+      --function-name "$fn" \
+      --name live \
+      --function-version "$new_version" \
+      >/dev/null
+    echo "Created :live alias for $fn -> $new_version"
+    return
+  fi
+  if [[ "$prev" == "$new_version" ]]; then
+    echo "$fn :live already at $new_version"
+    return
+  fi
+  if [[ "$use_codedeploy" -eq 1 && "$INITIAL_DEPLOY" -eq 0 ]]; then
+    shift_alias_codedeploy "$fn" live "$new_version"
+  else
+    update_alias_atomic "$fn" live "$new_version"
+    echo "Updated $fn:live $prev -> $new_version (atomic)"
+  fi
+}
+
+run_schema() {
+  echo "=== Step 3: schema (migrate lambda) ==="
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "Dry run: skipped migrate invoke"
+    return
+  fi
+  require_cmd aws
+  require_cmd jq
+  invoke_migrate_lambda
+}
+
+run_backend_shift() {
+  echo "=== Step 4: backend rolling shift ==="
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "Dry run: skipped lambda publish/shift"
+    return
+  fi
+  require_cmd aws
+  shift_lambda_live "aiorg-api-lambda" 1
+  shift_lambda_live "aiorg-worker-lambda" 1
+  shift_lambda_live "aiorg-dispatcher-lambda" 0
+  shift_lambda_live "aiorg-migrate-lambda" 0
+  shift_lambda_live "aiorg-website-form-lambda" 0
+}
+
+cloudfront_dist_for_alias() {
+  local alias="$1"
+  aws cloudfront list-distributions \
+    --output json \
+    | jq -r --arg a "$alias" '
+      .DistributionList.Items[]?
+      | select(.Aliases.Items[]? == $a)
+      | .Id' | head -n 1
+}
+
+publish_spa() {
+  local service_dir="$1"
+  local bucket="$2"
+  local cf_alias="$3"
+
+  echo "Publishing SPA $cf_alias -> s3://$bucket"
+  (
+    cd "$service_dir"
+    export VITE_API_BASE_URL="${VITE_API_BASE_URL:-https://api.aiorg.ceptionlabs.ai}"
+    npm ci
+    npm run build
+  )
+
+  local dist="$service_dir/dist"
+  if [[ ! -d "$dist" ]]; then
+    echo "Missing build output: $dist" >&2
+    exit 1
+  fi
+
+  if [[ -d "$dist/assets" ]]; then
+    aws s3 sync "$dist/assets" "s3://${bucket}/assets" \
+      --region "$AWS_REGION" \
+      --cache-control "public, max-age=31536000, immutable"
+  fi
+
+  aws s3 sync "$dist" "s3://${bucket}" \
+    --region "$AWS_REGION" \
+    --exclude "assets/*" \
+    --cache-control "public, max-age=0, must-revalidate"
+
+  local dist_id
+  dist_id="$(cloudfront_dist_for_alias "$cf_alias")"
+  if [[ -z "$dist_id" ]]; then
+    echo "CloudFront distribution not found for alias $cf_alias" >&2
+    exit 1
+  fi
+  aws cloudfront create-invalidation \
+    --distribution-id "$dist_id" \
+    --paths "/index.html" "/" \
+    >/dev/null
+  echo "Invalidated CloudFront $dist_id for $cf_alias"
+}
+
+run_frontends() {
+  echo "=== Step 5: frontends ==="
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "Dry run: skipped SPA publish"
+    return
+  fi
+  require_cmd aws
+  require_cmd jq
+  publish_spa "$REPO_ROOT/services/ui/code" \
+    "aiorg-ui-prod-${AWS_ACCOUNT_ID}" \
+    "app.aiorg.ceptionlabs.ai"
+  publish_spa "$REPO_ROOT/services/backoffice/code" \
+    "aiorg-backoffice-prod-${AWS_ACCOUNT_ID}" \
+    "backoffice.aiorg.ceptionlabs.ai"
+  publish_spa "$REPO_ROOT/services/website/code" \
+    "aiorg-website-prod-${AWS_ACCOUNT_ID}" \
+    "aiorg.ceptionlabs.ai"
+}
+
+run_verify() {
+  echo "=== Step 6: verify ==="
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "Dry run: skipped verify.sh"
+    return
+  fi
+  bash "$VERIFY_SH"
+}
+
+main() {
+  load_environment
+
+  if step_enabled verify && [[ "$VERIFY_ONLY" -eq 1 ]]; then
+    run_verify
+    exit 0
+  fi
+
+  if step_enabled checks && [[ "$SKIP_CHECKS" -eq 0 ]]; then
+    run_checks
+  elif step_enabled checks; then
+    echo "Skipping checks (--skip-checks)"
+  fi
+
+  if step_enabled infra; then run_infra; fi
+  if step_enabled schema; then run_schema; fi
+  if step_enabled backend; then run_backend_shift; fi
+  if step_enabled frontends; then run_frontends; fi
+  if step_enabled verify; then run_verify; fi
+
+  echo "Deploy sequence complete."
+}
+
+main "$@"

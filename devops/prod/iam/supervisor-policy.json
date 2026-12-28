@@ -1,0 +1,71 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ManageProvisionerAndDeployerInlinePolicies",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:ListRolePolicies"
+      ],
+      "Resource": [
+        "arn:aws:iam::371544405947:role/aiorg-provisioner",
+        "arn:aws:iam::371544405947:role/aiorg-deployer"
+      ]
+    },
+    {
+      "Sid": "DenyBoundaryTrustAndAttach",
+      "Effect": "Deny",
+      "Action": [
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:PutRolePermissionsBoundary",
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyInfraMutation",
+      "Effect": "Deny",
+      "Action": [
+        "cloudformation:*",
+        "s3:*",
+        "lambda:*",
+        "rds:*",
+        "sqs:*",
+        "events:*",
+        "apigateway:*",
+        "cloudfront:*",
+        "route53:*",
+        "acm:*",
+        "logs:*",
+        "sns:*",
+        "cloudwatch:*",
+        "budgets:*",
+        "ce:*",
+        "bedrock:*",
+        "secretsmanager:*"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyRoleChaining",
+      "Effect": "Deny",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::371544405947:role/aiorg-*",
+      "Condition": {
+        "StringLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::371544405947:role/aiorg-*",
+            "arn:aws:sts::371544405947:assumed-role/aiorg-*/*"
+          ]
+        }
+      }
+    }
+  ]
+}

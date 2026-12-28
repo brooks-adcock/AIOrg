@@ -1,0 +1,85 @@
+"""AWS Lambda entrypoints for API, worker, dispatcher, and migrate."""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+from aiorg.aws_runtime import dispatch_due_work, handle_sqs_message, run_forward_migrations
+
+logger = logging.getLogger(__name__)
+
+_mangum_handler: Any | None = None
+
+
+def assert_prod_runtime_config() -> None:
+    app_env = os.environ.get("APP_ENV", "local").strip().lower()
+    if app_env not in {"prod", "production"}:
+        return
+
+    if os.environ.get("AUTH_MODE", "").strip().lower() == "dev_bypass":
+        raise RuntimeError("AUTH_MODE=dev_bypass is forbidden in production")
+
+    if os.environ.get("BACKOFFICE_AUTH_MODE", "").strip().lower() == "dev_bypass":
+        raise RuntimeError("BACKOFFICE_AUTH_MODE=dev_bypass is forbidden in production")
+
+    if os.environ.get("SECRET_BACKEND", "local_vault").strip().lower() == "local_vault":
+        raise RuntimeError("SECRET_BACKEND=local_vault is forbidden in production")
+
+    if os.environ.get("ALLOW_UNSIGNED_WEBHOOKS", "0").strip() == "1":
+        raise RuntimeError("ALLOW_UNSIGNED_WEBHOOKS=1 is forbidden in production")
+
+    if os.environ.get("LLM_BACKEND", "").strip().lower() != "bedrock":
+        raise RuntimeError("LLM_BACKEND must be bedrock in production")
+
+
+def _load_secrets_safe() -> None:
+    try:
+        from aiorg.platform_secrets import load_platform_secrets_from_aws
+
+        load_platform_secrets_from_aws()
+    except Exception:
+        logger.debug("platform secrets preload skipped", exc_info=True)
+
+
+def _get_mangum():
+    global _mangum_handler
+    if _mangum_handler is None:
+        from mangum import Mangum
+
+        from app import app
+
+        _mangum_handler = Mangum(app, lifespan="off")
+    return _mangum_handler
+
+
+def api_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    _load_secrets_safe()
+    assert_prod_runtime_config()
+    return _get_mangum()(event, context)
+
+
+def worker_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    _load_secrets_safe()
+    assert_prod_runtime_config()
+    failures: list[dict[str, str]] = []
+    for record in event.get("Records", []):
+        try:
+            handle_sqs_message(record["body"])
+        except Exception:
+            logger.exception("sqs record failed: %s", record.get("messageId"))
+            failures.append({"itemIdentifier": record["messageId"]})
+    return {"batchItemFailures": failures}
+
+
+def dispatcher_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    _load_secrets_safe()
+    assert_prod_runtime_config()
+    return dispatch_due_work()
+
+
+def migrate_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    _load_secrets_safe()
+    assert_prod_runtime_config()
+    return run_forward_migrations()

@@ -1,0 +1,182 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CloudFormationForAiorgTaggedStacks",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:CreateStack",
+        "cloudformation:UpdateStack",
+        "cloudformation:DeleteStack",
+        "cloudformation:CreateChangeSet",
+        "cloudformation:ExecuteChangeSet",
+        "cloudformation:DeleteChangeSet",
+        "cloudformation:Describe*",
+        "cloudformation:GetTemplate*",
+        "cloudformation:List*",
+        "cloudformation:ValidateTemplate",
+        "cloudformation:TagResource",
+        "cloudformation:UntagResource"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "aiorg"
+        }
+      }
+    },
+    {
+      "Sid": "CdkBootstrapAndAssets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:DeleteBucket*",
+        "s3:Get*",
+        "s3:List*",
+        "s3:Put*",
+        "s3:AbortMultipartUpload",
+        "ssm:GetParameter",
+        "ssm:PutParameter",
+        "ssm:DeleteParameter",
+        "ssm:DescribeParameters",
+        "ecr:*",
+        "kms:CreateKey",
+        "kms:DescribeKey",
+        "kms:CreateGrant",
+        "kms:Decrypt",
+        "kms:Encrypt",
+        "kms:GenerateDataKey*",
+        "kms:TagResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "ProvisionAiorgInfra",
+      "Effect": "Allow",
+      "Action": [
+        "acm:*",
+        "apigateway:*",
+        "budgets:*",
+        "ce:CreateAnomaly*",
+        "ce:DeleteAnomaly*",
+        "ce:Get*",
+        "ce:List*",
+        "ce:TagResource",
+        "ce:UntagResource",
+        "ce:UpdateAnomaly*",
+        "cloudfront:*",
+        "cloudwatch:*",
+        "codedeploy:*",
+        "ec2:*",
+        "events:*",
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:PassRole",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:GetRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "lambda:*",
+        "logs:*",
+        "rds:*",
+        "route53:ChangeResourceRecordSets",
+        "route53:Get*",
+        "route53:List*",
+        "s3:*",
+        "secretsmanager:*",
+        "sns:*",
+        "sqs:*",
+        "sts:GetCallerIdentity"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/Project": "aiorg"
+        }
+      }
+    },
+    {
+      "Sid": "PassRuntimeLambdaRolesOnly",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::371544405947:role/aiorg-api-lambda",
+        "arn:aws:iam::371544405947:role/aiorg-worker-lambda",
+        "arn:aws:iam::371544405947:role/aiorg-website-form-lambda"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": [
+            "lambda.amazonaws.com",
+            "codedeploy.amazonaws.com",
+            "apigateway.amazonaws.com"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyIamEscalationBeyondRuntimeRoles",
+      "Effect": "Deny",
+      "Action": [
+        "iam:PutRolePermissionsBoundary",
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:CreatePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:DeletePolicyVersion",
+        "iam:SetDefaultPolicyVersion"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyPublicAccessWeakening",
+      "Effect": "Deny",
+      "Action": [
+        "s3:PutBucketPublicAccessBlock",
+        "s3:DeletePublicAccessBlock"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {
+          "s3:PublicAccessBlockConfiguration": "true,true,true,true"
+        }
+      }
+    },
+    {
+      "Sid": "DenyCloudTrailAndCeptionlabs",
+      "Effect": "Deny",
+      "Action": ["cloudtrail:*"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyCeptionlabsTaggedMutations",
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Project": "ceptionlabs"
+        }
+      }
+    },
+    {
+      "Sid": "DenyRoleChaining",
+      "Effect": "Deny",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::371544405947:role/aiorg-*",
+      "Condition": {
+        "StringLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::371544405947:role/aiorg-*",
+            "arn:aws:sts::371544405947:assumed-role/aiorg-*/*"
+          ]
+        }
+      }
+    }
+  ]
+}

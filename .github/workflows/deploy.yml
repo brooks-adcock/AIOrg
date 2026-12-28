@@ -1,0 +1,123 @@
+name: Deploy production
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/**"
+      - "devops/prod/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: prod-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  AWS_ACCOUNT_ID: "371544405947"
+  CDK_STACK_NAME: AIOrgProdStack
+  AIORG_PROVISIONER_ROLE_ARN: arn:aws:iam::371544405947:role/aiorg-provisioner
+  AIORG_DEPLOYER_ROLE_ARN: arn:aws:iam::371544405947:role/aiorg-deployer
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: aiorg
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d aiorg"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: UI checks
+        run: |
+          cd services/ui/code && npm ci && npm run lint && npm run build
+      - name: Website build
+        run: |
+          cd services/website/code && npm ci && npm run build
+      - name: Backoffice checks
+        run: |
+          cd services/backoffice/code && npm ci && npm run lint && npm run build
+      - name: API tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+          for f in services/db/migrations/*.sql; do
+            PGPASSWORD=postgres psql -h localhost -U postgres -d aiorg -v ON_ERROR_STOP=1 -f "$f"
+          done
+          pip install -r services/api/requirements.txt
+          DATABASE_URL=postgresql://postgres:postgres@localhost:5432/aiorg \
+          ADMIN_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/aiorg \
+          LLM_BACKEND=local_deterministic AUTH_MODE=dev_bypass APP_ENV=local ALLOW_UNSIGNED_WEBHOOKS=1 \
+            pytest services/api/code
+      - name: CDK synth
+        run: |
+          npm install -g aws-cdk@2
+          python3 -m venv devops/prod/cdk/.venv
+          devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
+          devops/prod/cdk/.venv/bin/python devops/prod/cdk/app.py
+          cd devops/prod/cdk && cdk synth
+
+  deploy:
+    needs: gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install tooling
+        run: |
+          npm install -g aws-cdk@2
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq
+          python3 -m venv devops/prod/cdk/.venv
+          devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
+          chmod +x devops/prod/deploy.sh devops/prod/verify.sh
+      - name: Configure AWS credentials (provisioner)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ env.AIORG_PROVISIONER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-aiorg-provisioner
+      - name: CDK deploy
+        env:
+          GITHUB_ACTIONS: "true"
+        run: |
+          ./devops/prod/deploy.sh --skip-checks --steps infra
+      - name: Configure AWS credentials (deployer)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ env.AIORG_DEPLOYER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-aiorg-deployer
+      - name: Migrate, roll Lambdas, publish SPAs, verify
+        env:
+          GITHUB_ACTIONS: "true"
+          VITE_API_BASE_URL: https://api.aiorg.ceptionlabs.ai
+        run: |
+          ./devops/prod/deploy.sh --skip-checks --steps schema,backend,frontends,verify

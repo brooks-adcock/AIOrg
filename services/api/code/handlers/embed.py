@@ -15,6 +15,7 @@ from aiorg.auth import AuthContext, app_env, get_auth_context
 from aiorg.nodes import has_min_permission, resolve_node_permission
 from aiorg.jsonutil import jsonable
 from aiorg.ratelimit import embed_session_limiter
+from aiorg.security_audit import emit_security_audit
 from aiorg.seed import seed_dogfood
 from aiorg.uuid7 import uuid7
 from specialist_agents.registry import get_handler
@@ -118,10 +119,17 @@ async def create_embed_session(
     origin: str | None = Header(default=None, alias="Origin"),
 ) -> dict[str, Any]:
     callback_url = _tavus_callback_url()
+    ip_address = _client_ip(request)
 
     try:
         tenant_id = await anyio.to_thread.run_sync(_resolve_surface_tenant, body.embed_key)
         if not tenant_id:
+            emit_security_audit(
+                "embed.invalid_key",
+                ip_address=ip_address,
+                outcome="denied",
+                detail={"embed_key": body.embed_key},
+            )
             raise HTTPException(status_code=400, detail="unknown embed_key")
 
         def _load() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -132,14 +140,28 @@ async def create_embed_session(
         allowed = list(surface.get("allowed_origins") or [])
         if allowed:
             if not origin or (origin not in allowed and "*" not in allowed):
+                emit_security_audit(
+                    "embed.origin_denied",
+                    tenant_id=tenant_id,
+                    ip_address=ip_address,
+                    outcome="denied",
+                    detail={"origin": origin, "surface_id": str(surface["id"])},
+                )
                 raise HTTPException(status_code=403, detail="origin not allowed")
         _set_embed_cors(response, origin, allowed)
 
         rate_cfg = surface.get("rate_limit_config") or {}
         rate = float(rate_cfg.get("requests_per_minute", 5))
         burst = float(rate_cfg.get("burst", rate))
-        key = f"{surface['id']}:{_client_ip(request)}"
+        key = f"{surface['id']}:{ip_address}"
         if not embed_session_limiter.allow(key, rate_per_minute=rate, burst=burst):
+            emit_security_audit(
+                "embed.rate_limited",
+                tenant_id=tenant_id,
+                ip_address=ip_address,
+                outcome="denied",
+                detail={"surface_id": str(surface["id"])},
+            )
             raise HTTPException(status_code=429, detail="rate limit exceeded")
 
         handler = get_handler(version["handler_ref"])
@@ -228,6 +250,12 @@ async def tavus_webhook(
 ) -> dict[str, Any]:
     body = await request.body()
     if not verify_tavus_signature(body, x_tavus_signature):
+        emit_security_audit(
+            "webhook.tavus_invalid_signature",
+            ip_address=_client_ip(request),
+            outcome="denied",
+            detail={"has_signature": bool(x_tavus_signature)},
+        )
         raise HTTPException(status_code=401, detail="invalid signature")
 
     try:

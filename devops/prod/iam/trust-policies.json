@@ -1,0 +1,136 @@
+{
+  "aiorg-provisioning-supervisor": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "AllowSsoHumansOnly",
+        "Effect": "Allow",
+        "Principal": {
+          "AWS": "arn:aws:iam::371544405947:root"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringLike": {
+            "aws:PrincipalArn": "arn:aws:sts::371544405947:assumed-role/AWSReservedSSO_*/*"
+          }
+        }
+      },
+      {
+        "Sid": "DenyRoleChaining",
+        "Effect": "Deny",
+        "Principal": {
+          "AWS": "*"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringLike": {
+            "aws:PrincipalArn": [
+              "arn:aws:iam::371544405947:role/aiorg-*",
+              "arn:aws:sts::371544405947:assumed-role/aiorg-*/*"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "aiorg-provisioner": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "AllowSsoHumans",
+        "Effect": "Allow",
+        "Principal": {
+          "AWS": "arn:aws:iam::371544405947:root"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringLike": {
+            "aws:PrincipalArn": "arn:aws:sts::371544405947:assumed-role/AWSReservedSSO_*/*"
+          }
+        }
+      },
+      {
+        "Sid": "AllowGitHubOidCMainOnly",
+        "Effect": "Allow",
+        "Principal": {
+          "Federated": "arn:aws:iam::371544405947:oidc-provider/token.actions.githubusercontent.com"
+        },
+        "Action": "sts:AssumeRoleWithWebIdentity",
+        "Condition": {
+          "StringEquals": {
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+          },
+          "StringLike": {
+            "token.actions.githubusercontent.com:sub": "repo:brooks-adcock/AIOrg:ref:refs/heads/main"
+          }
+        }
+      },
+      {
+        "Sid": "DenyRoleChaining",
+        "Effect": "Deny",
+        "Principal": {
+          "AWS": "*"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringLike": {
+            "aws:PrincipalArn": [
+              "arn:aws:iam::371544405947:role/aiorg-*",
+              "arn:aws:sts::371544405947:assumed-role/aiorg-*/*"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "aiorg-deployer": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "AllowSsoHumans",
+        "Effect": "Allow",
+        "Principal": {
+          "AWS": "arn:aws:iam::371544405947:root"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringLike": {
+            "aws:PrincipalArn": "arn:aws:sts::371544405947:assumed-role/AWSReservedSSO_*/*"
+          }
+        }
+      },
+      {
+        "Sid": "AllowGitHubOidCMainOnly",
+        "Effect": "Allow",
+        "Principal": {
+          "Federated": "arn:aws:iam::371544405947:oidc-provider/token.actions.githubusercontent.com"
+        },
+        "Action": "sts:AssumeRoleWithWebIdentity",
+        "Condition": {
+          "StringEquals": {
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+          },
+          "StringLike": {
+            "token.actions.githubusercontent.com:sub": "repo:brooks-adcock/AIOrg:ref:refs/heads/main"
+          }
+        }
+      },
+      {
+        "Sid": "DenyRoleChaining",
+        "Effect": "Deny",
+        "Principal": {
+          "AWS": "*"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringLike": {
+            "aws:PrincipalArn": [
+              "arn:aws:iam::371544405947:role/aiorg-*",
+              "arn:aws:sts::371544405947:assumed-role/aiorg-*/*"
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
