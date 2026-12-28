@@ -75,7 +75,7 @@ A **Connection Secrets** item in the left-hand menu (replacing `Connectors`) is 
 
 A **Users & Access** item in the left-hand menu (just above `Usage & Billing`) is open to **all signed-in users**, with admin-only controls gated by `is_admin`. It organizes tenant identity, RBAC, external MCP connection, and API access in three tabs—see **`docs/prd/mcp.md`** for protocol and tool detail:
 
-- **`Groups & Permissions`:** Tenant Admins invite/manage users, create RBAC groups, assign members (feeding swimlane and node `Access` tabs), and configure Auth0 Enterprise SSO; other users see a read-only **My Access** summary. Auth0 Organizations (`org_id`) owns authentication, invitations, and SSO; AIOrg Postgres (`rbac_groups`, `rbac_group_members`) owns tenant groups and swimlane/node permissions (`minimum | view | edit | admin`), with optional SSO IdP group-claim mapping. See `docs/architecture/auth.md` for the Auth0 vs. Postgres boundary and permission resolution.
+- **`Groups & Permissions`:** Tenant Admins manage the **team directory** (`tenant_users`), **pending invitations** (`tenant_invitations` + Auth0 Organization invitations), and **Enterprise SSO connections** (`tenant_sso_connections` / Auth0 Organization Connections, including self-service SSO setup tickets), create RBAC groups (with optional `idp_group_name` for IdP `groups` claim sync), assign members (feeding swimlane and node `Access` tabs), and remove members (revoking Auth0 Organization membership, `rbac_group_members`, and the user's active MCP OAuth grants and Personal API Keys in that tenant). Other users see a read-only **My Access** summary. Auth0 Organizations (`org_id` → `tenants.auth0_org_id`) own authentication, invitations, and SSO; AIOrg Postgres owns tenant groups and swimlane/node permissions (`minimum | view | edit | admin`). See `docs/architecture/auth.md`.
 - **`MCP Access`:** **Connect Card** (Cursor deeplink + MCP URL), personal OAuth 2.1 grants (revoke), and—for admins—a **3-way tenant MCP policy** (`disabled | read_only | read_write`) plus org-wide grant audit/revoke.
 - **`API & Docs`:** Personal API Keys (`aiorg_pat_…`), embedded OpenAPI explorer and `/docs` launcher, and—for admins—a **3-way tenant API policy** plus org-wide key audit/revoke.
 
@@ -121,6 +121,17 @@ AIOrg is sold on metered consumption. Tenants hold a prepaid balance denominated
 ### Ception Labs backoffice (`services/backoffice`)
 
 Standalone React/Vite SPA for Ception Labs staff only — **`http://localhost:3002`** locally, **`https://backoffice.aiorg.ceptionlabs.ai`** in production — so customer bundles on `app.aiorg.ceptionlabs.ai` never ship backoffice routes, COGS tables, or margin controls. The console exposes platform P&L (prepaid cash, token liability, earned consumption, metered COGS, gross profit, **`Project=aiorg`** AWS Cost Explorer and **$50** monthly budget insight), materialized `provider_base_costs` view/edit/sync, global default and per-tenant `margin_pct`, manual token adjustments, tenant **flag for deletion / restore / purge** (§9.5 lifecycle), and an append-only **audit log** (mandatory `reason` on every mutation).
+
+#### Early Access tenant enablement & starter credit
+
+During **Early Access**, public self-signup is off by default (`platform_billing_settings.allow_self_signup = false`; Auth0 database `disable_signup = true`). Ception Labs staff provision customer tenants from **Tenants & Lifecycle** via `POST /v1/backoffice/tenants` (`name`, `slug`, optional per-tenant `initial_tokens`, optional initial admin `admin_email`, `blueprint_slug`, mandatory `reason`). Provisioning:
+
+1. Creates an active `tenants` row (`token_balance = 0`) and Auth0 Organization (`tenants.auth0_org_id`).
+2. Materializes a **Clean Starter Org Graph** from declarative blueprint **`b2b_saas_default`** (standard departments, default RBAC groups, starter nodes/wiring/guidance, **`Agent Supervisor` enabled**, **empty collections**, non-supervisor agents **off**), wiping bootstrap usage ledger rows from seed commits.
+3. Credits `initial_tokens` (defaulting to **`default_starter_tokens`**, currently **`1,000,000` AIOrg Tokens = `$100.00`**) through the normal `billing_ledger_entries` / `seed_grant` mechanism.
+4. When `admin_email` is set, stores a pending `tenant_invitations` row (pre-assigned to `admins`) and sends an Auth0 Organization invitation.
+
+Staff edit **`default_starter_tokens`** and the post-EA **`allow_self_signup`** toggle under platform onboarding settings (`GET/PATCH /v1/backoffice/signup-settings`, mandatory `reason`). When `allow_self_signup = true`, authenticated users without an `org_id` may self-create a tenant via `POST /v1/onboarding/tenant` (same clean blueprint + `default_starter_tokens` credit). `GET /v1/auth/config` exposes `allow_self_signup`, `default_starter_tokens`, and `available_blueprints` to the customer SPA.
 
 ### Customer metering (future)
 

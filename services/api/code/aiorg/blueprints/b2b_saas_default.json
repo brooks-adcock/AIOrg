@@ -1,0 +1,468 @@
+{
+  "slug": "b2b_saas_default",
+  "name": "B2B SaaS Default",
+  "description": "Standard B2B SaaS operational map with Sales, Marketing, Product, Engineering, CX, and Operations starter nodes, empty collections, and Agent Supervisor.",
+  "contexts": [
+    {
+      "path": "sales/sdr-enablement",
+      "node_kind": "guidance",
+      "title": "SDR Enablement",
+      "subtitle": "Talking points the inbound SDR uses on calls",
+      "department": "sales",
+      "markdown": "# SDR Enablement\n\nStarter enablement for inbound qualification: product positioning, ICP, pricing tiers, and objection handling.\n"
+    },
+    {
+      "path": "cx/support-guidance",
+      "node_kind": "guidance",
+      "title": "Support Guidance",
+      "subtitle": "How in-app support should answer customer questions",
+      "department": "cx",
+      "markdown": "# Support Guidance\n\nGround answers in shipped product behavior. Escalate defects and account-risk signals to CX leadership.\n"
+    },
+    {
+      "path": "product/product-strategy",
+      "node_kind": "guidance",
+      "title": "Product Strategy",
+      "subtitle": "Steers product priorities and direction",
+      "department": "product",
+      "markdown": "# Product Strategy\n\nDocument target segments, strategic bets, and quarterly outcomes that steer the roadmap.\n"
+    },
+    {
+      "path": "engineering/engineering-standards",
+      "node_kind": "guidance",
+      "title": "Engineering Standards",
+      "subtitle": "Steers how engineering plans and implements work",
+      "department": "engineering",
+      "markdown": "# Engineering Standards\n\nArchitecture, testing, security, and release conventions for implementation-ready stories.\n"
+    },
+    {
+      "path": "marketing/brand-guidelines",
+      "node_kind": "guidance",
+      "title": "Brand Guidelines",
+      "subtitle": "Voice, tone, and visual standards for customer-facing assets",
+      "department": "marketing",
+      "markdown": "# Brand Guidelines\n\nDefine voice, tone, and positioning guardrails for marketing and sales content.\n"
+    },
+    {
+      "path": "raw/prospect-calls",
+      "node_kind": "collection",
+      "title": "Account & Prospect Conversations",
+      "subtitle": "Transcripts of prospect and customer calls",
+      "department": "sales",
+      "collection_mode": "append_only"
+    },
+    {
+      "path": "cx/call-notes",
+      "node_kind": "collection",
+      "title": "CX Call Notes",
+      "subtitle": "Success factors, friction, and risks observed on calls",
+      "department": "cx",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "product/call-notes",
+      "node_kind": "collection",
+      "title": "Product Call Notes",
+      "subtitle": "Product gaps, bugs, and strategic opportunities observed on calls",
+      "department": "product",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "sales/call-notes",
+      "node_kind": "collection",
+      "title": "Account Call Notes",
+      "subtitle": "Revenue, relationship, and deal signals observed on calls",
+      "department": "sales",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "product/prds",
+      "node_kind": "collection",
+      "title": "PRDs",
+      "subtitle": "Product requirements for upcoming work",
+      "department": "product",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "engineering/stories",
+      "node_kind": "collection",
+      "title": "Stories",
+      "subtitle": "Engineering work items broken out of PRDs",
+      "department": "engineering",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "engineering/bugs",
+      "node_kind": "collection",
+      "title": "Bugs",
+      "subtitle": "Prioritized product defects triaged from customer issues",
+      "department": "engineering",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "engineering/release-notes",
+      "node_kind": "collection",
+      "title": "Release Notes",
+      "subtitle": "Notes on what shipped, for customers and staff",
+      "department": "engineering",
+      "collection_mode": "append_only"
+    },
+    {
+      "path": "sales/closed-won-handoffs",
+      "node_kind": "collection",
+      "title": "Closed-Won Handoffs",
+      "subtitle": "Sales-to-CS handoff for each newly won account",
+      "department": "sales",
+      "collection_mode": "append_only"
+    },
+    {
+      "path": "sales/account-actions",
+      "node_kind": "collection",
+      "title": "Account Actions",
+      "subtitle": "Queued outreach, QBRs, and follow-ups",
+      "department": "sales",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "cx/escalations",
+      "node_kind": "collection",
+      "title": "Escalations",
+      "subtitle": "Tickets that need engineering or a human owner",
+      "department": "cx",
+      "collection_mode": "keyed"
+    },
+    {
+      "path": "cx/voice-of-customer",
+      "node_kind": "document",
+      "title": "Voice of Customer",
+      "subtitle": "Top recurring pain points and themes from customer calls",
+      "department": "cx",
+      "markdown": "# Voice of Customer\n\nSummarize recurring customer pain points, requests, and sentiment themes from call notes.\n"
+    },
+    {
+      "path": "product/roadmap",
+      "node_kind": "document",
+      "title": "Product Roadmap",
+      "subtitle": "Near-term priorities and planned outcomes",
+      "department": "product",
+      "markdown": "# Product Roadmap\n\nOutline quarterly themes, committed outcomes, and exploratory bets.\n"
+    },
+    {
+      "path": "marketing/competitive-intel",
+      "node_kind": "document",
+      "title": "Competitive Intelligence",
+      "subtitle": "How competitors compare with our product",
+      "department": "marketing",
+      "markdown": "# Competitive Intelligence\n\nTrack competitor positioning, packaging, and differentiation versus our product.\n"
+    }
+  ],
+  "agents": [
+    {
+      "slug": "inbound-sdr",
+      "name": "Inbound SDR",
+      "department": "sales",
+      "executor_kind": "specialist",
+      "handler_ref": "specialist.tavus_sdr",
+      "subtitle": "Qualifies inbound prospects and saves the call",
+      "is_enabled": false,
+      "source_paths": ["sales/sdr-enablement"],
+      "output_context_paths": ["raw/prospect-calls"]
+    },
+    {
+      "slug": "in-app-ai-support",
+      "name": "In-App AI Support",
+      "department": "cx",
+      "executor_kind": "specialist",
+      "handler_ref": "specialist.tavus_support",
+      "subtitle": "Answers customers in-app using support guidance",
+      "is_enabled": false,
+      "source_paths": ["cx/support-guidance"],
+      "output_context_paths": ["cx/escalations"]
+    },
+    {
+      "slug": "cx-ear",
+      "name": "CX Ear",
+      "department": "cx",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "You are a senior Customer Experience leader reviewing call transcripts in Account & Prospect Conversations. Emit keyed CX call notes with evidence-backed bullets and verbatim quotes.",
+      "subtitle": "Extracts CX success factors and risks from calls",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["raw/prospect-calls"],
+      "output_context_paths": ["cx/call-notes"]
+    },
+    {
+      "slug": "product-ear",
+      "name": "Product Ear",
+      "department": "product",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "You are a Principal Product Manager reviewing call transcripts. Emit keyed product call notes separating gaps, bugs, and strategic opportunities with supporting quotes.",
+      "subtitle": "Extracts product gaps, bugs, and opportunities from calls",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["raw/prospect-calls"],
+      "output_context_paths": ["product/call-notes"]
+    },
+    {
+      "slug": "account-ear",
+      "name": "Account Ear",
+      "department": "sales",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "You are a strategic Account Executive reviewing call transcripts. Emit keyed account call notes covering commercial signals, stakeholders, and next steps with quotes.",
+      "subtitle": "Extracts revenue and relationship signals from calls",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["raw/prospect-calls"],
+      "output_context_paths": ["sales/call-notes"]
+    },
+    {
+      "slug": "cx-evangelist",
+      "name": "CX Evangelist",
+      "department": "cx",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Summarize the top recurring customer pain points from CX call notes into the Voice of Customer document.",
+      "subtitle": "Collects the top pain points from customer calls",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["cx/call-notes"],
+      "output_context_paths": ["cx/voice-of-customer"]
+    },
+    {
+      "slug": "product-researcher",
+      "name": "Product Researcher",
+      "department": "product",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Analyze product call notes and CRM context to surface product gaps, win/loss themes, and roadmap inputs.",
+      "subtitle": "Finds product gaps and themes in calls and CRM",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["product/call-notes", "crm/accounts", "crm/opportunities"],
+      "output_context_paths": ["product/roadmap"]
+    },
+    {
+      "slug": "bug-triage",
+      "name": "Bug Triage",
+      "department": "engineering",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Turn escalations and product call notes into prioritized bugs with severity and reproduction clues.",
+      "subtitle": "Turns escalations and call notes into prioritized bugs",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["cx/escalations", "product/call-notes"],
+      "output_context_paths": ["engineering/bugs"]
+    },
+    {
+      "slug": "account-updater",
+      "name": "Account Updater",
+      "department": "sales",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Update CRM account relationship health and context from account call notes.",
+      "subtitle": "Updates account health and context from calls",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["sales/call-notes"],
+      "output_context_paths": ["crm/accounts"]
+    },
+    {
+      "slug": "opportunity-updater",
+      "name": "Opportunity Updater",
+      "department": "sales",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Track deal progress and blockers from account call notes and CRM accounts.",
+      "subtitle": "Tracks deal progress and blockers from calls",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["sales/call-notes", "crm/accounts"],
+      "output_context_paths": ["crm/opportunities"]
+    },
+    {
+      "slug": "competitive-researcher",
+      "name": "Competitive Researcher",
+      "department": "marketing",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Compare competitors using product strategy, roadmap context, and live web search.",
+      "subtitle": "Compares competitors using strategy and web search",
+      "allow_internet_access": true,
+      "is_enabled": false,
+      "source_paths": ["product/product-strategy", "product/roadmap"],
+      "output_context_paths": ["marketing/competitive-intel"]
+    },
+    {
+      "slug": "engineering-planning",
+      "name": "Engineering Planning",
+      "department": "engineering",
+      "executor_kind": "llm",
+      "model": "claude-sonnet-4-6",
+      "prompt": "Turn prioritized PRDs and bugs into implementation-ready engineering stories that follow Engineering Standards.",
+      "subtitle": "Turns PRDs and bugs into standards-aligned stories",
+      "allow_internet_access": false,
+      "is_enabled": false,
+      "source_paths": ["product/prds", "engineering/bugs", "engineering/engineering-standards"],
+      "output_context_paths": ["engineering/stories"]
+    },
+    {
+      "slug": "gong-pull",
+      "name": "Gong Pull",
+      "department": "sales",
+      "executor_kind": "python_connector",
+      "connector_type": "gong",
+      "subtitle": "Pulls Gong transcripts into prospect conversations",
+      "is_enabled": false,
+      "source_paths": [],
+      "output_context_paths": ["raw/prospect-calls"]
+    },
+    {
+      "slug": "salesforce-pull",
+      "name": "Salesforce Pull",
+      "department": "sales",
+      "executor_kind": "python_connector",
+      "connector_type": "salesforce",
+      "subtitle": "Pulls accounts and opportunities from Salesforce",
+      "is_enabled": false,
+      "source_paths": [],
+      "output_context_paths": ["crm/accounts", "crm/opportunities"]
+    },
+    {
+      "slug": "agent-supervisor",
+      "name": "Agent Supervisor",
+      "department": "operations",
+      "executor_kind": "specialist",
+      "handler_ref": "specialist.agent_supervisor",
+      "subtitle": "Monitors prompts, runs, calls, and CRM state across the organization",
+      "is_enabled": true,
+      "source_paths": [],
+      "output_context_paths": []
+    }
+  ],
+  "rbac_groups": [
+    {
+      "slug": "admins",
+      "name": "Admins",
+      "description": "Full organization and access administration",
+      "is_tenant_admin": true,
+      "can_manage_secrets": true,
+      "swimlane_permissions": {
+        "sales": "admin",
+        "marketing": "admin",
+        "product": "admin",
+        "engineering": "admin",
+        "cx": "admin",
+        "operations": "admin"
+      }
+    },
+    {
+      "slug": "security-it",
+      "name": "IT & Security",
+      "description": "Manages external connection secrets and SSO",
+      "is_tenant_admin": false,
+      "can_manage_secrets": true,
+      "swimlane_permissions": {
+        "sales": "view",
+        "marketing": "view",
+        "product": "view",
+        "engineering": "view",
+        "cx": "view",
+        "operations": "view"
+      }
+    },
+    {
+      "slug": "sales",
+      "name": "Sales",
+      "description": "Sales swimlane contributors",
+      "is_tenant_admin": false,
+      "can_manage_secrets": false,
+      "swimlane_permissions": {
+        "sales": "edit",
+        "marketing": "view",
+        "product": "view",
+        "engineering": "view",
+        "cx": "view",
+        "operations": "view"
+      }
+    },
+    {
+      "slug": "marketing",
+      "name": "Marketing",
+      "description": "Marketing swimlane contributors",
+      "is_tenant_admin": false,
+      "can_manage_secrets": false,
+      "swimlane_permissions": {
+        "sales": "view",
+        "marketing": "edit",
+        "product": "view",
+        "engineering": "view",
+        "cx": "view",
+        "operations": "view"
+      }
+    },
+    {
+      "slug": "product",
+      "name": "Product",
+      "description": "Product swimlane contributors",
+      "is_tenant_admin": false,
+      "can_manage_secrets": false,
+      "swimlane_permissions": {
+        "sales": "view",
+        "marketing": "view",
+        "product": "edit",
+        "engineering": "view",
+        "cx": "view",
+        "operations": "view"
+      }
+    },
+    {
+      "slug": "engineering",
+      "name": "Engineering",
+      "description": "Engineering swimlane contributors",
+      "is_tenant_admin": false,
+      "can_manage_secrets": false,
+      "swimlane_permissions": {
+        "sales": "view",
+        "marketing": "view",
+        "product": "view",
+        "engineering": "edit",
+        "cx": "view",
+        "operations": "view"
+      }
+    },
+    {
+      "slug": "cx",
+      "name": "Customer Experience",
+      "description": "Customer Experience swimlane contributors",
+      "is_tenant_admin": false,
+      "can_manage_secrets": false,
+      "swimlane_permissions": {
+        "sales": "view",
+        "marketing": "view",
+        "product": "view",
+        "engineering": "view",
+        "cx": "edit",
+        "operations": "view"
+      }
+    },
+    {
+      "slug": "operations",
+      "name": "Operations",
+      "description": "Operations swimlane contributors",
+      "is_tenant_admin": false,
+      "can_manage_secrets": false,
+      "swimlane_permissions": {
+        "sales": "view",
+        "marketing": "view",
+        "product": "view",
+        "engineering": "view",
+        "cx": "view",
+        "operations": "edit"
+      }
+    }
+  ]
+}

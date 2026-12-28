@@ -103,10 +103,50 @@ export type MarginsResponse = {
   tenant_margin_overrides: MarginOverrideRow[]
 }
 
+export type BlueprintOption = { slug: string; name: string; description?: string }
+
+export type SignupSettingsResponse = {
+  default_starter_tokens: number
+  allow_self_signup: boolean
+  available_blueprints: BlueprintOption[]
+  updated_at?: string | null
+  updated_by?: string | null
+}
+
+export type UpdateSignupSettingsPayload = {
+  default_starter_tokens?: number
+  allow_self_signup?: boolean
+  reason: string
+}
+
+export type CreateBackofficeTenantPayload = {
+  name: string
+  slug: string
+  initial_tokens?: number
+  admin_email?: string
+  blueprint_slug?: string
+  reason: string
+}
+
+export type CreateBackofficeTenantResponse = {
+  tenant_id: string
+  slug: string
+  name: string
+  auth0_org_id?: string | null
+  token_balance: number
+  blueprint_slug?: string
+  initial_invitation?: {
+    invitation_id?: string
+    email?: string
+    invite_url?: string | null
+  } | null
+}
+
 export type TenantSummary = {
   tenant_id: string
   slug: string
   name: string
+  auth0_org_id?: string | null
   status: 'active' | 'flagged_for_deletion' | 'purged' | string
   token_balance: number
   margin_pct: number | null
@@ -160,6 +200,7 @@ export type TenantDetail = {
   tenant_id: string
   slug: string
   name: string
+  auth0_org_id?: string | null
   status: 'active' | 'flagged_for_deletion' | 'purged' | string
   token_balance: number
   margin_pct: number | null
@@ -184,13 +225,24 @@ export type TenantDetail = {
   recent_audit_log: AuditEntry[]
 }
 
+let backofficeTokenGetter: (() => Promise<string>) | null = null
+
+export function setBackofficeTokenGetter(getter: (() => Promise<string>) | null) {
+  backofficeTokenGetter = getter
+}
+
 export async function apiFetch<T>(
   path: string,
   staffEmail: string,
   init?: RequestInit,
 ): Promise<T> {
   const headers = new Headers(init?.headers)
-  headers.set('X-Backoffice-Staff', staffEmail)
+  if (backofficeTokenGetter) {
+    const token = await backofficeTokenGetter()
+    headers.set('Authorization', `Bearer ${token}`)
+  } else {
+    headers.set('X-Backoffice-Staff', staffEmail)
+  }
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
@@ -212,4 +264,28 @@ export async function apiFetch<T>(
     throw new Error(detail)
   }
   return parsed as T
+}
+
+export function fetchSignupSettings(staffEmail: string): Promise<SignupSettingsResponse> {
+  return apiFetch<SignupSettingsResponse>('/v1/backoffice/signup-settings', staffEmail)
+}
+
+export function updateSignupSettings(
+  staffEmail: string,
+  payload: UpdateSignupSettingsPayload,
+): Promise<SignupSettingsResponse> {
+  return apiFetch<SignupSettingsResponse>('/v1/backoffice/signup-settings', staffEmail, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function createBackofficeTenant(
+  staffEmail: string,
+  payload: CreateBackofficeTenantPayload,
+): Promise<CreateBackofficeTenantResponse> {
+  return apiFetch<CreateBackofficeTenantResponse>('/v1/backoffice/tenants', staffEmail, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }

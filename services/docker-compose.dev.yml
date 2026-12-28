@@ -14,6 +14,10 @@ services:
     environment:
       - CHOKIDAR_USEPOLLING=true
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
+      - VITE_AUTH_MODE=${VITE_AUTH_MODE:-dev_bypass}
+      - VITE_AUTH0_DOMAIN=${VITE_AUTH0_DOMAIN:-}
+      - VITE_AUTH0_CLIENT_ID=${VITE_AUTH0_CLIENT_ID:-}
+      - VITE_AUTH0_AUDIENCE=${VITE_AUTH0_AUDIENCE:-https://api.aiorg.ceptionlabs.ai}
 
   website:
   # profiles: ["disabled"] # Uncomment to turn off
@@ -44,6 +48,10 @@ services:
       - CHOKIDAR_USEPOLLING=true
       - VITE_API_BASE_URL=${VITE_API_BASE_URL}
       - VITE_BACKOFFICE_STAFF_EMAIL=${VITE_BACKOFFICE_STAFF_EMAIL:-brooks@ceptionlabs.ai}
+      - VITE_BACKOFFICE_AUTH_MODE=${VITE_BACKOFFICE_AUTH_MODE:-dev_bypass}
+      - VITE_BACKOFFICE_AUTH0_DOMAIN=${VITE_BACKOFFICE_AUTH0_DOMAIN:-}
+      - VITE_BACKOFFICE_AUTH0_CLIENT_ID=${VITE_BACKOFFICE_AUTH0_CLIENT_ID:-}
+      - VITE_BACKOFFICE_AUTH0_AUDIENCE=${VITE_BACKOFFICE_AUTH0_AUDIENCE:-aiorg-backoffice}
 
   api:
   # profiles: ["disabled"] # Uncomment to turn off
@@ -81,6 +89,15 @@ services:
       - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY}
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
       - BACKOFFICE_STAFF_ALLOWLIST=${BACKOFFICE_STAFF_ALLOWLIST:-brooks@ceptionlabs.ai,dev-staff}
+      - AUTH0_DOMAIN=${AUTH0_DOMAIN:-}
+      - AUTH0_AUDIENCE=${AUTH0_AUDIENCE:-https://api.aiorg.ceptionlabs.ai}
+      - AUTH0_CLIENT_ID=${AUTH0_CLIENT_ID:-}
+      - AUTH0_MGMT_CLIENT_ID=${AUTH0_MGMT_CLIENT_ID:-}
+      - AUTH0_MGMT_CLIENT_SECRET=${AUTH0_MGMT_CLIENT_SECRET:-}
+      - BACKOFFICE_AUTH_MODE=${BACKOFFICE_AUTH_MODE:-dev_bypass}
+      - BACKOFFICE_AUTH0_DOMAIN=${BACKOFFICE_AUTH0_DOMAIN:-}
+      - BACKOFFICE_AUTH0_AUDIENCE=${BACKOFFICE_AUTH0_AUDIENCE:-aiorg-backoffice}
+      - BACKOFFICE_AUTH0_CLIENT_ID=${BACKOFFICE_AUTH0_CLIENT_ID:-}
     depends_on:
       - db
       - minio

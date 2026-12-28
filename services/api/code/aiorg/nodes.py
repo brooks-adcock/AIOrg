@@ -10,10 +10,12 @@ from uuid import UUID
 from psycopg.errors import CheckViolation, UniqueViolation
 
 from aiorg import blobs, commit, db, sme, supervisor
-from aiorg.metering import usage_meter
-from aiorg.auth import AuthContext
+from aiorg.auth import AuthContext, auth_mode
+from aiorg.directory import assert_tenant_has_admin_after
 from aiorg.llm import get_llm_runtime
+from aiorg.metering import usage_meter
 from aiorg.secrets import SUPPORTED_CONNECTOR_TYPES
+from aiorg.security_audit import emit_security_audit
 from aiorg.uuid7 import uuid7
 from specialist_agents.tavus_sdr import DEFAULT_FACE_ID
 
@@ -807,6 +809,13 @@ def _membership_groups(conn, *, tenant_id: UUID, user_id: str) -> list[dict[str,
         return cur.fetchall()
 
 
+def _normalize_idp_group_name(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
 def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
     if auth.group_ids:
         with conn.cursor() as cur:
@@ -823,6 +832,7 @@ def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
     else:
         group_rows = _membership_groups(conn, tenant_id=auth.tenant_id, user_id=auth.actor_id)
 
+    swimlane_perms = resolve_swimlane_permissions(conn, auth=auth)
     return {
         "actor_id": auth.actor_id,
         "tenant_id": str(auth.tenant_id),
@@ -839,7 +849,14 @@ def get_rbac_me(conn, *, auth: AuthContext) -> dict[str, Any]:
             }
             for row in group_rows
         ],
-        "swimlane_permissions": resolve_swimlane_permissions(conn, auth=auth),
+        "swimlane_permissions": swimlane_perms,
+        "user_id": auth.actor_id,
+        "email": auth.email,
+        "display_name": auth.display_name,
+        "is_tenant_admin": auth.is_admin,
+        "group_slugs": list(auth.group_slugs),
+        "department_permissions": swimlane_perms,
+        "auth_mode": auth_mode(),
     }
 
 
@@ -921,7 +938,7 @@ def create_rbac_group(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[
     slug = str(body["slug"]).strip()
     name = str(body["name"]).strip()
     description = str(body.get("description") or "")
-    idp_group_name = body.get("idp_group_name")
+    idp_group_name = _normalize_idp_group_name(body.get("idp_group_name"))
     is_tenant_admin = bool(body.get("is_tenant_admin", False))
     can_manage_secrets = bool(body.get("can_manage_secrets", False)) or is_tenant_admin
 
@@ -972,6 +989,12 @@ def create_rbac_group(conn, *, auth: AuthContext, body: dict[str, Any]) -> dict[
                 (auth.tenant_id, group_id, department, permission_level),
             )
 
+    emit_security_audit(
+        "rbac.group.created",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"group_id": str(group_id), "slug": slug},
+    )
     groups = list_rbac_groups(conn, tenant_id=auth.tenant_id)
     created = next(g for g in groups if g["id"] == str(group_id))
     return created
@@ -990,7 +1013,7 @@ def patch_rbac_group(
     with conn.cursor() as cur:
         cur.execute(
             """
-            select id, slug from rbac_groups
+            select id, slug, is_tenant_admin from rbac_groups
             where tenant_id = %s and id = %s
             for update
             """,
@@ -1000,12 +1023,42 @@ def patch_rbac_group(
         if not row:
             raise NodeNotFoundError(f"group not found: {group_id}")
 
+        if "is_tenant_admin" in body or "members" in body:
+            cur.execute(
+                """
+                select user_id from rbac_group_members
+                where tenant_id = %s and group_id = %s
+                order by user_id
+                """,
+                (auth.tenant_id, group_id),
+            )
+            current_members = [member_row["user_id"] for member_row in cur.fetchall()]
+            new_is_admin = (
+                bool(body["is_tenant_admin"])
+                if "is_tenant_admin" in body and body["is_tenant_admin"] is not None
+                else bool(row["is_tenant_admin"])
+            )
+            if "members" in body and body["members"] is not None:
+                new_members = [str(user_id) for user_id in body["members"]]
+            else:
+                new_members = current_members
+            assert_tenant_has_admin_after(
+                conn,
+                tenant_id=auth.tenant_id,
+                replaced_group_id=group_id,
+                replaced_group_is_admin=new_is_admin,
+                replaced_group_members=new_members,
+            )
+
         updates: list[str] = []
         params: list[Any] = []
-        for field in ("name", "description", "idp_group_name"):
+        for field in ("name", "description"):
             if field in body and body[field] is not None:
                 updates.append(f"{field} = %s")
                 params.append(body[field])
+        if "idp_group_name" in body:
+            updates.append("idp_group_name = %s")
+            params.append(_normalize_idp_group_name(body["idp_group_name"]))
         if "is_tenant_admin" in body and body["is_tenant_admin"] is not None:
             updates.append("is_tenant_admin = %s")
             params.append(bool(body["is_tenant_admin"]))
@@ -1049,6 +1102,12 @@ def patch_rbac_group(
                     (auth.tenant_id, group_id, department, permission_level),
                 )
 
+    emit_security_audit(
+        "rbac.group.updated",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"group_id": str(group_id), "slug": row["slug"]},
+    )
     groups = list_rbac_groups(conn, tenant_id=auth.tenant_id)
     return next(g for g in groups if g["id"] == str(group_id))
 
@@ -1067,10 +1126,21 @@ def delete_rbac_group(conn, *, auth: AuthContext, group_id: UUID) -> dict[str, A
             raise NodeNotFoundError(f"group not found: {group_id}")
         if row["slug"] == "admins":
             raise NodeValidationError("admins group cannot be deleted")
+        assert_tenant_has_admin_after(
+            conn,
+            tenant_id=auth.tenant_id,
+            deleted_group_id=group_id,
+        )
         cur.execute(
             "delete from rbac_groups where tenant_id = %s and id = %s",
             (auth.tenant_id, group_id),
         )
+    emit_security_audit(
+        "rbac.group.deleted",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        detail={"group_id": str(group_id), "slug": row["slug"]},
+    )
     return {"ok": True, "deleted_group_id": str(group_id)}
 
 
@@ -2189,6 +2259,16 @@ def create_agent(
 
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
     sme.sync_agent_sme_flag(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    if connection_id:
+        emit_security_audit(
+            "secrets.attached",
+            tenant_id=auth.tenant_id,
+            actor_id=auth.actor_id,
+            detail={
+                "agent_id": str(agent_id),
+                "connection_id": str(connection_id),
+            },
+        )
     return get_agent_detail(conn, auth=auth, agent_id=agent_id)
 
 
@@ -2765,6 +2845,16 @@ def create_agent_version(
             )
     recompute_agent_dependencies(conn, tenant_id=auth.tenant_id)
     sme.sync_agent_sme_flag(conn, tenant_id=auth.tenant_id, agent_id=agent_id)
+    if new_connection_id:
+        emit_security_audit(
+            "secrets.attached",
+            tenant_id=auth.tenant_id,
+            actor_id=auth.actor_id,
+            detail={
+                "agent_id": str(agent_id),
+                "connection_id": str(new_connection_id),
+            },
+        )
     return {
         "agent_id": str(agent_id),
         "agent_version_id": str(new_version_id),

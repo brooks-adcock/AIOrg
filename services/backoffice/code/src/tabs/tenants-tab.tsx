@@ -14,6 +14,7 @@ import {
 } from '../components/ui/primitives'
 import {
   apiFetch,
+  fetchSignupSettings,
   type StatusBanner,
   type TenantDetail,
   type TenantSummary,
@@ -26,6 +27,8 @@ import {
   reasonValid,
 } from '../lib/format'
 import { cn } from '../lib/utils'
+import { CreateTenantCard } from './create-tenant-card'
+import { SignupSettingsCard } from './signup-settings-card'
 
 export function TenantsTab({
   staffEmail,
@@ -51,6 +54,11 @@ export function TenantsTab({
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false)
   const [purgeConfirmSlug, setPurgeConfirmSlug] = useState('')
 
+  const signupSettingsQuery = useQuery({
+    queryKey: ['backoffice', 'signup-settings', staffEmail],
+    queryFn: () => fetchSignupSettings(staffEmail),
+  })
+
   const tenantsQuery = useQuery({
     queryKey: ['backoffice', 'tenants', staffEmail],
     queryFn: () => apiFetch<{ tenants: TenantSummary[] }>('/v1/backoffice/tenants', staffEmail),
@@ -69,6 +77,7 @@ export function TenantsTab({
     void queryClient.invalidateQueries({ queryKey: ['backoffice', 'overview'] })
     void queryClient.invalidateQueries({ queryKey: ['backoffice', 'margins'] })
     void queryClient.invalidateQueries({ queryKey: ['backoffice', 'audit'] })
+    void queryClient.invalidateQueries({ queryKey: ['backoffice', 'signup-settings'] })
   }
 
   const updateMargin = useMutation({
@@ -198,6 +207,25 @@ export function TenantsTab({
 
   return (
     <div className="space-y-6">
+      <div className="grid gap-6 lg:grid-cols-2">
+        <SignupSettingsCard
+          staffEmail={staffEmail}
+          signupSettings={signupSettingsQuery.data}
+          isLoading={signupSettingsQuery.isLoading}
+          error={signupSettingsQuery.isError ? signupSettingsQuery.error : null}
+          onBanner={onBanner}
+        />
+        <CreateTenantCard
+          staffEmail={staffEmail}
+          signupSettings={signupSettingsQuery.data}
+          onCreated={(data) => {
+            invalidateAll()
+            handleSelectTenant(data.tenant_id)
+          }}
+          onBanner={onBanner}
+        />
+      </div>
+
       <Card>
         <CardHeader
           title="Tenants"
@@ -315,6 +343,15 @@ export function TenantsTab({
               ) : null}
 
               <div className="grid gap-3 rounded-md border border-border bg-muted/20 p-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <div className="text-muted-foreground">Auth0 Org ID</div>
+                  <div
+                    className="mt-0.5 font-mono text-foreground"
+                    data-testid="tenant-detail-auth0-org-id"
+                  >
+                    {detail.auth0_org_id || '—'}
+                  </div>
+                </div>
                 <div>
                   <div className="text-muted-foreground">Stripe Customer</div>
                   <div className="mt-0.5 font-mono text-foreground">

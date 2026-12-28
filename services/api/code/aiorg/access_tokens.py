@@ -14,6 +14,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from aiorg import db
+from aiorg.security_audit import emit_security_audit
 from aiorg.uuid7 import uuid7
 
 if TYPE_CHECKING:
@@ -324,6 +325,18 @@ def exchange_authorization_code(
                 ),
             )
 
+    emit_security_audit(
+        "access_token.oauth.authorized",
+        tenant_id=tenant_id,
+        actor_id=row["user_id"],
+        outcome="success",
+        detail={
+            "grant_id": str(grant_id),
+            "client_id": client_id,
+            "token_scope": granted_scope,
+        },
+    )
+
     return {
         "access_token": access_token,
         "token_type": "Bearer",
@@ -498,6 +511,13 @@ def revoke_oauth_grant(
             (grant_id, auth.tenant_id),
         )
         updated = cur.fetchone()
+    emit_security_audit(
+        "access_token.oauth.revoked",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        outcome="success",
+        detail={"grant_id": str(grant_id)},
+    )
     return _serialize_oauth_grant(updated)
 
 
@@ -572,6 +592,18 @@ def create_api_key(
             ),
         )
         row = cur.fetchone()
+
+    emit_security_audit(
+        "access_token.pat.created",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        outcome="success",
+        detail={
+            "key_id": str(key_id),
+            "name": key_name,
+            "token_scope": scope,
+        },
+    )
 
     return _serialize_api_key(row, include_token=raw_key)
 
@@ -649,7 +681,31 @@ def revoke_api_key(
             (key_id, auth.tenant_id),
         )
         updated = cur.fetchone()
+    emit_security_audit(
+        "access_token.pat.revoked",
+        tenant_id=auth.tenant_id,
+        actor_id=auth.actor_id,
+        outcome="success",
+        detail={"key_id": str(key_id)},
+    )
     return _serialize_api_key(updated)
+
+
+def _deny_token(
+    status_code: int,
+    detail: str,
+    *,
+    reason: str,
+    row: dict[str, Any] | None = None,
+) -> HTTPException:
+    emit_security_audit(
+        "access_token.verify.denied",
+        tenant_id=row.get("tenant_id") if row else None,
+        actor_id=row.get("user_id") if row else None,
+        outcome="denied",
+        detail={"reason": reason},
+    )
+    return HTTPException(status_code=status_code, detail=detail)
 
 
 def resolve_bearer_token(token: str) -> dict[str, Any] | None:
@@ -663,15 +719,27 @@ def resolve_bearer_token(token: str) -> dict[str, Any] | None:
                 row = cur.fetchone()
 
         if not row:
-            raise HTTPException(status_code=401, detail="Invalid MCP access token")
+            raise _deny_token(401, "Invalid MCP access token", reason="invalid_mcp_access_token")
         if row["revoked_at"] is not None:
-            raise HTTPException(status_code=401, detail="MCP access token has been revoked")
+            raise _deny_token(
+                401,
+                "MCP access token has been revoked",
+                reason="mcp_access_token_revoked",
+                row=row,
+            )
         if _ensure_aware(row["expires_at"]) <= _utcnow():
-            raise HTTPException(status_code=401, detail="MCP access token has expired")
+            raise _deny_token(
+                401,
+                "MCP access token has expired",
+                reason="mcp_access_token_expired",
+                row=row,
+            )
         if row["mcp_policy"] == "disabled":
-            raise HTTPException(
-                status_code=403,
-                detail="MCP access is disabled by tenant policy",
+            raise _deny_token(
+                403,
+                "MCP access is disabled by tenant policy",
+                reason="mcp_access_disabled",
+                row=row,
             )
 
         eff_scope = effective_scope(row["scope"], row["mcp_policy"])
@@ -703,15 +771,27 @@ def resolve_bearer_token(token: str) -> dict[str, Any] | None:
                 row = cur.fetchone()
 
         if not row:
-            raise HTTPException(status_code=401, detail="Invalid API key")
+            raise _deny_token(401, "Invalid API key", reason="invalid_api_key")
         if row["revoked_at"] is not None:
-            raise HTTPException(status_code=401, detail="API key has been revoked")
+            raise _deny_token(
+                401,
+                "API key has been revoked",
+                reason="api_key_revoked",
+                row=row,
+            )
         if row["expires_at"] is not None and _ensure_aware(row["expires_at"]) <= _utcnow():
-            raise HTTPException(status_code=401, detail="API key has expired")
+            raise _deny_token(
+                401,
+                "API key has expired",
+                reason="api_key_expired",
+                row=row,
+            )
         if row["api_policy"] == "disabled":
-            raise HTTPException(
-                status_code=403,
-                detail="API access is disabled by tenant policy",
+            raise _deny_token(
+                403,
+                "API access is disabled by tenant policy",
+                reason="api_access_disabled",
+                row=row,
             )
 
         eff_scope = effective_scope(row["scope"], row["api_policy"])

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import calendar
-import json
 import logging
 import os
 from datetime import date, datetime, timezone
@@ -12,11 +11,12 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID
 
-from aiorg import blobs, db, metering, secrets
+from aiorg import auth0_mgmt, blobs, db, metering, secrets, tenants
 from aiorg.backoffice_auth import BackofficeStaffContext
+from aiorg.blueprints import list_blueprints
+from aiorg.security_audit import emit_security_audit
 
 logger = logging.getLogger(__name__)
-_security_audit_log = logging.getLogger("aiorg.security_audit")
 
 _AWS_ACCOUNT_ID = os.environ.get("AWS_ACCOUNT_ID", "371544405947")
 _AWS_BUDGET_NAME = "aiorg-prod-monthly"
@@ -147,17 +147,19 @@ def record_audit_event(
             staff.request_id,
         ),
     )
-    payload = {
-        "log_group": "aiorg-prod-security-audit",
-        "actor_id": staff.email,
-        "action": action,
-        "target_tenant_id": str(target_tenant_id) if target_tenant_id else None,
-        "resource_id": resource_id,
-        "reason": audited_reason,
-        "request_id": staff.request_id,
-        "ip_address": staff.ip_address,
-    }
-    _security_audit_log.info(json.dumps(payload, sort_keys=True))
+    emit_security_audit(
+        f"backoffice.{action}",
+        tenant_id=target_tenant_id,
+        actor_id=staff.email,
+        ip_address=staff.ip_address,
+        outcome="success",
+        detail={
+            "action": action,
+            "resource_id": resource_id,
+            "reason": audited_reason,
+            "request_id": staff.request_id,
+        },
+    )
     return audit_row or {}
 
 
@@ -640,6 +642,135 @@ def restore_tenant(
     return result if isinstance(result, dict) else {}
 
 
+def _signup_settings_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "default_starter_tokens": float(row["default_starter_tokens"]),
+        "allow_self_signup": bool(row["allow_self_signup"]),
+        "available_blueprints": list_blueprints(),
+        "updated_by": row["updated_by"],
+        "updated_at": _normalize_value(row["updated_at"]),
+    }
+
+
+def get_signup_settings(conn) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select default_starter_tokens, allow_self_signup, updated_by, updated_at
+            from backoffice_get_signup_settings()
+            """
+        )
+        row = cur.fetchone()
+    if not row:
+        raise LookupError("signup settings not found")
+    return _signup_settings_from_row(dict(row))
+
+
+def update_signup_settings(
+    conn,
+    *,
+    staff: BackofficeStaffContext,
+    default_starter_tokens: float | Decimal | None = None,
+    allow_self_signup: bool | None = None,
+    reason: str,
+) -> dict[str, Any]:
+    audited_reason = _require_reason(reason)
+    if default_starter_tokens is None and allow_self_signup is None:
+        raise ValueError("at least one setting must be provided")
+    if default_starter_tokens is not None and Decimal(str(default_starter_tokens)) < 0:
+        raise ValueError("default_starter_tokens must be >= 0")
+
+    before = get_signup_settings(conn)
+    tokens_param: Decimal | None = None
+    if default_starter_tokens is not None:
+        tokens_param = Decimal(str(default_starter_tokens))
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select default_starter_tokens, allow_self_signup, updated_by, updated_at
+            from backoffice_update_signup_settings(%s, %s, %s)
+            """,
+            (tokens_param, allow_self_signup, staff.email),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise LookupError("signup settings could not be updated")
+
+    if allow_self_signup is not None and bool(allow_self_signup) != bool(
+        before["allow_self_signup"]
+    ):
+        auth0_mgmt.sync_self_signup_policy(allow_self_signup=bool(allow_self_signup))
+
+    after = _signup_settings_from_row(dict(row))
+    record_audit_event(
+        conn,
+        staff=staff,
+        action="signup_settings.update",
+        reason=audited_reason,
+        before_state={
+            "default_starter_tokens": before["default_starter_tokens"],
+            "allow_self_signup": before["allow_self_signup"],
+        },
+        after_state={
+            "default_starter_tokens": after["default_starter_tokens"],
+            "allow_self_signup": after["allow_self_signup"],
+        },
+    )
+    return after
+
+
+def create_tenant(
+    conn,
+    *,
+    staff: BackofficeStaffContext,
+    name: str,
+    slug: str,
+    initial_tokens: float | Decimal | None = None,
+    admin_email: str | None = None,
+    blueprint_slug: str = "b2b_saas_default",
+    reason: str,
+) -> dict[str, Any]:
+    audited_reason = _require_reason(reason)
+
+    if initial_tokens is not None:
+        grant_amount = Decimal(str(initial_tokens))
+    else:
+        grant_amount = Decimal(str(get_signup_settings(conn)["default_starter_tokens"]))
+
+    result = tenants.provision_tenant(
+        conn,
+        create_rpc="backoffice_create_tenant",
+        name=name,
+        slug=slug,
+        grant_amount=grant_amount,
+        grant_actor_id=staff.email,
+        grant_description=f"Initial EA starter token grant ({int(grant_amount):,} AIOrg Tokens)",
+        initial_admin_user_id="dev-admin",
+        blueprint_slug=blueprint_slug,
+        invite_admin_email=admin_email,
+        inviter_name=staff.display_name or staff.email,
+    )
+    record_audit_event(
+        conn,
+        staff=staff,
+        action="tenant.create",
+        reason=audited_reason,
+        target_tenant_id=UUID(result["tenant_id"]),
+        before_state={},
+        after_state={
+            "tenant_id": result["tenant_id"],
+            "slug": result["slug"],
+            "name": result["name"],
+            "auth0_org_id": result["auth0_org_id"],
+            "token_balance": result["token_balance"],
+            "blueprint_slug": result["blueprint_slug"],
+            "initial_invitation": result["initial_invitation"],
+        },
+    )
+    return result
+
+
 def purge_tenant(
     conn,
     *,
@@ -649,6 +780,7 @@ def purge_tenant(
 ) -> dict[str, Any]:
     audited_reason = _require_reason(reason)
     before_detail = get_tenant_detail(conn, tenant_id=tenant_id)
+    auth0_org_id = before_detail.get("auth0_org_id")
     before_state = _normalize_value(before_detail)
 
     artifacts = _call_jsonb(
@@ -708,10 +840,24 @@ def purge_tenant(
     if not purge_result:
         raise LookupError(f"tenant not found: {tenant_id}")
 
+    auth0_org_deleted = False
+    if auth0_org_id:
+        try:
+            auth0_mgmt.delete_organization(str(auth0_org_id))
+            auth0_org_deleted = True
+        except Exception:
+            logger.warning(
+                "purge_tenant failed to delete Auth0 organization %s for tenant %s",
+                auth0_org_id,
+                tenant_id,
+                exc_info=True,
+            )
+
     after_state = {
         **(purge_result if isinstance(purge_result, dict) else {}),
         "deleted_secrets_count": deleted_secrets_count,
         "deleted_blobs_count": deleted_blobs_count,
+        "auth0_org_deleted": auth0_org_deleted,
     }
     record_audit_event(
         conn,

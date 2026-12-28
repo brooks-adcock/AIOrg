@@ -1,16 +1,22 @@
 import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  CopyIcon,
   ExternalLinkIcon,
   PlusIcon,
   Trash2Icon,
   XIcon,
 } from 'lucide-react'
 
+import {
+  CopyTextButton,
+  queryErrorMessage,
+  tableCellClass,
+  tableHeadClass,
+} from '@/components/access/access-shared'
+import { EnterpriseSsoCard } from '@/components/access/enterprise-sso-card'
+import { TeamMembersCard } from '@/components/access/team-members-card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -27,9 +33,9 @@ import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { apiBase, parseApiError, selectClassName, slugify } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
-const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 const mcpServerUrl = `${apiBase}/mcp`
 
 const DEPARTMENTS = ['sales', 'marketing', 'cx', 'product', 'engineering', 'operations'] as const
@@ -69,12 +75,6 @@ const SCOPE_LABEL: Record<TokenScope, string> = {
   read_write: 'Read & Write',
 }
 
-const selectClassName =
-  'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50'
-
-const tableHeadClass = 'border-b border-border text-left text-xs text-muted-foreground'
-const tableCellClass = 'border-b border-border py-2 align-top'
-
 type RbacMeResponse = {
   user_id?: string
   email?: string
@@ -90,6 +90,7 @@ export type RbacGroup = {
   slug: string
   name: string
   description: string | null
+  idp_group_name?: string | null
   is_tenant_admin: boolean
   can_manage_secrets: boolean
   member_user_ids: string[]
@@ -101,6 +102,7 @@ type ApiRbacGroup = {
   slug: string
   name: string
   description: string | null
+  idp_group_name?: string | null
   is_tenant_admin: boolean
   can_manage_secrets: boolean
   members: string[]
@@ -110,6 +112,7 @@ type ApiRbacGroup = {
 type GroupDraft = {
   name: string
   description: string
+  idp_group_name: string
   is_tenant_admin: boolean
   can_manage_secrets: boolean
   member_user_ids: string[]
@@ -176,22 +179,13 @@ type TryResult = {
   body: string
 }
 
-function queryErrorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  return String(error)
-}
-
-async function parseApiError(res: Response): Promise<string> {
-  const data = (await res.json()) as { detail?: string }
-  return data.detail || `HTTP ${res.status}`
-}
-
 function mapGroup(row: ApiRbacGroup): RbacGroup {
   return {
     id: row.id,
     slug: row.slug,
     name: row.name,
     description: row.description,
+    idp_group_name: row.idp_group_name ?? null,
     is_tenant_admin: row.is_tenant_admin,
     can_manage_secrets: row.can_manage_secrets,
     member_user_ids: row.members ?? [],
@@ -217,19 +211,12 @@ function draftFromGroup(group: RbacGroup): GroupDraft {
   return {
     name: group.name,
     description: group.description ?? '',
+    idp_group_name: group.idp_group_name ?? '',
     is_tenant_admin: group.is_tenant_admin,
     can_manage_secrets: group.can_manage_secrets,
     member_user_ids: [...group.member_user_ids],
     swimlane_permissions: defaultSwimlanePermissions(group.swimlane_permissions),
   }
-}
-
-function slugify(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
 }
 
 function formatDateTime(value: string | null | undefined): string {
@@ -394,6 +381,13 @@ export function UsersAccessView() {
               />
 
               {me?.is_admin ? (
+                <>
+                  <TeamMembersCard groups={groups} />
+                  <EnterpriseSsoCard />
+                </>
+              ) : null}
+
+              {me?.is_admin ? (
                 <div className="space-y-3">
                   <div>
                     <h2 className="text-base font-semibold">RBAC groups</h2>
@@ -409,7 +403,7 @@ export function UsersAccessView() {
                     <div className="space-y-4">
                       {groups.map((group) => (
                         <GroupCard
-                          key={`${group.id}:${group.name}:${group.member_user_ids.join(',')}:${JSON.stringify(group.swimlane_permissions)}`}
+                          key={`${group.id}:${group.name}:${group.idp_group_name ?? ''}:${group.member_user_ids.join(',')}:${JSON.stringify(group.swimlane_permissions)}`}
                           group={group}
                           onSaved={refreshGroups}
                           onDeleted={refreshGroups}
@@ -580,27 +574,6 @@ function ScopeBadge({ scope }: { scope: TokenScope }) {
 function StatusBadge({ active }: { active: boolean }) {
   return (
     <Badge variant={active ? 'secondary' : 'outline'}>{active ? 'Active' : 'Revoked'}</Badge>
-  )
-}
-
-function CopyTextButton({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false)
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
-    } catch {
-      setCopied(false)
-    }
-  }
-
-  return (
-    <Button type="button" size="sm" variant="outline" onClick={copy}>
-      {copied ? <CheckIcon className="size-4" /> : <CopyIcon className="size-4" />}
-      {copied ? 'Copied' : label}
-    </Button>
   )
 }
 
@@ -1430,6 +1403,7 @@ function GroupCard({
         body: JSON.stringify({
           name: draft.name.trim(),
           description: draft.description.trim(),
+          idp_group_name: draft.idp_group_name.trim() || null,
           is_tenant_admin: draft.is_tenant_admin,
           can_manage_secrets: draft.can_manage_secrets || draft.is_tenant_admin,
           members: draft.member_user_ids,
@@ -1463,7 +1437,7 @@ function GroupCard({
   const isAdminsGroup = group.slug === 'admins'
 
   return (
-    <Card>
+    <Card data-testid={`rbac-group-card-${group.slug}`}>
       <CardHeader className="border-b">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -1509,6 +1483,17 @@ function GroupCard({
             value={draft.description}
             onChange={(e) => patchDraft({ description: e.target.value })}
             placeholder="Who this group is for"
+          />
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor={`group-idp-${group.id}`}>IdP Group Claim</Label>
+          <Input
+            id={`group-idp-${group.id}`}
+            data-testid={`group-idp-name-${group.slug}`}
+            value={draft.idp_group_name}
+            onChange={(e) => patchDraft({ idp_group_name: e.target.value })}
+            placeholder="e.g. okta-sales"
           />
         </div>
 
@@ -1711,6 +1696,7 @@ function NewGroupDialog({
   const [slug, setSlug] = useState('')
   const [slugTouched, setSlugTouched] = useState(false)
   const [description, setDescription] = useState('')
+  const [idpGroupName, setIdpGroupName] = useState('')
   const [isTenantAdmin, setIsTenantAdmin] = useState(false)
   const [canManageSecrets, setCanManageSecrets] = useState(false)
   const [memberInput, setMemberInput] = useState('')
@@ -1726,6 +1712,7 @@ function NewGroupDialog({
     setSlug('')
     setSlugTouched(false)
     setDescription('')
+    setIdpGroupName('')
     setIsTenantAdmin(false)
     setCanManageSecrets(false)
     setMemberInput('')
@@ -1769,6 +1756,7 @@ function NewGroupDialog({
           name: name.trim(),
           slug: finalSlug,
           description: description.trim(),
+          idp_group_name: idpGroupName.trim() || null,
           is_tenant_admin: isTenantAdmin,
           can_manage_secrets: canManageSecrets || isTenantAdmin,
           members,
@@ -1831,6 +1819,16 @@ function NewGroupDialog({
               id="new-group-desc"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="new-group-idp">IdP Group Claim</Label>
+            <Input
+              id="new-group-idp"
+              data-testid="new-group-idp-name-input"
+              value={idpGroupName}
+              onChange={(e) => setIdpGroupName(e.target.value)}
+              placeholder="e.g. okta-sales"
             />
           </div>
           <div className="flex flex-col gap-3">
