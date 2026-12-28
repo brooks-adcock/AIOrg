@@ -1,11 +1,11 @@
 const ITEMS = [
   {
     q: 'Our execs want AI, not a reorg',
-    a: 'AIOrg is the AI mandate delivered as one system across the org — not another scattered pilot to defend at the next board meeting. If the goal is to say “we did AI” without changing how work gets done, this is the wrong fit.',
+    a: 'AIOrg is the AI mandate delivered as one system, not another scattered pilot to defend at the next board meeting. And you don’t have to boil the ocean to get there — it’s designed to supersede your existing processes incrementally, one at a time. But be clear-eyed: those processes will change. If the goal is to say “we did AI” without changing how work gets done, this is the wrong fit.',
   },
   {
     q: 'We’ll just build agents / use a chatbot',
-    a: 'You’re buying the pipe between functions — and the infrastructure to run company-scale ops. DIY usually stops at a chat layer; a raw model alone won’t carry enterprise operations end to end.',
+    a: 'You can — spinning up a few agents is a weekend now. The wall comes right after: getting them to share context across sales, product and support, keeping humans in control, tracing every output back to the call it came from, and versioning it all so the system improves instead of drifting. Actual AI Transformation demands that plumbing, and it’s what a DIY chatbot never becomes. We’ve built the plumbing, the reliability, the trust.',
   },
   {
     q: 'Won’t the AI give customers wrong answers?',
@@ -13,11 +13,11 @@ const ITEMS = [
   },
   {
     q: 'Can we trust it?',
-    a: 'Everything is visible on the graph, logged, and overridable. The supervisor flags its own concerns for you. You hold final authority over every decision.',
+    a: 'Trust is the foundation of what we offer. Enterprises demand predictability, repeatability and continuous improvement. Agents provide automation, not trust (as we all know). Our system provides the controls, versioning and provenance to make automation trustworthy at enterprise scale. Every output traces back to the call it came from, and every action is logged and reversible. We even have an AI Supervisor that crawls the system looking for problems, flagging them for you and putting you in control of how issues are handled.',
   },
   {
     q: 'What about our people?',
-    a: 'Roles change — the quotidian work leaves, the judgment stays human. AIOrg is built to enable people to the maximum, not to quietly replace the hard parts.',
+    a: 'You are currently paying intelligent humans. Yet a significant part of their day is spent doing braindead busywork. What would your human ROI be if 100% of their day was spent working on your business rather than in your business? What if sales did 20% more selling and less data entry? What if product did more strategizing and less documenting what they already did? What if CX spent more time fostering relationships and less time in internal meetings?',
   },
 ]
 

@@ -15,10 +15,18 @@ export function SiteNav() {
   return (
     <header className="sticky top-0 z-50 border-b border-border bg-background/80 backdrop-blur-md">
       <nav className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
-        <a href="#top" className="flex items-center gap-2.5">
-          <BrandMark className="h-7 w-7" />
-          <span className="font-display text-lg font-semibold tracking-tight">AIOrg</span>
-        </a>
+        <div className="flex items-baseline gap-2">
+          <a href="#top" className="flex items-center gap-2.5">
+            <BrandMark className="h-7 w-7 self-center" />
+            <span className="font-display text-lg font-semibold tracking-tight">AIOrg</span>
+          </a>
+          <a
+            href="https://ceptionlabs.ai"
+            className="hidden text-sm text-muted-foreground transition-colors hover:text-foreground sm:inline"
+          >
+            by Ception Labs
+          </a>
+        </div>
 
         <div className="hidden items-center gap-8 md:flex">
           {LINKS.map((l) => (
