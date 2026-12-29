@@ -62,7 +62,12 @@ def _filtered_api_requirements(repo_root: Path) -> list[str]:
     filtered: list[str] = []
     for line in req_src.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith("pytest"):
+        if (
+            not stripped
+            or stripped.startswith("#")
+            or stripped.startswith("pytest")
+            or stripped.startswith("uvicorn")
+        ):
             continue
         filtered.append(line)
     return filtered
@@ -127,6 +132,8 @@ class LocalApiLambdaBundling:
                             "install",
                             "--platform",
                             "manylinux2014_x86_64",
+                            "--platform",
+                            "manylinux_2_28_x86_64",
                             "--implementation",
                             "cp",
                             "--python-version",
@@ -141,6 +148,9 @@ class LocalApiLambdaBundling:
                         check=True,
                     )
             shutil.rmtree(out_path / "litellm" / "proxy", ignore_errors=True)
+            shutil.rmtree(out_path / "hf_xet", ignore_errors=True)
+            for cache_dir in list(out_path.rglob("__pycache__")):
+                shutil.rmtree(cache_dir, ignore_errors=True)
             copy_api_lambda_sources(self._repo_root, out_path)
             return True
         except Exception as exc:
@@ -165,9 +175,9 @@ def bundled_api_lambda_code(repo_root: Path) -> lambda_.Code:
             command=[
                 "bash",
                 "-c",
-                "grep -Ev '^pytest|^#|^\\s*$' services/api/requirements.txt "
+                "grep -Ev '^pytest|^uvicorn|^#|^\\s*$' services/api/requirements.txt "
                 "| pip install -r /dev/stdin -t /asset-output && "
-                "rm -rf /asset-output/litellm/proxy && "
+                "rm -rf /asset-output/litellm/proxy /asset-output/hf_xet && "
                 "cp -au services/api/code/. /asset-output/ && "
                 "mkdir -p /asset-output/migrations && "
                 "cp -au services/db/migrations/. /asset-output/migrations/ && "
