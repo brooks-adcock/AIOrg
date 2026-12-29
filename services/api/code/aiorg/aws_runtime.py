@@ -31,15 +31,25 @@ def build_queue_envelope(
     tenant_id: UUID | str,
     agent_run_id: UUID | str | None = None,
     nodelet_id: str | None = None,
+    chat_turn_id: UUID | str | None = None,
+    thread_id: UUID | str | None = None,
     schema_version: int = CURRENT_SCHEMA_VERSION,
 ) -> dict[str, Any]:
-    return {
+    envelope: dict[str, Any] = {
         "schema_version": schema_version,
         "kind": kind,
         "tenant_id": str(tenant_id),
         "agent_run_id": str(agent_run_id) if agent_run_id is not None else None,
         "nodelet_id": nodelet_id,
     }
+    if kind == "chat_turn" or chat_turn_id is not None or thread_id is not None:
+        if kind == "chat_turn" or chat_turn_id is not None:
+            envelope["chat_turn_id"] = (
+                str(chat_turn_id) if chat_turn_id is not None else None
+            )
+        if kind == "chat_turn" or thread_id is not None:
+            envelope["thread_id"] = str(thread_id) if thread_id is not None else None
+    return envelope
 
 
 def parse_queue_envelope(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
@@ -59,7 +69,7 @@ def parse_queue_envelope(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
         )
 
     kind = payload.get("kind")
-    if kind not in {"agent_run", "tenant_purge"}:
+    if kind not in {"agent_run", "tenant_purge", "chat_turn"}:
         raise ValueError(f"unsupported envelope kind: {kind!r}")
 
     tenant_id = payload.get("tenant_id")
@@ -70,13 +80,26 @@ def parse_queue_envelope(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
     if kind == "agent_run" and (not agent_run_id or not str(agent_run_id).strip()):
         raise ValueError("agent_run_id is required for agent_run envelopes")
 
-    return {
+    chat_turn_id = payload.get("chat_turn_id")
+    if kind == "chat_turn" and (not chat_turn_id or not str(chat_turn_id).strip()):
+        raise ValueError("chat_turn_id is required for chat_turn envelopes")
+
+    thread_id = payload.get("thread_id")
+
+    parsed: dict[str, Any] = {
         "schema_version": schema_version,
         "kind": kind,
         "tenant_id": str(tenant_id),
         "agent_run_id": str(agent_run_id) if agent_run_id is not None else None,
         "nodelet_id": payload.get("nodelet_id"),
     }
+    if kind == "chat_turn" or chat_turn_id is not None:
+        parsed["chat_turn_id"] = (
+            str(chat_turn_id) if chat_turn_id is not None else None
+        )
+    if kind == "chat_turn" or thread_id is not None:
+        parsed["thread_id"] = str(thread_id) if thread_id is not None else None
+    return parsed
 
 
 def emit_worker_emf_metrics(
@@ -128,6 +151,32 @@ def _enqueue_envelope(
     sqs_client: Any,
 ) -> None:
     sqs_client.send_message(QueueUrl=queue_url, MessageBody=json.dumps(envelope))
+
+
+def enqueue_chat_turn(
+    *,
+    tenant_id: UUID | str,
+    thread_id: UUID | str,
+    turn_id: UUID | str,
+    queue_url: str | None = None,
+    sqs_client: Any = None,
+) -> bool:
+    effective_queue_url = (queue_url or os.environ.get("AGENT_RUNS_QUEUE_URL", "")).strip()
+    if not effective_queue_url:
+        return False
+    envelope = build_queue_envelope(
+        kind="chat_turn",
+        tenant_id=tenant_id,
+        thread_id=thread_id,
+        chat_turn_id=turn_id,
+    )
+    sqs = _sqs_client(sqs_client)
+    _enqueue_envelope(
+        envelope=envelope,
+        queue_url=effective_queue_url,
+        sqs_client=sqs,
+    )
+    return True
 
 
 def dispatch_due_work(
@@ -188,9 +237,32 @@ def dispatch_due_work(
         _enqueue_envelope(envelope=envelope, queue_url=queue_url, sqs_client=sqs)
         enqueued_tenant_purges.append({"tenant_id": str(row["id"])})
 
+    from aiorg.chat import store as chat_store
+
+    failed_stale_chat_turns = chat_store.fail_stale_turns_batch()
+    enqueued_chat_turns: list[dict[str, Any]] = []
+    orphaned_turns = chat_store.list_orphaned_queued_turns_batch(limit=limit)
+    for row in orphaned_turns:
+        envelope = build_queue_envelope(
+            kind="chat_turn",
+            tenant_id=row["tenant_id"],
+            thread_id=row["thread_id"],
+            chat_turn_id=row["turn_id"],
+        )
+        _enqueue_envelope(envelope=envelope, queue_url=queue_url, sqs_client=sqs)
+        enqueued_chat_turns.append(
+            {
+                "tenant_id": str(row["tenant_id"]),
+                "thread_id": str(row["thread_id"]),
+                "chat_turn_id": str(row["turn_id"]),
+            }
+        )
+
     return {
         "enqueued_runs": enqueued_runs,
         "enqueued_tenant_purges": enqueued_tenant_purges,
+        "enqueued_chat_turns": enqueued_chat_turns,
+        "failed_stale_chat_turns": failed_stale_chat_turns,
     }
 
 
@@ -443,6 +515,17 @@ def handle_sqs_message(
                 reason="Scheduled 30-day tenant deletion purge",
             )
         return {"status": "purged", "tenant_id": env["tenant_id"], "result": res}
+
+    if env["kind"] == "chat_turn":
+        from aiorg.chat.turn import execute_queued_chat_turn
+
+        return execute_queued_chat_turn(
+            UUID(env["tenant_id"]),
+            UUID(env["chat_turn_id"]),
+            worker_id=os.environ.get("WORKER_ID", "lambda-worker"),
+            already_claimed=False,
+            provider=provider,
+        )
 
     tenant_id = UUID(env["tenant_id"])
     agent_run_id = UUID(env["agent_run_id"])

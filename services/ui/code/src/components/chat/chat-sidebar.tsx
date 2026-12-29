@@ -1,37 +1,5 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type ReactNode,
-} from 'react'
-import {
-  AtSignIcon,
-  HistoryIcon,
-  Loader2Icon,
-  PlusIcon,
-  SendIcon,
-  Trash2Icon,
-  XIcon,
-} from 'lucide-react'
-
-import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
-import { ScrollArea } from '@/components/ui/scroll-area'
-import { Textarea } from '@/components/ui/textarea'
-import { cn } from '@/lib/utils'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import {
   createChatThread,
@@ -39,34 +7,26 @@ import {
   fetchChatModels,
   getChatThread,
   listChatThreads,
-  streamChatTurn,
+  startChatTurn,
 } from './chat-api'
-import { QuickActionCard } from './chat-cards'
-import { SimpleMarkdown } from './chat-markdown'
+import { ChatComposer } from './chat-composer'
+import { ChatHeader } from './chat-header'
+import { ChatMessageList } from './chat-message-list'
 import {
   DEFAULT_CHAT_MODEL,
   threadLabel,
   type ChatMessage,
   type ChatSidebarProps,
-  type ChatStreamEvent,
   type ChatUiContext,
   type ChatUiEffects,
-  type LiveToolCall,
   type ReferencedThread,
   type ThreadSummary,
   type UiCard,
   type UsageSnapshot,
 } from './chat-types'
-import { ThinkingDisclosure } from './thinking-disclosure'
+import { useChatTurnStream } from './use-chat-turn-stream'
 
 export type { ChatSidebarProps, ChatUiContext, ChatUiEffects }
-
-const EMPTY_PROMPTS = [
-  'Summarize our org graph and flag stale nodes.',
-  'What accounts are at revenue risk this quarter?',
-  'Draft a new guidance context for onboarding SDRs.',
-  'Show pipeline forecast highlights from reports.',
-] as const
 
 function applyNavigateEffects(
   effects: ChatUiEffects,
@@ -74,24 +34,27 @@ function applyNavigateEffects(
 ) {
   const nav = effects.navigate
   if (!nav) return
-  if (nav.view && handlers.onNavigateView) {
-    handlers.onNavigateView(nav.view)
-  }
+  if (nav.view && handlers.onNavigateView) handlers.onNavigateView(nav.view)
   if (nav.node_id && nav.node_type && handlers.onOpenNode) {
-    handlers.onOpenNode({
-      id: nav.node_id,
-      nodeType: nav.node_type,
-      title: nav.title,
-    })
+    handlers.onOpenNode({ id: nav.node_id, nodeType: nav.node_type, title: nav.title })
   }
 }
 
-function errorMessage(err: unknown, fallback: string): string {
+function errorMessage(err: unknown, fallback: string) {
   return err instanceof Error && err.message ? err.message : fallback
 }
+const isAbortError = (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
 
-function isAbortError(err: unknown): boolean {
-  return err instanceof DOMException && err.name === 'AbortError'
+function usageFrom(t: {
+  saturation_pct?: number
+  recommend_new_chat?: boolean
+  context_tokens?: number
+}): UsageSnapshot {
+  return {
+    saturation_pct: t.saturation_pct,
+    recommend_new_chat: t.recommend_new_chat,
+    context_tokens: t.context_tokens,
+  }
 }
 
 export function ChatSidebar({
@@ -102,55 +65,57 @@ export function ChatSidebar({
   onOpenNode,
   onNavigateView,
 }: ChatSidebarProps) {
-  const [threads, setThreads] = useState<ThreadSummary[]>([])
+  const queryClient = useQueryClient()
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [availableModels, setAvailableModels] = useState<string[]>([DEFAULT_CHAT_MODEL])
-  const [model, setModel] = useState<string>(DEFAULT_CHAT_MODEL)
+  const [model, setModel] = useState(DEFAULT_CHAT_MODEL)
   const [input, setInput] = useState('')
   const [referencedThreads, setReferencedThreads] = useState<ReferencedThread[]>([])
   const [refPickerOpen, setRefPickerOpen] = useState(false)
   const [usage, setUsage] = useState<UsageSnapshot | null>(null)
-  const [streaming, setStreaming] = useState(false)
-  const [streamingText, setStreamingText] = useState('')
-  const [streamingThinking, setStreamingThinking] = useState('')
-  const [streamingTools, setStreamingTools] = useState<LiveToolCall[]>([])
-  const [streamingCards, setStreamingCards] = useState<UiCard[]>([])
   const [chatError, setChatError] = useState<string | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
   const scrollAnchorRef = useRef<HTMLDivElement>(null)
-  const streamAbortRef = useRef<AbortController | null>(null)
 
-  const abortActiveStream = useCallback(() => {
-    streamAbortRef.current?.abort()
-    streamAbortRef.current = null
-    setStreaming(false)
-    setStreamingText('')
-    setStreamingThinking('')
-    setStreamingTools([])
-    setStreamingCards([])
-  }, [])
+  const threadsQuery = useQuery({
+    queryKey: ['chat', 'threads'],
+    queryFn: ({ signal }) => listChatThreads(signal),
+    enabled: open,
+  })
+  const modelsQuery = useQuery({
+    queryKey: ['chat', 'models'],
+    queryFn: ({ signal }) => fetchChatModels(signal),
+    enabled: open,
+  })
+  const threads = threadsQuery.data ?? []
+  const availableModels = useMemo(() => {
+    const ids = (modelsQuery.data ?? []).map((m) => m.id).filter(Boolean)
+    return ids.length > 0 ? ids : [DEFAULT_CHAT_MODEL]
+  }, [modelsQuery.data])
 
   useEffect(() => {
-    return () => {
-      streamAbortRef.current?.abort()
-      streamAbortRef.current = null
+    if (availableModels.length === 0) return
+    setModel((current) => (availableModels.includes(current) ? current : availableModels[0]!))
+  }, [availableModels])
+  useEffect(() => {
+    if (threadsQuery.error && !isAbortError(threadsQuery.error)) {
+      setChatError(errorMessage(threadsQuery.error, 'Failed to load chat threads.'))
     }
-  }, [])
+  }, [threadsQuery.error])
 
-  const saturationPct = useMemo(() => {
-    if (typeof usage?.saturation_pct === 'number') return usage.saturation_pct
-    const active = threads.find((t) => t.id === activeThreadId)
-    if (typeof active?.saturation_pct === 'number') return active.saturation_pct
-    return 0
-  }, [usage, threads, activeThreadId])
-
-  const recommendNewChat = usage?.recommend_new_chat === true || saturationPct >= 80
-
-  const scrollToBottom = useCallback(() => {
-    scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [])
-
+  const invalidateThreads = useCallback(
+    () => void queryClient.invalidateQueries({ queryKey: ['chat', 'threads'] }),
+    [queryClient],
+  )
+  const setThreads = useCallback(
+    (updater: React.SetStateAction<ThreadSummary[]>) => {
+      queryClient.setQueryData<ThreadSummary[]>(['chat', 'threads'], (prev) => {
+        const base = prev ?? []
+        return typeof updater === 'function' ? updater(base) : updater
+      })
+    },
+    [queryClient],
+  )
   const handleUiEffects = useCallback(
     (effects: ChatUiEffects) => {
       onUiEffects(effects)
@@ -158,42 +123,49 @@ export function ChatSidebar({
     },
     [onNavigateView, onOpenNode, onUiEffects],
   )
+  const reloadActiveThread = useCallback(async () => {
+    if (!activeThreadId) return
+    const data = await getChatThread(activeThreadId)
+    setMessages(data.messages ?? [])
+    setUsage(usageFrom(data))
+  }, [activeThreadId])
 
-  const refreshThreads = useCallback(async () => {
-    try {
-      const next = await listChatThreads()
-      setThreads(next)
-    } catch (err) {
-      setChatError(errorMessage(err, 'Failed to load chat threads.'))
-    }
-  }, [])
+  const {
+    streaming,
+    activeTurnId,
+    cancelling,
+    streamingText,
+    thinkingSteps,
+    streamingTools,
+    streamingCards,
+    abortActiveStream,
+    clearStreamingState,
+    prepareOutgoingTurn,
+    beginStreamForTurn,
+    applyThreadActiveTurn,
+    handleStopTurn,
+    streamAbortRef,
+  } = useChatTurnStream({
+    activeThreadId,
+    onUiEffects: handleUiEffects,
+    setMessages,
+    setThreads,
+    setUsage,
+    setChatError,
+    setReferencedThreads,
+    invalidateThreads,
+    onTurnFinished: reloadActiveThread,
+  })
 
+  const saturationPct = useMemo(() => {
+    if (typeof usage?.saturation_pct === 'number') return usage.saturation_pct
+    const active = threads.find((t) => t.id === activeThreadId)
+    return typeof active?.saturation_pct === 'number' ? active.saturation_pct : 0
+  }, [usage, threads, activeThreadId])
+  const recommendNewChat = usage?.recommend_new_chat === true || saturationPct >= 80
   useEffect(() => {
-    if (!open) return
-    const controller = new AbortController()
-    void listChatThreads(controller.signal)
-      .then((next) => setThreads(next))
-      .catch((err) => {
-        if (!isAbortError(err)) {
-          setChatError(errorMessage(err, 'Failed to load chat threads.'))
-        }
-      })
-    void fetchChatModels(controller.signal)
-      .then((models) => {
-        const ids = models.map((m) => m.id).filter(Boolean)
-        if (ids.length === 0) return
-        setAvailableModels(ids)
-        setModel((current) => (ids.includes(current) ? current : ids[0]!))
-      })
-      .catch(() => {
-        // Keep DEFAULT_CHAT_MODEL if /v1/models fails.
-      })
-    return () => controller.abort()
-  }, [open])
-
-  useEffect(() => {
-    scrollToBottom()
-  }, [messages, streamingText, streamingThinking, streamingCards, chatError, scrollToBottom])
+    scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [messages, streamingText, thinkingSteps, streamingCards, chatError])
 
   const loadThread = useCallback(
     async (threadId: string) => {
@@ -203,20 +175,15 @@ export function ChatSidebar({
         const data = await getChatThread(threadId)
         setActiveThreadId(threadId)
         setMessages(data.messages ?? [])
-        if (data.model && availableModels.includes(data.model)) {
-          setModel(data.model)
-        }
-        setUsage({
-          saturation_pct: data.saturation_pct,
-          recommend_new_chat: data.recommend_new_chat,
-          context_tokens: data.context_tokens,
-        })
+        if (data.model && availableModels.includes(data.model)) setModel(data.model)
+        setUsage(usageFrom(data))
         setReferencedThreads([])
+        applyThreadActiveTurn(threadId, data)
       } catch (err) {
         setChatError(errorMessage(err, 'Failed to load chat thread.'))
       }
     },
-    [abortActiveStream, availableModels],
+    [abortActiveStream, applyThreadActiveTurn, availableModels],
   )
 
   const createThread = useCallback(
@@ -227,13 +194,21 @@ export function ChatSidebar({
         parent_thread_id: opts?.parent_thread_id,
       })
       setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)])
+      void invalidateThreads()
       return thread
     },
-    [model],
+    [invalidateThreads, model, setThreads],
   )
+
+  const adoptNewThread = useCallback((thread: ThreadSummary, refs?: ReferencedThread[]) => {
+    setActiveThreadId(thread.id)
+    setUsage(usageFrom(thread))
+    if (refs) setReferencedThreads(refs)
+  }, [])
 
   const startNewChat = useCallback(async () => {
     abortActiveStream()
+    setActiveThreadId(null)
     setMessages([])
     setReferencedThreads([])
     setUsage(null)
@@ -241,17 +216,11 @@ export function ChatSidebar({
     setChatError(null)
     try {
       const thread = await createThread()
-      if (!thread.id) return
-      setActiveThreadId(thread.id)
-      setUsage({
-        saturation_pct: thread.saturation_pct,
-        recommend_new_chat: thread.recommend_new_chat,
-        context_tokens: thread.context_tokens,
-      })
+      if (thread.id) adoptNewThread(thread)
     } catch (err) {
       setChatError(errorMessage(err, 'Failed to create chat thread.'))
     }
-  }, [abortActiveStream, createThread])
+  }, [abortActiveStream, adoptNewThread, createThread])
 
   const startNewChatFromSaturation = useCallback(async () => {
     if (!activeThreadId) {
@@ -259,29 +228,27 @@ export function ChatSidebar({
       return
     }
     abortActiveStream()
-    const prev = threads.find((t) => t.id === activeThreadId)
+    const prevThreadId = activeThreadId
+    const prev = threads.find((t) => t.id === prevThreadId)
+    setActiveThreadId(null)
+    setMessages([])
     setChatError(null)
     try {
-      const thread = await createThread({ parent_thread_id: activeThreadId })
-      if (!thread.id) return
-      setActiveThreadId(thread.id)
-      setMessages([])
-      setReferencedThreads(prev ? [{ id: prev.id, title: threadLabel(prev) }] : [])
-      setUsage({
-        saturation_pct: thread.saturation_pct,
-        recommend_new_chat: thread.recommend_new_chat,
-        context_tokens: thread.context_tokens,
-      })
+      const thread = await createThread({ parent_thread_id: prevThreadId })
+      if (thread.id) {
+        adoptNewThread(thread, prev ? [{ id: prev.id, title: threadLabel(prev) }] : [])
+      }
     } catch (err) {
       setChatError(errorMessage(err, 'Failed to create chat thread.'))
     }
-  }, [abortActiveStream, activeThreadId, createThread, startNewChat, threads])
+  }, [abortActiveStream, activeThreadId, adoptNewThread, createThread, startNewChat, threads])
 
   const deleteThread = useCallback(
     async (threadId: string) => {
       try {
         await deleteChatThread(threadId)
         setThreads((prev) => prev.filter((t) => t.id !== threadId))
+        invalidateThreads()
         if (activeThreadId === threadId) {
           abortActiveStream()
           setActiveThreadId(null)
@@ -294,231 +261,83 @@ export function ChatSidebar({
         setChatError(errorMessage(err, 'Failed to delete chat thread.'))
       }
     },
-    [abortActiveStream, activeThreadId],
+    [abortActiveStream, activeThreadId, invalidateThreads, setThreads],
   )
-
-  const patchMessageCard = useCallback((messageId: string, cardId: string, next: UiCard) => {
-    setMessages((prev) =>
-      prev.map((msg) => {
-        if (msg.id !== messageId) return msg
-        const cards = (msg.ui_cards ?? []).map((c) => (c.id === cardId ? next : c))
-        return { ...msg, ui_cards: cards }
-      }),
-    )
-  }, [])
 
   const afterConfirmRefetch = useCallback(
     async (messageId: string, cardId: string, next: UiCard) => {
-      patchMessageCard(messageId, cardId, next)
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id === messageId
+            ? { ...msg, ui_cards: (msg.ui_cards ?? []).map((c) => (c.id === cardId ? next : c)) }
+            : msg,
+        ),
+      )
       if (activeThreadId) {
         await loadThread(activeThreadId)
-        await refreshThreads()
+        invalidateThreads()
       }
     },
-    [activeThreadId, loadThread, patchMessageCard, refreshThreads],
+    [activeThreadId, invalidateThreads, loadThread],
   )
 
   const sendMessage = useCallback(async () => {
     const text = input.trim()
     if (!text || streaming) return
-
     const optimisticUser: ChatMessage = {
       id: `local-user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       role: 'user',
       content: text,
     }
-    const referencedIds = referencedThreads.map((t) => t.id)
-
     const controller = new AbortController()
-    streamAbortRef.current = controller
-
     setChatError(null)
     setMessages((prev) => [...prev, optimisticUser])
     setInput('')
-    setStreaming(true)
-    setStreamingText('')
-    setStreamingThinking('')
-    setStreamingTools([])
-    setStreamingCards([])
-
-    const rollbackOptimistic = () => {
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id))
-      setInput((current) => (current.trim() ? current : text))
-    }
-
+    prepareOutgoingTurn(controller)
     try {
       let threadId = activeThreadId
       if (!threadId) {
         const created = await createThread()
-        if (!created.id) {
-          throw new Error('Failed to create chat thread.')
-        }
+        if (!created.id) throw new Error('Failed to create chat thread.')
         if (controller.signal.aborted) return
         threadId = created.id
         setActiveThreadId(threadId)
       }
-
-      const streamResult: {
-        doneMessage: ChatMessage | null
-        doneThread: ThreadSummary | null
-        streamError: string | null
-      } = {
-        doneMessage: null,
-        doneThread: null,
-        streamError: null,
-      }
-
-      const handleEvent = (evt: ChatStreamEvent) => {
-        if (controller.signal.aborted) return
-        switch (evt.type) {
-          case 'thinking_delta':
-            setStreamingThinking((prev) => (prev ? `${prev}\n\n${evt.text}` : evt.text))
-            break
-          case 'tool_call_start': {
-            const id = String(evt.tool_call_id ?? evt.name ?? '')
-            const name = String(evt.name ?? 'tool')
-            setStreamingTools((prev) => [
-              ...prev.filter((t) => t.id !== id),
-              { id, name, status: 'running' },
-            ])
-            break
-          }
-          case 'tool_call_result': {
-            const id = String(evt.tool_call_id ?? evt.name ?? '')
-            const ok = evt.ok !== false
-            setStreamingTools((prev) =>
-              prev.map((t) =>
-                t.id === id
-                  ? {
-                      ...t,
-                      status: ok ? 'done' : 'error',
-                      summary: typeof evt.summary === 'string' ? evt.summary : t.summary,
-                    }
-                  : t,
-              ),
-            )
-            break
-          }
-          case 'ui_card':
-            setStreamingCards((prev) => [...prev, evt.card])
-            break
-          case 'text_delta':
-            setStreamingText((prev) => prev + evt.text)
-            break
-          case 'ui_effects':
-            handleUiEffects(evt.effects)
-            break
-          case 'usage_snapshot':
-            setUsage(evt.usage)
-            break
-          case 'error':
-            streamResult.streamError =
-              typeof evt.detail === 'string' && evt.detail.trim()
-                ? evt.detail
-                : 'Chat request failed.'
-            break
-          case 'done':
-            if (evt.message) streamResult.doneMessage = evt.message
-            if (evt.thread) streamResult.doneThread = evt.thread
-            break
-        }
-      }
-
-      await streamChatTurn(
+      const res = await startChatTurn(
         threadId,
         {
           message: text,
           model,
           ui_context: uiContext,
-          referenced_thread_ids: referencedIds,
+          referenced_thread_ids: referencedThreads.map((t) => t.id),
         },
-        handleEvent,
         controller.signal,
       )
-
       if (controller.signal.aborted) return
-
-      setStreaming(false)
-      setStreamingText('')
-      setStreamingThinking('')
-      setStreamingTools([])
-      setStreamingCards([])
-
-      if (streamResult.streamError) {
-        rollbackOptimistic()
-        setChatError(streamResult.streamError)
-        return
-      }
-      const finalAssistant = streamResult.doneMessage
-      if (!finalAssistant) {
-        rollbackOptimistic()
-        setChatError('No reply received from assistant.')
-        return
-      }
-
-      setReferencedThreads([])
-      setMessages((prev) => [...prev, finalAssistant])
-
-      const finalThread = streamResult.doneThread
-      if (finalThread) {
-        setThreads((prev) => [finalThread, ...prev.filter((t) => t.id !== finalThread.id)])
-        setUsage({
-          saturation_pct: finalThread.saturation_pct,
-          recommend_new_chat: finalThread.recommend_new_chat,
-          context_tokens: finalThread.context_tokens,
-        })
-      } else {
-        void refreshThreads()
-      }
+      setMessages((prev) => prev.map((m) => (m.id === optimisticUser.id ? res.user_message : m)))
+      beginStreamForTurn(threadId, res.turn.id, res.realtime, controller)
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) return
-      setStreaming(false)
-      setStreamingText('')
-      setStreamingThinking('')
-      setStreamingTools([])
-      setStreamingCards([])
-      rollbackOptimistic()
+      clearStreamingState()
+      if (streamAbortRef.current === controller) streamAbortRef.current = null
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id))
+      setInput((current) => (current.trim() ? current : text))
       setChatError(errorMessage(err, 'Failed to send chat message.'))
-    } finally {
-      if (streamAbortRef.current === controller) {
-        streamAbortRef.current = null
-      }
     }
-  }, [
-    activeThreadId,
-    createThread,
-    handleUiEffects,
-    input,
-    model,
-    referencedThreads,
-    refreshThreads,
-    streaming,
-    uiContext,
-  ])
+  }, [activeThreadId, beginStreamForTurn, clearStreamingState, createThread, input, model, prepareOutgoingTurn, referencedThreads, streamAbortRef, streaming, uiContext])
 
-  function onComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      void sendMessage()
-    }
-  }
-
-  function attachReferencedThread(thread: ThreadSummary) {
-    if (thread.id === activeThreadId) return
-    setReferencedThreads((prev) => {
-      if (prev.some((t) => t.id === thread.id)) return prev
-      return [...prev, { id: thread.id, title: threadLabel(thread) }]
-    })
-    setRefPickerOpen(false)
-  }
-
-  function removeReferencedThread(id: string) {
-    setReferencedThreads((prev) => prev.filter((t) => t.id !== id))
-  }
+  const attachReferencedThread = useCallback(
+    (thread: ThreadSummary) => {
+      if (thread.id === activeThreadId) return
+      setReferencedThreads((prev) =>
+        prev.some((t) => t.id === thread.id) ? prev : [...prev, { id: thread.id, title: threadLabel(thread) }],
+      )
+      setRefPickerOpen(false)
+    },
+    [activeThreadId],
+  )
 
   if (!open) return null
-
-  const showEmptyState = messages.length === 0 && !streaming
 
   return (
     <aside
@@ -526,325 +345,53 @@ export function ChatSidebar({
       aria-label="AIOrg Assistant"
       className="flex h-full w-[var(--chat-sidebar-width)] shrink-0 flex-col border-l border-border bg-sidebar text-sidebar-foreground"
     >
-      <header className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2">
-        <div className="flex items-center gap-1">
-          <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">AIOrg Assistant</h2>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label="New chat"
-            onClick={() => void startNewChat()}
-          >
-            <PlusIcon />
-          </Button>
-          <DropdownMenu open={historyOpen} onOpenChange={setHistoryOpen}>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label="Chat history">
-                <HistoryIcon />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-64">
-              <DropdownMenuLabel>Recent chats</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {threads.length === 0 ? (
-                <DropdownMenuItem disabled>No threads yet</DropdownMenuItem>
-              ) : (
-                threads.map((thread) => (
-                  <DropdownMenuItem
-                    key={thread.id}
-                    className="flex items-center justify-between gap-2"
-                    onSelect={(e) => {
-                      e.preventDefault()
-                      void loadThread(thread.id)
-                    }}
-                  >
-                    <span
-                      className={cn(
-                        'truncate',
-                        thread.id === activeThreadId && 'font-medium text-foreground',
-                      )}
-                    >
-                      {threadLabel(thread)}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={`Delete ${threadLabel(thread)}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation()
-                        void deleteThread(thread.id)
-                      }}
-                    >
-                      <Trash2Icon />
-                    </Button>
-                  </DropdownMenuItem>
-                ))
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 max-w-28 truncate px-2 text-xs"
-              >
-                {model.replace('claude-', '').replace('gemini-', '')}
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuRadioGroup value={model} onValueChange={setModel}>
-                {availableModels.map((m) => (
-                  <DropdownMenuRadioItem key={m} value={m}>
-                    {m}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Close chat"
-            onClick={onClose}
-          >
-            <XIcon />
-          </Button>
-        </div>
-
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>Context: {saturationPct}%</span>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-            <div
-              className={cn(
-                'h-full rounded-full transition-all',
-                recommendNewChat ? 'bg-destructive' : 'bg-primary',
-              )}
-              style={{ width: `${Math.min(100, saturationPct)}%` }}
-            />
-          </div>
-        </div>
-
-        {recommendNewChat ? (
-          <div
-            data-testid="chat-saturation-warning"
-            className="rounded-md border border-destructive/40 bg-destructive/10 px-2 py-2 text-xs text-foreground"
-          >
-            <p className="mb-2">
-              Context window usage is high. Start a new chat to keep responses reliable.
-            </p>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              onClick={() => void startNewChatFromSaturation()}
-            >
-              Start New Chat
-            </Button>
-          </div>
-        ) : null}
-      </header>
-
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-4 px-3 py-3">
-          {showEmptyState ? (
-            <div className="space-y-3 pt-6">
-              <p className="text-center text-sm text-muted-foreground">
-                Ask about your org, request changes, or explore CRM and reports.
-              </p>
-              <div className="flex flex-col gap-2">
-                {EMPTY_PROMPTS.map((prompt) => (
-                  <Button
-                    key={prompt}
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-auto whitespace-normal px-3 py-2 text-left text-xs font-normal"
-                    onClick={() => setInput(prompt)}
-                  >
-                    {prompt}
-                  </Button>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {messages.map((msg) => (
-            <MessageBubble key={msg.id} role={msg.role}>
-              {msg.role === 'assistant' ? (
-                <>
-                  <ThinkingDisclosure
-                    thinkingSteps={msg.thinking_steps ?? []}
-                    toolCalls={msg.tool_calls ?? []}
-                    streaming={false}
-                    hasAnswerText={Boolean(msg.content?.trim())}
-                  />
-                  {msg.content ? <SimpleMarkdown text={msg.content} /> : null}
-                  {(msg.ui_cards ?? []).map((card) => (
-                    <div key={card.id} className="mt-2">
-                      <QuickActionCard
-                        card={card}
-                        messageId={msg.id}
-                        threadId={activeThreadId ?? ''}
-                        onUiEffects={handleUiEffects}
-                        onOpenNode={onOpenNode}
-                        onCardUpdated={(cardId, next) => {
-                          void afterConfirmRefetch(msg.id, cardId, next)
-                        }}
-                      />
-                    </div>
-                  ))}
-                </>
-              ) : (
-                <p className="whitespace-pre-wrap text-sm">{msg.content}</p>
-              )}
-            </MessageBubble>
-          ))}
-
-          {streaming ? (
-            <MessageBubble role="assistant">
-              <ThinkingDisclosure
-                thinkingSteps={streamingThinking ? [{ text: streamingThinking }] : []}
-                liveTools={streamingTools}
-                streaming
-                hasAnswerText={streamingText.length > 0}
-              />
-              {streamingText ? <SimpleMarkdown text={streamingText} /> : null}
-              {streamingCards.map((card) => (
-                <div key={card.id} className="mt-2">
-                  <QuickActionCard
-                    card={card}
-                    messageId={null}
-                    threadId={activeThreadId ?? ''}
-                    onUiEffects={handleUiEffects}
-                    onOpenNode={onOpenNode}
-                    onCardUpdated={() => {}}
-                  />
-                </div>
-              ))}
-              {!streamingText ? (
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Loader2Icon className="size-3 animate-spin" />
-                  Working…
-                </div>
-              ) : null}
-            </MessageBubble>
-          ) : null}
-
-          {chatError ? (
-            <div
-              role="alert"
-              data-testid="chat-error"
-              className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
-            >
-              {chatError}
-            </div>
-          ) : null}
-
-          <div ref={scrollAnchorRef} />
-        </div>
-      </ScrollArea>
-
-      <footer className="shrink-0 border-t border-border px-3 py-2">
-        {referencedThreads.length > 0 ? (
-          <div className="mb-2 flex flex-wrap gap-1">
-            {referencedThreads.map((ref) => (
-              <Badge key={ref.id} variant="secondary" className="gap-1 pr-1 font-normal">
-                @{threadLabel(ref)}
-                <button
-                  type="button"
-                  className="rounded-sm p-0.5 hover:bg-muted"
-                  aria-label={`Remove reference ${threadLabel(ref)}`}
-                  onClick={() => removeReferencedThread(ref.id)}
-                >
-                  <XIcon className="size-3" />
-                </button>
-              </Badge>
-            ))}
-          </div>
-        ) : null}
-
-        <div className="mb-2 flex items-center gap-2">
-          <DropdownMenu open={refPickerOpen} onOpenChange={setRefPickerOpen}>
-            <DropdownMenuTrigger asChild>
-              <Button type="button" variant="outline" size="sm" className="h-8 text-xs">
-                <AtSignIcon className="size-3" />
-                Reference chat
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-h-60 w-56 overflow-y-auto">
-              {threads.filter((t) => t.id !== activeThreadId).length === 0 ? (
-                <DropdownMenuItem disabled>No other threads</DropdownMenuItem>
-              ) : (
-                threads
-                  .filter((t) => t.id !== activeThreadId)
-                  .map((thread) => (
-                    <DropdownMenuItem
-                      key={thread.id}
-                      onSelect={(e) => {
-                        e.preventDefault()
-                        attachReferencedThread(thread)
-                      }}
-                    >
-                      {threadLabel(thread)}
-                    </DropdownMenuItem>
-                  ))
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-
-        <div className="flex items-end gap-2">
-          <Textarea
-            data-testid="chat-input"
-            placeholder="Ask about your org, CRM, reports, or request changes…"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={onComposerKeyDown}
-            rows={2}
-            className="min-h-0 resize-none text-sm"
-            disabled={streaming}
-          />
-          <Button
-            type="button"
-            size="icon"
-            data-testid="chat-send-btn"
-            aria-label="Send message"
-            disabled={streaming || !input.trim()}
-            onClick={() => void sendMessage()}
-          >
-            {streaming ? <Loader2Icon className="animate-spin" /> : <SendIcon />}
-          </Button>
-        </div>
-      </footer>
+      <ChatHeader
+        threads={threads}
+        activeThreadId={activeThreadId}
+        model={model}
+        availableModels={availableModels}
+        saturationPct={saturationPct}
+        recommendNewChat={recommendNewChat}
+        historyOpen={historyOpen}
+        onHistoryOpenChange={setHistoryOpen}
+        onStartNewChat={() => void startNewChat()}
+        onLoadThread={(id) => void loadThread(id)}
+        onDeleteThread={(id) => void deleteThread(id)}
+        onModelChange={setModel}
+        onClose={onClose}
+        onStartNewChatFromSaturation={() => void startNewChatFromSaturation()}
+      />
+      <ChatMessageList
+        messages={messages}
+        streaming={streaming}
+        streamingText={streamingText}
+        thinkingSteps={thinkingSteps}
+        streamingTools={streamingTools}
+        streamingCards={streamingCards}
+        chatError={chatError}
+        activeThreadId={activeThreadId}
+        scrollAnchorRef={scrollAnchorRef}
+        onPromptSelect={setInput}
+        onUiEffects={handleUiEffects}
+        onOpenNode={onOpenNode}
+        onCardUpdated={(messageId, cardId, next) => void afterConfirmRefetch(messageId, cardId, next)}
+      />
+      <ChatComposer
+        input={input}
+        onInputChange={setInput}
+        onSend={() => void sendMessage()}
+        onStop={() => void handleStopTurn()}
+        streaming={streaming}
+        activeTurnId={activeTurnId}
+        cancelling={cancelling}
+        referencedThreads={referencedThreads}
+        refPickerOpen={refPickerOpen}
+        onRefPickerOpenChange={setRefPickerOpen}
+        threads={threads}
+        activeThreadId={activeThreadId}
+        onAttachReferencedThread={attachReferencedThread}
+        onRemoveReferencedThread={(id) => setReferencedThreads((prev) => prev.filter((t) => t.id !== id))}
+      />
     </aside>
-  )
-}
-
-function MessageBubble({
-  role,
-  children,
-}: {
-  role: 'user' | 'assistant'
-  children: ReactNode
-}) {
-  const isUser = role === 'user'
-  return (
-    <div
-      className={cn(
-        'rounded-lg border px-3 py-2',
-        isUser
-          ? 'ml-6 border-border bg-muted/50'
-          : 'mr-2 border-transparent bg-transparent pl-0',
-      )}
-    >
-      {children}
-    </div>
   )
 }

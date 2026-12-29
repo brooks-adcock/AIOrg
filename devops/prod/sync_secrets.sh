@@ -37,6 +37,7 @@ keys = [
     "AUTH0_MGMT_CLIENT_SECRET",
     "FORM_REQUEST_API_KEY",
     "FORM_REQUEST_CONTEXT_ID",
+    "CHAT_EVENTS_SIGNING_SECRET",
 ]
 data = {k: os.environ[k] for k in keys if os.environ.get(k)}
 if not data:

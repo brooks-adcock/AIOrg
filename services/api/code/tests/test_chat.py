@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import secrets
 from contextlib import contextmanager
 from typing import Any
 from uuid import UUID
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
-from aiorg import chat, db
+from aiorg import chat, db, mcp_tools
 from aiorg.auth import AuthContext
 from aiorg.llm import (
     MODEL_CATALOG,
@@ -83,7 +85,7 @@ def _usage_event_count(conn, tenant_id: UUID, source_type: str) -> int:
 @contextmanager
 def _isolated_tenant():
     tenant_id = uuid7()
-    slug = f"chat-test-{str(tenant_id)[:8]}"
+    slug = f"chat-test-{tenant_id}"
     with db.connect(admin=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -888,7 +890,6 @@ def test_chat_blank_message_returns_400_and_failed_turn_leaves_no_orphan_user_ro
     )
     assert blank_res.status_code == 400
 
-    # Simulate an LLM provider crash mid-turn and confirm no orphaned user message is persisted.
     class _FailingProvider:
         def list_models(self):
             return [{"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "provider": "test"}]
@@ -928,3 +929,41 @@ def test_ui_effects_accumulator_skips_invalidation_when_force_required() -> None
     assert len(cards) == 1
     assert cards[0]["kind"] == "sme_draft_review"
     assert acc.to_dict() == {"invalidate_keys": [], "affected_node_ids": [], "navigate": None}
+
+
+def test_auth_context_snapshot_round_trip_and_fail_closed() -> None:
+    from aiorg.auth import AuthContext
+
+    group_a = uuid7()
+    group_b = uuid7()
+    original = AuthContext(
+        tenant_id=uuid7(),
+        actor_id="actor-snapshot",
+        tenant_slug="snapshot-tenant",
+        mode="dev_bypass",
+        group_ids=(group_a, group_b),
+        group_slugs=("eng", "ops"),
+        is_admin=False,
+        can_manage_secrets=False,
+        token_scope="read_write",
+        auth_channel="pat",
+        email="snapshot@example.com",
+        display_name="Snapshot User",
+    )
+    restored = AuthContext.from_snapshot(original.to_snapshot())
+    assert restored == original
+
+    minimal = AuthContext.from_snapshot(
+        {"tenant_id": str(uuid7()), "actor_id": "u1"},
+    )
+    assert minimal.is_admin is False
+    assert minimal.can_manage_secrets is False
+    assert minimal.token_scope == "read_only"
+    assert minimal.group_ids == ()
+
+    with pytest.raises(ValueError):
+        AuthContext.from_snapshot({"tenant_id": str(uuid7())})
+    with pytest.raises(ValueError):
+        AuthContext.from_snapshot({"actor_id": "u1"})
+
+

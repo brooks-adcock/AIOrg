@@ -424,6 +424,7 @@ run_backend_shift() {
   fi
 
   shift_lambda_live "aiorg-dispatcher-lambda" atomic
+  shift_lambda_live "aiorg-chat-events-auth-lambda" atomic
   shift_lambda_live "aiorg-website-form-lambda" atomic
 
   if ! step_enabled schema; then

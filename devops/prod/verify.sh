@@ -222,6 +222,7 @@ verify_aws() {
     aiorg-dispatcher-lambda
     aiorg-migrate-lambda
     aiorg-website-form-lambda
+    aiorg-chat-events-auth-lambda
   )
   local fn
   for fn in "${lambdas[@]}"; do
@@ -237,6 +238,17 @@ verify_aws() {
     fi
     echo "OK Lambda $fn not in VPC"
   done
+
+  local chat_events_api_id
+  chat_events_api_id="$(aws appsync list-apis \
+    --region "$AWS_REGION" \
+    --query "apis[?name=='aiorg-prod-chat-events'].apiId | [0]" \
+    --output text)"
+  if [[ -z "$chat_events_api_id" || "$chat_events_api_id" == "None" ]]; then
+    echo "AppSync Events API aiorg-prod-chat-events not found" >&2
+    return 1
+  fi
+  echo "OK AppSync Events API aiorg-prod-chat-events ($chat_events_api_id)"
 
   local retention
   retention="$(aws logs describe-log-groups \

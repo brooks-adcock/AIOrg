@@ -41,15 +41,22 @@ _EXPECTED_LAMBDAS = {
     "aiorg-dispatcher-lambda",
     "aiorg-migrate-lambda",
     "aiorg-website-form-lambda",
+    "aiorg-chat-events-auth-lambda",
 }
 
 _EXPECTED_ALIAS_LOGICAL_IDS = {
     "WebsiteFormLambdaAliaslive4DB2A4D1",
+    "ChatEventsAuthLambdaAliaslive4C6337BA",
     "ApiLambdaAliasliveB7267959",
     "WorkerLambdaAliaslive897388FF",
     "DispatcherLambdaAliaslive17EB043B",
     "MigrateLambdaAliaslive28B65D93",
 }
+
+_APPSYNC_EVENTS_ENV_KEYS = (
+    "APPSYNC_EVENTS_HTTP_DOMAIN",
+    "APPSYNC_EVENTS_REALTIME_DOMAIN",
+)
 
 _ISMS_COMPLIANCE_DOCS = (
     "isms_scope.md",
@@ -137,6 +144,54 @@ def _iam_policy_statement_named(policy: dict, sid: str) -> dict | None:
         if statement.get("Sid") == sid:
             return statement
     return None
+
+
+def _iam_statement_actions(statement: dict) -> list[str]:
+    actions = statement.get("Action", [])
+    if isinstance(actions, str):
+        return [actions]
+    return list(actions)
+
+
+def _iam_statement_resources(statement: dict) -> list[str]:
+    resources = statement.get("Resource", [])
+    if isinstance(resources, str):
+        return [resources]
+    return list(resources)
+
+
+def _lambda_environment_variables(template: Template, function_name: str) -> dict:
+    resources = template.to_json()["Resources"]
+    for resource in resources.values():
+        if resource["Type"] != "AWS::Lambda::Function":
+            continue
+        props = resource.get("Properties", {})
+        if props.get("FunctionName") != function_name:
+            continue
+        return props.get("Environment", {}).get("Variables", {})
+    raise AssertionError(f"missing Lambda function {function_name}")
+
+
+def _role_default_policy_actions(template: Template, role_logical_id_prefix: str) -> set[str]:
+    resources = template.to_json()["Resources"]
+    actions: set[str] = set()
+    for logical_id, resource in resources.items():
+        if resource["Type"] != "AWS::IAM::Policy":
+            continue
+        if not logical_id.startswith(role_logical_id_prefix):
+            continue
+        if "DefaultPolicy" not in logical_id:
+            continue
+        document = resource.get("Properties", {}).get("PolicyDocument", {})
+        for statement in document.get("Statement", []):
+            if statement.get("Effect") != "Allow":
+                continue
+            statement_actions = statement.get("Action", [])
+            if isinstance(statement_actions, str):
+                statement_actions = [statement_actions]
+            actions.update(statement_actions)
+    assert actions, f"missing default policy for role prefix {role_logical_id_prefix}"
+    return actions
 
 
 def _extract_bash_function(source: str, name: str) -> str:
@@ -229,7 +284,7 @@ class TestAIOrgCdkStack:
             },
         )
 
-    def test_five_lambdas_live_aliases_and_codedeploy(self, aiorg_template: Template) -> None:
+    def test_six_lambdas_live_aliases_and_codedeploy(self, aiorg_template: Template) -> None:
         resources = aiorg_template.to_json()["Resources"]
         lambda_names = {
             props.get("FunctionName")
@@ -242,13 +297,13 @@ class TestAIOrgCdkStack:
         }
         assert lambda_names == _EXPECTED_LAMBDAS
 
-        aiorg_template.resource_count_is("AWS::Lambda::Alias", 5)
+        aiorg_template.resource_count_is("AWS::Lambda::Alias", 6)
         live_aliases = [
             resource["Properties"]
             for resource in resources.values()
             if resource["Type"] == "AWS::Lambda::Alias"
         ]
-        assert len(live_aliases) == 5
+        assert len(live_aliases) == 6
         assert all(alias.get("Name") == "live" for alias in live_aliases)
 
         codedeploy_groups = [
@@ -279,12 +334,86 @@ class TestAIOrgCdkStack:
             for lid, resource in resources.items()
             if resource["Type"] == "AWS::Lambda::Version"
         }
-        assert len(versions) == 5
+        assert len(versions) == 6
         for lid, resource in versions.items():
             assert "BootstrapVersion" in lid
             assert "CurrentVersion" not in lid
             assert resource.get("DeletionPolicy") == "Retain"
             assert resource.get("UpdateReplacePolicy") == "Retain"
+
+    def test_chat_events_appsync_api_channel_and_auth_permission(
+        self, aiorg_template: Template
+    ) -> None:
+        aiorg_template.has_resource_properties(
+            "AWS::AppSync::Api",
+            {
+                "Name": "aiorg-prod-chat-events",
+                "EventConfig": Match.object_like(
+                    {
+                        "ConnectionAuthModes": [{"AuthType": "AWS_LAMBDA"}],
+                        "DefaultPublishAuthModes": [{"AuthType": "AWS_IAM"}],
+                        "DefaultSubscribeAuthModes": [{"AuthType": "AWS_LAMBDA"}],
+                        "AuthProviders": Match.array_with(
+                            [
+                                Match.object_like({"AuthType": "AWS_IAM"}),
+                                Match.object_like(
+                                    {
+                                        "AuthType": "AWS_LAMBDA",
+                                        "LambdaAuthorizerConfig": Match.object_like(
+                                            {
+                                                "AuthorizerResultTtlInSeconds": 300,
+                                                "AuthorizerUri": {
+                                                    "Ref": "ChatEventsAuthLambdaAliaslive4C6337BA"
+                                                },
+                                            }
+                                        ),
+                                    }
+                                ),
+                            ]
+                        ),
+                    }
+                ),
+            },
+        )
+        aiorg_template.has_resource_properties(
+            "AWS::AppSync::ChannelNamespace",
+            {"Name": "chat"},
+        )
+        aiorg_template.has_resource_properties(
+            "AWS::Lambda::Permission",
+            {
+                "Principal": "appsync.amazonaws.com",
+                "Action": "lambda:InvokeFunction",
+                "FunctionName": {"Ref": "ChatEventsAuthLambdaAliaslive4C6337BA"},
+            },
+        )
+
+    def test_appsync_events_env_vars_api_worker_not_auth_lambda(
+        self, aiorg_template: Template
+    ) -> None:
+        for function_name in ("aiorg-api-lambda", "aiorg-worker-lambda"):
+            env = _lambda_environment_variables(aiorg_template, function_name)
+            for key in _APPSYNC_EVENTS_ENV_KEYS:
+                assert key in env, f"{function_name} missing {key}"
+        auth_env = _lambda_environment_variables(
+            aiorg_template, "aiorg-chat-events-auth-lambda"
+        )
+        for key in _APPSYNC_EVENTS_ENV_KEYS:
+            assert key not in auth_env
+
+    def test_worker_role_grants_appsync_publish_api_role_does_not(
+        self, aiorg_template: Template
+    ) -> None:
+        api_actions = _role_default_policy_actions(aiorg_template, "ApiLambdaRole")
+        worker_actions = _role_default_policy_actions(aiorg_template, "WorkerLambdaRole")
+        assert "sqs:SendMessage" in api_actions
+        assert not any(action.startswith("appsync:") for action in api_actions)
+        assert "appsync:EventPublish" in worker_actions
+
+    def test_chat_events_stack_outputs(self, aiorg_template: Template) -> None:
+        outputs = aiorg_template.to_json().get("Outputs", {})
+        assert "ChatEventsHttpDomain" in outputs
+        assert "ChatEventsRealtimeDomain" in outputs
 
     def test_api_lambda_asset_hash_is_sha256_hex(self, lambda_hash_repo: Path) -> None:
         digest = lambda_bundling.compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
@@ -402,6 +531,52 @@ class TestIamAndDeployScripts:
         text = policy_path.read_text(encoding="utf-8")
         json.loads(text)
 
+    def test_provisioner_policy_allows_appsync_provisioning(self) -> None:
+        policy = json.loads(
+            (_REPO_ROOT / "devops/prod/iam/provisioner-policy.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        infra = _iam_policy_statement_named(policy, "ProvisionAiorgInfra")
+        assert infra is not None
+        assert "appsync:*" in _iam_statement_actions(infra)
+
+    def test_permissions_boundary_allows_appsync_support_reads(self) -> None:
+        policy = json.loads(
+            (_REPO_ROOT / "devops/prod/iam/permissions-boundary.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        reads = _iam_policy_statement_named(policy, "AllowUntaggedSupportReads")
+        assert reads is not None
+        actions = set(_iam_statement_actions(reads))
+        assert "appsync:ListApis" in actions
+        assert "appsync:GetApi" in actions
+
+    def test_deployer_policy_chat_events_auth_and_appsync_guards(self) -> None:
+        policy = json.loads(
+            (_REPO_ROOT / "devops/prod/iam/deployer-policy.json").read_text(encoding="utf-8")
+        )
+        publish = _iam_policy_statement_named(policy, "PublishLambdaVersionsAndShiftLiveAliases")
+        assert publish is not None
+        resources = _iam_statement_resources(publish)
+        assert any("aiorg-chat-events-auth-lambda" in arn for arn in resources)
+
+        support_reads = _iam_policy_statement_named(
+            policy, "AllowDeployAndVerifySupportReads"
+        )
+        assert support_reads is not None
+        support_actions = set(_iam_statement_actions(support_reads))
+        assert "appsync:ListApis" in support_actions
+        assert "appsync:GetApi" in support_actions
+
+        deny = _iam_policy_statement_named(policy, "DenyInfraProvisioning")
+        assert deny is not None
+        deny_actions = set(_iam_statement_actions(deny))
+        assert "appsync:Create*" in deny_actions
+        assert "appsync:Delete*" in deny_actions
+        assert "appsync:Update*" in deny_actions
+
     def test_provisioner_policy_assumes_cdk_bootstrap_roles(self) -> None:
         policy = json.loads(
             (_REPO_ROOT / "devops/prod/iam/provisioner-policy.json").read_text(
@@ -505,6 +680,16 @@ class TestIamAndDeployScripts:
         )
         assert schema_pos != -1 and backend_pos != -1
         assert schema_pos < backend_pos
+
+    def test_run_backend_shift_shifts_chat_events_auth_lambda(self) -> None:
+        text = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")
+        fn = _extract_bash_function(text, "run_backend_shift")
+        assert 'shift_lambda_live "aiorg-chat-events-auth-lambda" atomic' in fn
+
+    def test_verify_sh_lists_chat_events_auth_and_appsync_api(self) -> None:
+        text = (_REPO_ROOT / "devops/prod/verify.sh").read_text(encoding="utf-8")
+        assert "aiorg-chat-events-auth-lambda" in text
+        assert "aiorg-prod-chat-events" in text
 
     def test_run_schema_publishes_migrate_before_live_invoke(self) -> None:
         text = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")

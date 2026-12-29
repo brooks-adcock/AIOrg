@@ -1,0 +1,97 @@
+{
+  "change_id": "26_12_29_async_chat",
+  "goal": "Decouple in-app chat turn execution from ApiLambda's 30-second API Gateway HTTP API ceiling by accepting turns asynchronously (`202 Accepted` on `POST /v1/chat/threads/{thread_id}/turns`), executing a single unified streaming LLM (`litellm`-backed `LlmProvider.invoke_stream`) + 12-tool MCP loop in the 15-minute WorkerLambda (and local worker loop) via SQS/`claim_ready_chat_turns`, pushing real-time turn events over AWS AppSync Events WebSockets (CDK L2 `EventApi`, fail-closed `PyJWT` Lambda authorizer, `aws-amplify/data` browser client) backed by a single-source-of-truth `chat_turn_events` Postgres log with `/events?after_seq=N` catch-up and local polling, and supporting mid-turn cooperative cancellation and seamless reconnect in a modular `@tanstack/react-query` SPA.",
+  "non_goals": [
+    "Changing the 12 MCP tools, SME impact evaluation logic (`solid`/`good`/`neutral`/`worried`/`terrified`), or `POST /v1/chat/threads/{thread_id}/confirm-draft` semantics.",
+    "Replacing API Gateway HTTP API (`v2`) for regular REST or `/mcp` endpoints.",
+    "Removing or breaking backward compatibility of `POST /v1/chat/threads/{thread_id}/messages` (`stream: false` and `stream: true`).",
+    "Introducing third-party WebSocket services (Pusher, Ably) or always-on ECS/Fargate containers."
+  ],
+  "constraints": [
+    "Follow well-established libraries and constructs; hand-rolling LLM wire protocols, tokens, WebSocket framing, local-only SSE shims for async turns, or L1 CloudFormation boilerplate where L2 exists is prohibited (`litellm`, `PyJWT`, `aws-amplify/data`, `@tanstack/react-query`, CDK L2 `appsync.EventApi`).",
+    "Every source and test file must remain strictly under 1,000 lines.",
+    "All new database tables (`chat_turns`, `chat_turn_events`) must enforce Postgres RLS (`ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`) with `tenant_isolation_policy` using `(select current_setting('app.current_tenant_id', true)::uuid)` and grant table permissions to `app_user`; `chat_turn_events` is the single source of truth for in-flight turn state.",
+    "`claim_ready_chat_turns`, `list_orphaned_queued_chat_turns`, and `fail_stale_chat_turns` must be `SECURITY DEFINER`, enforce `tenants.status = 'active'` where applicable, use `FOR UPDATE SKIP LOCKED`, and grant `EXECUTE` only to `app_user`.",
+    "Turn completion must atomically commit `chat_messages`, `chat_threads`, final `chat_turn_events`, and `complete_chat_turn` in one transaction before `db.after_commit` publishes `done` to AppSync, with `usage_meter.record` and `usage_meter.record_compute` executing in a separate post-commit transaction to prevent `tenants` `FOR KEY SHARE` -> `FOR UPDATE` lock-upgrade deadlocks.",
+    "All `/v1` API changes and SQS queue envelope changes (`schema_version = 1`, adding `kind = \"chat_turn\"` alongside `\"agent_run\"` and `\"tenant_purge\"`) must be strictly additive per `docs/devops_plan.md` §7.5.",
+    "CloudFormation resources in `AIOrgProdStack` must remain strictly acyclic (`ChatEventsAuthLambda -> ChatEventsApi -> ApiLambda / WorkerLambda`) and conform to `devops/prod/iam/` least-privilege permission boundaries."
+  ],
+  "acceptance_checks": [
+    "AC1: `POST /v1/chat/threads/{thread_id}/turns` validates auth (`403` on `read_only` token), thread ownership (`404`), model (`400`), single active turn (`409` on both local `psycopg` and prod RDS Data API `UniqueViolation`), and `usage_meter.require_allowance` (`402`), persists the user message and `'queued'` `chat_turns` row with a full `AuthContext` snapshot, enqueues `kind=\"chat_turn\"` when `AGENT_RUNS_QUEUE_URL` is configured, and returns `202 Accepted` with `turn`, `user_message`, and `realtime` subscription details (`mode: \"appsync_events\"` in prod, `mode: \"poll\"` locally).",
+    "AC2: A single shared `_run_turn_loop` generator powers both `/messages` and `execute_queued_chat_turn` over `LlmProvider.invoke_stream` (backed by `litellm` in `aiorg/llm/`), emits tool-iteration text as `thinking_delta` (never leaking into `text_delta`), preserves Bedrock `reasoningContent.signature` across multi-turn iterations, batches events into multi-row `chat_turn_events` inserts and persistent-client AppSync publishes (enforcing the <240 KB payload guard in all environments), and commits completion atomically before publishing `done`.",
+    "AC3: `appsync_authorizer_handler` runs `assert_prod_runtime_config()`, verifies `PyJWT` HS256 channel tokens (failing closed in prod when `CHAT_EVENTS_SIGNING_SECRET` is unset or when `requestContext.operation` is missing/empty/unknown), rejects `EVENT_PUBLISH`, returns `handlerContext`, and restricts `EVENT_SUBSCRIBE` strictly to `/chat/{tenant_id}/{thread_id}`.",
+    "AC4: `POST /v1/chat/threads/{thread_id}/turns/{turn_id}/cancel` cancels `'queued'` turns immediately (publishing a terminal `done` event to AppSync Events and returning the cancelled turn) and halts `'running'` turns cooperatively between LLM/tool calls; `fail_stale_turns_batch` marks stale `'running'` turns `'failed'` and publishes a terminal `error` event to AppSync Events.",
+    "AC5: `ChatSidebar` (`<400` lines, decomposed into `useChatTurnStream`, `ChatHeader`, `ChatMessageList`, `ChatComposer` with `@tanstack/react-query`) subscribes via `aws-amplify/data` (`mode: \"appsync_events\"`) and `/events?after_seq=N` (`mode: \"poll\"` and catch-up/fallback), replays `after_seq=0` on mid-turn reload without dropping tokens, supports cooperative mid-turn Stop, and passes all backend pytest suites, CDK synth tests, UI Vitest/lint/build checks, and Playwright E2E chat tests with every file `<1,000` lines."
+  ],
+  "touch_list": {
+    "create": [
+      "code_review.md",
+      "services/db/migrations/015_async_chat_turns.sql",
+      "services/api/code/aiorg/llm/__init__.py",
+      "services/api/code/aiorg/llm/models.py",
+      "services/api/code/aiorg/llm/litellm_provider.py",
+      "services/api/code/aiorg/llm/deterministic.py",
+      "services/api/code/aiorg/chat/events_bus.py",
+      "services/api/code/aiorg/chat/turns_store.py",
+      "services/api/code/tests/test_chat_async_turns.py",
+      "services/api/code/tests/test_chat_events_and_streaming.py",
+      "services/ui/code/src/components/chat/use-chat-turn-stream.ts",
+      "services/ui/code/src/components/chat/chat-header.tsx",
+      "services/ui/code/src/components/chat/chat-message-list.tsx",
+      "services/ui/code/src/components/chat/chat-composer.tsx",
+      "services/ui/code/src/components/chat/chat-api.test.ts",
+      "docs/changes/26_12_29_async_chat/distillation.md",
+      "docs/changes/26_12_29_async_chat/prd.md",
+      "docs/changes/26_12_29_async_chat/approach.md",
+      "docs/changes/26_12_29_async_chat/plan.md",
+      "docs/changes/26_12_29_async_chat/testing_plan.md",
+      "docs/changes/26_12_29_async_chat/decision_log.md",
+      "docs/changes/26_12_29_async_chat/notes.md",
+      "docs/changes/26_12_29_async_chat/arch_review.md",
+      "docs/changes/26_12_29_async_chat/change_contract.json"
+    ],
+    "modify": [
+      "services/db/Dockerfile.dev",
+      "services/api/requirements.txt",
+      "services/api/code/aiorg/platform_secrets.py",
+      "services/api/code/aiorg/auth.py",
+      "services/api/code/aiorg/rds_data_api.py",
+      "services/api/code/aiorg/chat/__init__.py",
+      "services/api/code/aiorg/chat/store.py",
+      "services/api/code/aiorg/chat/turn.py",
+      "services/api/code/aiorg/aws_runtime.py",
+      "services/api/code/lambda_handlers.py",
+      "services/api/code/handlers/chat.py",
+      "services/worker/requirements.txt",
+      "services/worker/code/main.py",
+      "services/docker-compose.dev.yml",
+      "devops/local/.env",
+      "services/api/code/tests/test_chat.py",
+      "services/api/code/tests/test_devops_aws_runtime.py",
+      "services/api/code/tests/test_cdk_stack_and_ci.py",
+      "devops/prod/cdk/stacks/aiorg_stack.py",
+      "devops/prod/cdk/stacks/lambda_bundling.py",
+      "devops/prod/iam/permissions-boundary.json",
+      "devops/prod/iam/provisioner-policy.json",
+      "devops/prod/iam/deployer-policy.json",
+      "devops/prod/deploy.sh",
+      "devops/prod/verify.sh",
+      "services/ui/code/package.json",
+      "services/ui/code/package-lock.json",
+      "services/ui/code/src/components/chat/chat-types.ts",
+      "services/ui/code/src/components/chat/chat-api.ts",
+      "services/ui/code/src/components/chat/chat-sidebar.tsx",
+      "services/ui/code/e2e/mcp-and-chat.spec.ts"
+    ],
+    "delete": [
+      "services/api/code/aiorg/llm.py"
+    ]
+  },
+  "invariants": [
+    "Per-user and per-tenant chat thread isolation (`(tenant_id, user_id)` ownership returning `404` on mismatch and Postgres RLS on `tenant_id`).",
+    "Full caller `AuthContext` fidelity (`group_ids`, `group_slugs`, `is_admin`, `can_manage_secrets`, `token_scope`, `auth_channel`) preserved across async worker execution with fail-closed defaults.",
+    "All 12 MCP tools and SME gate semantics (`solid`/`good`/`neutral` commit immediately, `worried`/`terrified` creates pending draft review card confirmed via `/confirm-draft`) remain unchanged.",
+    "Existing synchronous/SSE `POST /v1/chat/threads/{thread_id}/messages` endpoint and `tenant_purge` SQS handling remain functional and backward-compatible.",
+    "Serverless scale-to-zero posture in AWS production (Aurora v2 `0.0 ACU`, Lambda, SQS, AppSync Events pay-per-use; no always-on containers or NAT Gateways)."
+  ]
+}

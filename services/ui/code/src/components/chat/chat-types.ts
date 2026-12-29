@@ -117,16 +117,76 @@ export interface UsageSnapshot {
   recommend_new_chat?: boolean
 }
 
+export type ChatTurnStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface ChatTurnRecord {
+  id: string
+  thread_id: string
+  user_message_id?: string
+  assistant_message_id?: string | null
+  model?: string
+  status: ChatTurnStatus
+  cancel_requested?: boolean
+  error_detail?: string | null
+  last_seq?: number
+  started_at?: string
+  completed_at?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface ChatRealtimeSubscription {
+  mode: 'appsync_events' | 'poll'
+  channel: string
+  http_domain?: string
+  realtime_domain?: string
+  region?: string
+  authorization_token?: string
+}
+
+export interface StartChatTurnResponse {
+  turn: ChatTurnRecord
+  user_message: ChatMessage
+  realtime: ChatRealtimeSubscription
+}
+
+export type ChatThreadDetail = ThreadSummary & {
+  messages?: ChatMessage[]
+  active_turn?: ChatTurnRecord | null
+  realtime?: ChatRealtimeSubscription | null
+}
+
+type ChatStreamEventBase = {
+  seq?: number
+  turn_id?: string
+}
+
 export type ChatStreamEvent =
-  | { type: 'thinking_delta'; text: string }
-  | { type: 'tool_call_start'; tool_call_id?: string; name?: string }
-  | { type: 'tool_call_result'; tool_call_id?: string; name?: string; ok?: boolean; summary?: string }
-  | { type: 'ui_card'; card: UiCard }
-  | { type: 'text_delta'; text: string }
-  | { type: 'ui_effects'; effects: ChatUiEffects }
-  | { type: 'usage_snapshot'; usage: UsageSnapshot }
-  | { type: 'error'; detail?: string }
-  | { type: 'done'; message?: ChatMessage; thread?: ThreadSummary }
+  | (ChatStreamEventBase & { type: 'thinking_delta'; text: string })
+  | (ChatStreamEventBase & {
+      type: 'tool_call_start'
+      tool_call_id?: string
+      name?: string
+    })
+  | (ChatStreamEventBase & {
+      type: 'tool_call_result'
+      tool_call_id?: string
+      name?: string
+      ok?: boolean
+      summary?: string
+    })
+  | (ChatStreamEventBase & { type: 'ui_card'; card: UiCard })
+  | (ChatStreamEventBase & { type: 'text_delta'; text: string })
+  | (ChatStreamEventBase & { type: 'ui_effects'; effects: ChatUiEffects })
+  | (ChatStreamEventBase & { type: 'usage_snapshot'; usage: UsageSnapshot })
+  | (ChatStreamEventBase & { type: 'error'; detail?: string })
+  | (ChatStreamEventBase & {
+      type: 'done'
+      message?: ChatMessage
+      thread?: ThreadSummary
+      status?: ChatTurnStatus
+      cancelled?: boolean
+    })
 
 export function threadLabel(
   thread: ThreadSummary | ReferencedThread | undefined,

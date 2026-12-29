@@ -5,13 +5,15 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from aiorg import llm
+from aiorg import db, llm
 from aiorg.auth import AuthContext
+from aiorg.chat import events_bus
 from aiorg.jsonutil import jsonable
 from aiorg.uuid7 import uuid7
 
 DEFAULT_MODEL = "claude-sonnet-4-6"
 DEFAULT_TITLE = "New chat"
+TITLE_MAX_LEN = 80
 SATURATION_RECOMMEND_PCT = 80.0
 HISTORY_MESSAGE_LIMIT = 30
 REFERENCED_THREAD_MESSAGE_LIMIT = 10
@@ -150,6 +152,8 @@ def get_thread(
     auth: AuthContext,
     thread_id: UUID,
 ) -> dict[str, Any]:
+    from aiorg.chat.turns_store import turn_dict
+
     thread = fetch_thread_row(conn, auth=auth, thread_id=thread_id)
     with conn.cursor() as cur:
         cur.execute(
@@ -164,6 +168,24 @@ def get_thread(
         messages = [message_dict(m) for m in cur.fetchall()]
     result = thread_dict(thread)
     result["messages"] = messages
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select *
+            from chat_turns
+            where tenant_id = %s and thread_id = %s and status in ('queued', 'running')
+            order by created_at desc
+            limit 1
+            """,
+            (auth.tenant_id, thread_id),
+        )
+        active_row = cur.fetchone()
+    result["active_turn"] = turn_dict(active_row) if active_row else None
+    result["realtime"] = events_bus.build_realtime_subscription(
+        auth.tenant_id,
+        auth.actor_id,
+        thread_id,
+    )
     return result
 
 
@@ -285,3 +307,27 @@ def summarize_referenced_threads(
     if not blocks:
         return ""
     return "## Referenced prior chats\n" + "\n\n".join(blocks)
+
+
+from aiorg.chat.turns_store import (  # noqa: E402
+    ACTIVE_TURN_STATUSES,
+    TERMINAL_TURN_STATUSES,
+    ChatTurnConflictError,
+    append_turn_events,
+    bootstrap_worker_turn,
+    claim_chat_turn_by_id,
+    claim_ready_chat_turns_batch,
+    complete_chat_turn,
+    create_queued_turn,
+    fail_chat_turn,
+    fail_stale_turns_batch,
+    finalize_chat_turn_atomic,
+    get_chat_turn,
+    get_chat_turn_row_for_worker,
+    is_turn_cancel_requested,
+    list_orphaned_queued_turns_batch,
+    list_turn_events_after,
+    request_cancel_turn,
+    turn_dict,
+    turn_event_dict,
+)

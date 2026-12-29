@@ -487,10 +487,29 @@ class RdsDataApiConnection:
         }
         if parameters:
             kwargs["parameters"] = parameters
-        return _call_rds_data_api_with_retry(
-            "execute_statement",
-            lambda: self._client.execute_statement(**kwargs),
-        )
+        try:
+            return _call_rds_data_api_with_retry(
+                "execute_statement",
+                lambda: self._client.execute_statement(**kwargs),
+            )
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            err: dict[str, Any] = {}
+            if isinstance(response, dict):
+                err = response.get("Error") or {}
+            msg = str(exc)
+            err_msg = str(err.get("message") or err.get("Message") or msg)
+            sql_state = str(err.get("sqlState") or err.get("SQLState") or "")
+            combined = f"{sql_state} {err_msg} {msg}".lower()
+            if (
+                "23505" in combined
+                or "duplicate key value violates unique constraint" in combined
+                or "unique constraint" in combined
+            ):
+                import psycopg.errors
+
+                raise psycopg.errors.UniqueViolation(msg) from exc
+            raise
 
     def _execute_sql(
         self,
