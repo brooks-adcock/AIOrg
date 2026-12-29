@@ -520,7 +520,7 @@ def iter_chat_turn_events(
                 """
                 insert into chat_messages (
                   id, tenant_id, thread_id, role, content, referenced_thread_ids
-                ) values (%s, %s, %s, 'user', %s, %s)
+                ) values (%s, %s, %s, 'user', %s, %s::uuid[])
                 """,
                 (
                     user_msg_id,

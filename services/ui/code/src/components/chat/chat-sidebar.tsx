@@ -37,6 +37,23 @@ import { cn } from '@/lib/utils'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
+async function extractErrorDetail(res: Response): Promise<string> {
+  try {
+    const contentType = res.headers.get('content-type') ?? ''
+    if (contentType.includes('application/json')) {
+      const body = (await res.json()) as { detail?: unknown; message?: unknown }
+      if (typeof body.detail === 'string' && body.detail.trim()) return body.detail
+      if (typeof body.message === 'string' && body.message.trim()) return body.message
+    } else {
+      const text = (await res.text()).trim()
+      if (text) return text.slice(0, 300)
+    }
+  } catch {
+    // Fall back to HTTP status below.
+  }
+  return res.statusText ? `${res.status} ${res.statusText}` : `Request failed (${res.status})`
+}
+
 const CHAT_MODELS = [
   'claude-sonnet-4-6',
   'claude-opus-4-6',
@@ -653,6 +670,7 @@ export function ChatSidebar({
   const [streamingThinking, setStreamingThinking] = useState('')
   const [streamingTools, setStreamingTools] = useState<LiveToolCall[]>([])
   const [streamingCards, setStreamingCards] = useState<UiCard[]>([])
+  const [chatError, setChatError] = useState<string | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
   const scrollAnchorRef = useRef<HTMLDivElement>(null)
 
@@ -704,10 +722,11 @@ export function ChatSidebar({
     setStreamingThinking('')
     setStreamingTools([])
     setStreamingCards([])
+    setChatError(null)
   }, [])
 
   const createThread = useCallback(
-    async (opts?: { parent_thread_id?: string; title?: string }) => {
+    async (opts?: { parent_thread_id?: string; title?: string; refresh?: boolean }) => {
       const res = await fetch(`${apiBase}/v1/chat/threads`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -717,9 +736,14 @@ export function ChatSidebar({
           parent_thread_id: opts?.parent_thread_id ?? undefined,
         }),
       })
-      if (!res.ok) return null
+      if (!res.ok) {
+        throw new Error(await extractErrorDetail(res))
+      }
       const thread = (await res.json()) as ThreadSummary
-      await refreshThreads()
+      setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)])
+      if (opts?.refresh !== false) {
+        void refreshThreads()
+      }
       return thread
     },
     [model, refreshThreads],
@@ -732,7 +756,7 @@ export function ChatSidebar({
 
   useEffect(() => {
     scrollToBottom()
-  }, [messages, streamingText, streamingThinking, streamingCards, scrollToBottom])
+  }, [messages, streamingText, streamingThinking, streamingCards, chatError, scrollToBottom])
 
   const startNewChat = useCallback(async () => {
     setMessages([])
@@ -743,14 +767,19 @@ export function ChatSidebar({
     setStreamingThinking('')
     setStreamingTools([])
     setStreamingCards([])
-    const thread = await createThread()
-    if (!thread?.id) return
-    setActiveThreadId(thread.id)
-    setUsage({
-      saturation_pct: thread.saturation_pct,
-      recommend_new_chat: thread.recommend_new_chat,
-      context_tokens: thread.context_tokens,
-    })
+    setChatError(null)
+    try {
+      const thread = await createThread()
+      if (!thread?.id) return
+      setActiveThreadId(thread.id)
+      setUsage({
+        saturation_pct: thread.saturation_pct,
+        recommend_new_chat: thread.recommend_new_chat,
+        context_tokens: thread.context_tokens,
+      })
+    } catch (err) {
+      setChatError(err instanceof Error && err.message ? err.message : 'Failed to create chat thread.')
+    }
   }, [createThread])
 
   const startNewChatFromSaturation = useCallback(async () => {
@@ -759,20 +788,25 @@ export function ChatSidebar({
       return
     }
     const prev = threads.find((t) => t.id === activeThreadId)
-    const thread = await createThread({ parent_thread_id: activeThreadId })
-    if (!thread?.id) return
-    setActiveThreadId(thread.id)
-    setMessages([])
-    setStreamingText('')
-    setStreamingThinking('')
-    setStreamingTools([])
-    setStreamingCards([])
-    setReferencedThreads(prev ? [{ id: prev.id, title: threadLabel(prev) }] : [])
-    setUsage({
-      saturation_pct: thread.saturation_pct,
-      recommend_new_chat: thread.recommend_new_chat,
-      context_tokens: thread.context_tokens,
-    })
+    setChatError(null)
+    try {
+      const thread = await createThread({ parent_thread_id: activeThreadId })
+      if (!thread?.id) return
+      setActiveThreadId(thread.id)
+      setMessages([])
+      setStreamingText('')
+      setStreamingThinking('')
+      setStreamingTools([])
+      setStreamingCards([])
+      setReferencedThreads(prev ? [{ id: prev.id, title: threadLabel(prev) }] : [])
+      setUsage({
+        saturation_pct: thread.saturation_pct,
+        recommend_new_chat: thread.recommend_new_chat,
+        context_tokens: thread.context_tokens,
+      })
+    } catch (err) {
+      setChatError(err instanceof Error && err.message ? err.message : 'Failed to create chat thread.')
+    }
   }, [activeThreadId, createThread, startNewChat, threads])
 
   const deleteThread = useCallback(
@@ -786,6 +820,7 @@ export function ChatSidebar({
         setActiveThreadId(null)
         setMessages([])
         setUsage(null)
+        setChatError(null)
       }
       setReferencedThreads((prev) => prev.filter((t) => t.id !== threadId))
     },
@@ -817,19 +852,12 @@ export function ChatSidebar({
     const text = input.trim()
     if (!text || streaming) return
 
-    let threadId = activeThreadId
-    if (!threadId) {
-      const created = await createThread()
-      if (!created?.id) return
-      threadId = created.id
-      setActiveThreadId(threadId)
-    }
-
     const optimisticUser: ChatMessage = {
       id: `local-user-${Date.now()}`,
       role: 'user',
       content: text,
     }
+    setChatError(null)
     setMessages((prev) => [...prev, optimisticUser])
     setInput('')
     setStreaming(true)
@@ -841,6 +869,16 @@ export function ChatSidebar({
     const referencedIds = referencedThreads.map((t) => t.id)
 
     try {
+      let threadId = activeThreadId
+      if (!threadId) {
+        const created = await createThread({ refresh: false })
+        if (!created?.id) {
+          throw new Error('Failed to create chat thread.')
+        }
+        threadId = created.id
+        setActiveThreadId(threadId)
+      }
+
       const res = await fetch(`${apiBase}/v1/chat/threads/${threadId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -853,7 +891,13 @@ export function ChatSidebar({
         }),
       })
 
-      if (!res.ok || !res.body) {
+      if (!res.ok) {
+        setChatError(await extractErrorDetail(res))
+        setStreaming(false)
+        return
+      }
+      if (!res.body) {
+        setChatError('Empty response stream from server.')
         setStreaming(false)
         return
       }
@@ -863,6 +907,7 @@ export function ChatSidebar({
       let buffer = ''
       let doneMessage: ChatMessage | null = null
       let doneThread: ThreadSummary | null = null
+      let streamError: string | null = null
 
       while (true) {
         const { value, done } = await reader.read()
@@ -918,6 +963,11 @@ export function ChatSidebar({
               handleUiEffects(evt.effects as ChatUiEffects)
             } else if (type === 'usage_snapshot' && evt.usage && typeof evt.usage === 'object') {
               setUsage(evt.usage as UsageSnapshot)
+            } else if (type === 'error') {
+              streamError =
+                typeof evt.detail === 'string' && evt.detail.trim()
+                  ? evt.detail
+                  : 'Chat request failed.'
             } else if (type === 'done') {
               if (evt.message && typeof evt.message === 'object') {
                 doneMessage = evt.message as ChatMessage
@@ -935,9 +985,11 @@ export function ChatSidebar({
       setStreamingThinking('')
       setStreamingTools([])
       setStreamingCards([])
-      setReferencedThreads([])
 
-      if (doneMessage) {
+      if (streamError) {
+        setChatError(streamError)
+      } else if (doneMessage) {
+        setReferencedThreads([])
         setMessages((prev) => {
           const withoutOptimisticDup = prev.filter(
             (m) => m.id !== optimisticUser.id || m.role !== 'user',
@@ -948,6 +1000,8 @@ export function ChatSidebar({
               : [...withoutOptimisticDup, optimisticUser]
           return [...withUser, doneMessage as ChatMessage]
         })
+      } else {
+        setChatError('No reply received from assistant.')
       }
 
       if (doneThread) {
@@ -960,11 +1014,12 @@ export function ChatSidebar({
           recommend_new_chat: doneThread.recommend_new_chat,
           context_tokens: doneThread.context_tokens,
         })
-      } else {
-        await refreshThreads()
+      } else if (!streamError) {
+        void refreshThreads()
       }
-    } catch {
+    } catch (err) {
       setStreaming(false)
+      setChatError(err instanceof Error && err.message ? err.message : 'Failed to send chat message.')
     }
   }, [
     activeThreadId,
@@ -1206,6 +1261,16 @@ export function ChatSidebar({
                 </div>
               ) : null}
             </MessageBubble>
+          ) : null}
+
+          {chatError ? (
+            <div
+              role="alert"
+              data-testid="chat-error"
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+            >
+              {chatError}
+            </div>
           ) : null}
 
           <div ref={scrollAnchorRef} />

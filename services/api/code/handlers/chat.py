@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Literal
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from aiorg import llm
 from aiorg.auth import AuthContext, app_env, get_auth_context
 from aiorg.metering import AllowanceExceededError, usage_meter
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 
@@ -165,6 +167,7 @@ def post_thread_message_route(
             ):
                 yield f"data: {json.dumps(event, default=str)}\n\n"
         except Exception as exc:  # noqa: BLE001
+            logger.exception("chat stream error for thread %s", thread_id)
             payload = {"type": "error", "detail": str(exc)}
             yield f"data: {json.dumps(payload, default=str)}\n\n"
 

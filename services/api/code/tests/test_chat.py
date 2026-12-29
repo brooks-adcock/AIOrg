@@ -744,3 +744,38 @@ def test_chat_system_prompt_communication_and_decision_rules() -> None:
     assert "**Recommendation:**" in prompt
     assert prompt.index("## Communication style") < prompt.index("## MCP tools")
     assert "without repeating the full card text" in prompt
+
+
+def test_chat_stream_error_logs_exception_and_emits_sse_error(monkeypatch, caplog) -> None:
+    import handlers.chat as chat_handler
+
+    thread_id = uuid7()
+    auth = AuthContext(
+        tenant_id=uuid7(),
+        actor_id="dev-admin",
+        tenant_slug=TENANT_SLUG,
+        mode="dev_bypass",
+    )
+
+    monkeypatch.setattr(chat_handler, "_ensure_thread_exists", lambda _auth, _tid: None)
+
+    def _boom(**_kwargs):
+        raise RuntimeError("simulated chat turn failure")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_handler.chat, "iter_chat_turn_events", _boom)
+
+    app = create_app()
+    app.dependency_overrides[chat_handler.get_auth_context] = lambda: auth
+    client = TestClient(app)
+
+    with caplog.at_level("ERROR", logger="handlers.chat"):
+        res = client.post(
+            f"/v1/chat/threads/{thread_id}/messages",
+            json={"message": "hello", "stream": True},
+        )
+
+    assert res.status_code == 200
+    events = _parse_sse_events(res.text)
+    assert events == [{"type": "error", "detail": "simulated chat turn failure"}]
+    assert any("chat stream error" in rec.getMessage() for rec in caplog.records)
