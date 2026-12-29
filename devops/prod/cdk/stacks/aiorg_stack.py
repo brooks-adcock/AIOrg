@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 from aws_cdk import (
-    BundlingOptions,
     CfnOutput,
     Duration,
     RemovalPolicy,
@@ -37,9 +36,13 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from stacks.lambda_bundling import (
+    bundled_api_lambda_code,
+    ensure_website_lambda_asset,
+)
+
 _STACK_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _STACK_DIR.parent.parent.parent.parent
-_API_SERVICE_DIR = _REPO_ROOT / "services/api"
 _LAMBDA_ASSET_DIR = _STACK_DIR.parent.parent / "lambda"
 
 
@@ -71,36 +74,19 @@ def _env_or_prod_default(key: str, fallback: str = "") -> str:
     return _PROD_ENV_DEFAULTS.get(key, fallback)
 
 
-def _bundled_api_lambda_code() -> lambda_.Code:
-    """Install API Python deps into the Lambda asset (linux/amd64; matches x86_64 Lambdas)."""
-    return lambda_.Code.from_asset(
-        str(_REPO_ROOT),
-        bundling=BundlingOptions(
-            image=lambda_.Runtime.PYTHON_3_12.bundling_image,
-            platform="linux/amd64",
-            command=[
-                "bash",
-                "-c",
-                "grep -Ev '^pytest|^#|^\\s*$' services/api/requirements.txt "
-                "| pip install -r /dev/stdin -t /asset-output && "
-                "cp -au services/api/code/. /asset-output/ && "
-                "mkdir -p /asset-output/migrations && "
-                "cp -au services/db/migrations/. /asset-output/migrations/",
-            ],
-        ),
+def _add_bootstrap_live_alias(fn: lambda_.Function) -> lambda_.Alias:
+    bootstrap_version = lambda_.Version(
+        fn,
+        "BootstrapVersion",
+        lambda_=fn,
+        removal_policy=RemovalPolicy.RETAIN,
     )
-
-
-def _ensure_website_lambda_asset() -> None:
-    """Create a minimal website form proxy asset for offline ``cdk synth``."""
-    _LAMBDA_ASSET_DIR.mkdir(parents=True, exist_ok=True)
-    handler_path = _LAMBDA_ASSET_DIR / "website_form_proxy.py"
-    if not handler_path.exists():
-        handler_path.write_text(
-            "def handler(event, context):\n"
-            '    return {"statusCode": 503, "body": "form proxy not configured"}\n',
-            encoding="utf-8",
-        )
+    return lambda_.Alias(
+        fn,
+        "Aliaslive",
+        alias_name="live",
+        version=bootstrap_version,
+    )
 
 
 def _account_id_for_names(stack: Stack) -> str:
@@ -348,7 +334,7 @@ function handler(event) {
         # ------------------------------------------------------------------
         # Website form proxy Lambda
         # ------------------------------------------------------------------
-        _ensure_website_lambda_asset()
+        ensure_website_lambda_asset(_LAMBDA_ASSET_DIR)
 
         website_form_role = iam.Role(
             self,
@@ -391,7 +377,7 @@ function handler(event) {
                 "FORM_REQUEST_ORIGIN_VERIFY": form_origin_verify,
             },
         )
-        website_form_live = website_form_lambda.add_alias("live")
+        website_form_live = _add_bootstrap_live_alias(website_form_lambda)
         website_form_url = website_form_live.add_function_url(
             auth_type=lambda_.FunctionUrlAuthType.NONE,
         )
@@ -621,7 +607,7 @@ function handler(event) {
             )
         )
 
-        api_code = _bundled_api_lambda_code()
+        api_code = bundled_api_lambda_code(_REPO_ROOT)
 
         common_lambda_env = {
             "APP_ENV": "prod",
@@ -674,7 +660,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        api_live = api_lambda.add_alias("live")
+        api_live = _add_bootstrap_live_alias(api_lambda)
 
         worker_lambda = lambda_.Function(
             self,
@@ -689,7 +675,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        worker_live = worker_lambda.add_alias("live")
+        worker_live = _add_bootstrap_live_alias(worker_lambda)
         worker_live.add_event_source(
             lambda_event_sources.SqsEventSource(
                 self.run_queue,
@@ -711,7 +697,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        dispatcher_live = dispatcher_lambda.add_alias("live")
+        dispatcher_live = _add_bootstrap_live_alias(dispatcher_lambda)
 
         migrate_lambda = lambda_.Function(
             self,
@@ -725,7 +711,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        migrate_live = migrate_lambda.add_alias("live")
+        migrate_live = _add_bootstrap_live_alias(migrate_lambda)
 
         scheduler_role = iam.Role(
             self,

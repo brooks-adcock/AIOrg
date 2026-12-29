@@ -17,6 +17,7 @@
       "Effect": "Allow",
       "Action": [
         "sts:AssumeRole",
+        "sts:TagSession",
         "ssm:GetParameter",
         "ssm:GetParameters",
         "ssm:DescribeParameters",
@@ -101,15 +102,9 @@
       "Sid": "DenyWeakenPublicAccess",
       "Effect": "Deny",
       "Action": [
-        "s3:PutBucketPublicAccessBlock",
         "s3:DeleteBucketPublicAccessBlock"
       ],
-      "Resource": "*",
-      "Condition": {
-        "StringNotEquals": {
-          "s3:x-amz-public-access-block-configuration": "true,true,true,true"
-        }
-      }
+      "Resource": "*"
     },
     {
       "Sid": "DenyAiorgRoleChaining",
