@@ -36,6 +36,7 @@
         "s3:Put*",
         "s3:AbortMultipartUpload",
         "ssm:GetParameter",
+        "ssm:GetParameters",
         "ssm:PutParameter",
         "ssm:DeleteParameter",
         "ssm:DescribeParameters",
@@ -49,6 +50,15 @@
         "kms:TagResource"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "AssumeCdkBootstrapRoles",
+      "Effect": "Allow",
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession"
+      ],
+      "Resource": "arn:aws:iam::371544405947:role/cdk-hnb659fds-*-371544405947-us-east-1"
     },
     {
       "Sid": "ProvisionAiorgInfra",
@@ -105,14 +115,16 @@
       "Resource": [
         "arn:aws:iam::371544405947:role/aiorg-api-lambda",
         "arn:aws:iam::371544405947:role/aiorg-worker-lambda",
-        "arn:aws:iam::371544405947:role/aiorg-website-form-lambda"
+        "arn:aws:iam::371544405947:role/aiorg-website-form-lambda",
+        "arn:aws:iam::371544405947:role/aiorg-scheduler"
       ],
       "Condition": {
         "StringEquals": {
           "iam:PassedToService": [
             "lambda.amazonaws.com",
             "codedeploy.amazonaws.com",
-            "apigateway.amazonaws.com"
+            "apigateway.amazonaws.com",
+            "events.amazonaws.com"
           ]
         }
       }
@@ -137,15 +149,9 @@
       "Sid": "DenyPublicAccessWeakening",
       "Effect": "Deny",
       "Action": [
-        "s3:PutBucketPublicAccessBlock",
-        "s3:DeletePublicAccessBlock"
+        "s3:DeleteBucketPublicAccessBlock"
       ],
-      "Resource": "*",
-      "Condition": {
-        "StringNotEquals": {
-          "s3:PublicAccessBlockConfiguration": "true,true,true,true"
-        }
-      }
+      "Resource": "*"
     },
     {
       "Sid": "DenyCloudTrailAndCeptionlabs",

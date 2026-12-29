@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
+import jsii
 from aws_cdk import (
+    AssetHashType,
     BundlingOptions,
     CfnOutput,
+    ILocalBundling,
     Duration,
     RemovalPolicy,
     Stack,
@@ -71,24 +80,175 @@ def _env_or_prod_default(key: str, fallback: str = "") -> str:
     return _PROD_ENV_DEFAULTS.get(key, fallback)
 
 
+def _compute_api_lambda_asset_hash(repo_root: Path = _REPO_ROOT) -> str:
+    entries: list[tuple[str, Path]] = []
+
+    req_path = repo_root / "services/api/requirements.txt"
+    if req_path.is_file():
+        entries.append((req_path.relative_to(repo_root).as_posix(), req_path))
+
+    api_code_dir = repo_root / "services/api/code"
+    if api_code_dir.is_dir():
+        for path in api_code_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            rel_to_code = path.relative_to(api_code_dir)
+            parts = rel_to_code.parts
+            name = path.name
+            if (
+                "tests" in parts
+                or "__pycache__" in parts
+                or ".pytest_cache" in parts
+                or name.endswith((".pyc", ".pyo"))
+                or name.startswith(".")
+            ):
+                continue
+            entries.append((path.relative_to(repo_root).as_posix(), path))
+
+    migrations_dir = repo_root / "services/db/migrations"
+    if migrations_dir.is_dir():
+        for path in migrations_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            rel_to_migrations = path.relative_to(migrations_dir)
+            if "__pycache__" in rel_to_migrations.parts or path.name.startswith("."):
+                continue
+            entries.append((path.relative_to(repo_root).as_posix(), path))
+
+    entries.sort(key=lambda item: item[0])
+    digest = hashlib.sha256()
+    for rel_path, path in entries:
+        digest.update(rel_path.encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+@jsii.implements(ILocalBundling)
+class _LocalApiLambdaBundling:
+    def __init__(
+        self,
+        repo_root: Path = _REPO_ROOT,
+        *,
+        install_deps: bool | None = None,
+    ) -> None:
+        self._repo_root = repo_root
+        if install_deps is None:
+            install_deps = os.environ.get("AIORG_CDK_SKIP_BUNDLING_DEPS", "").strip() != "1"
+        self._install_deps = install_deps
+
+    def try_bundle(self, output_dir: str, *, image: Any = None, **kwargs: Any) -> bool:
+        try:
+            out_path = Path(output_dir)
+            out_path.mkdir(parents=True, exist_ok=True)
+            if self._install_deps:
+                req_src = self._repo_root / "services/api/requirements.txt"
+                filtered_lines: list[str] = []
+                for line in req_src.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#") or stripped.startswith("pytest"):
+                        continue
+                    filtered_lines.append(line)
+                tmp_req = tempfile.NamedTemporaryFile(
+                    mode="w",
+                    suffix=".txt",
+                    delete=False,
+                    encoding="utf-8",
+                )
+                tmp_req_path = tmp_req.name
+                try:
+                    tmp_req.write("\n".join(filtered_lines))
+                    if filtered_lines:
+                        tmp_req.write("\n")
+                    tmp_req.close()
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "pip",
+                            "install",
+                            "--platform",
+                            "manylinux2014_x86_64",
+                            "--implementation",
+                            "cp",
+                            "--python-version",
+                            "3.12",
+                            "--only-binary=:all:",
+                            "--upgrade",
+                            "-r",
+                            tmp_req_path,
+                            "-t",
+                            str(out_path),
+                            "--quiet",
+                        ],
+                        check=True,
+                    )
+                finally:
+                    Path(tmp_req_path).unlink(missing_ok=True)
+
+            shutil.copytree(
+                self._repo_root / "services/api/code",
+                out_path,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(
+                    "tests",
+                    "__pycache__",
+                    ".pytest_cache",
+                    "*.pyc",
+                    "*.pyo",
+                ),
+            )
+            shutil.copytree(
+                self._repo_root / "services/db/migrations",
+                out_path / "migrations",
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("__pycache__", ".*"),
+            )
+            return True
+        except Exception:
+            return False
+
+
 def _bundled_api_lambda_code() -> lambda_.Code:
     """Install API Python deps into the Lambda asset (linux/amd64; matches x86_64 Lambdas)."""
     return lambda_.Code.from_asset(
         str(_REPO_ROOT),
+        asset_hash=_compute_api_lambda_asset_hash(),
+        asset_hash_type=AssetHashType.CUSTOM,
         bundling=BundlingOptions(
             image=lambda_.Runtime.PYTHON_3_12.bundling_image,
             platform="linux/amd64",
+            environment={"PIP_CACHE_DIR": "/tmp/pip-cache"},
+            local=_LocalApiLambdaBundling(),
             command=[
                 "bash",
                 "-c",
                 "grep -Ev '^pytest|^#|^\\s*$' services/api/requirements.txt "
                 "| pip install -r /dev/stdin -t /asset-output && "
                 "cp -au services/api/code/. /asset-output/ && "
+                "rm -rf /asset-output/tests /asset-output/__pycache__ "
+                "/asset-output/.pytest_cache && "
                 "mkdir -p /asset-output/migrations && "
                 "cp -au services/db/migrations/. /asset-output/migrations/",
             ],
         ),
     )
+
+
+def _add_bootstrap_live_alias(fn: lambda_.Function) -> lambda_.Alias:
+    bootstrap_version = lambda_.Version(
+        fn,
+        "BootstrapVersion",
+        lambda_=fn,
+        removal_policy=RemovalPolicy.RETAIN,
+    )
+    alias = lambda_.Alias(
+        fn,
+        "Aliaslive",
+        alias_name="live",
+        version=bootstrap_version,
+    )
+    alias.node.default_child.cfn_options.update_policy = None
+    return alias
 
 
 def _ensure_website_lambda_asset() -> None:
@@ -391,7 +551,7 @@ function handler(event) {
                 "FORM_REQUEST_ORIGIN_VERIFY": form_origin_verify,
             },
         )
-        website_form_live = website_form_lambda.add_alias("live")
+        website_form_live = _add_bootstrap_live_alias(website_form_lambda)
         website_form_url = website_form_live.add_function_url(
             auth_type=lambda_.FunctionUrlAuthType.NONE,
         )
@@ -674,7 +834,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        api_live = api_lambda.add_alias("live")
+        api_live = _add_bootstrap_live_alias(api_lambda)
 
         worker_lambda = lambda_.Function(
             self,
@@ -689,7 +849,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        worker_live = worker_lambda.add_alias("live")
+        worker_live = _add_bootstrap_live_alias(worker_lambda)
         worker_live.add_event_source(
             lambda_event_sources.SqsEventSource(
                 self.run_queue,
@@ -711,7 +871,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        dispatcher_live = dispatcher_lambda.add_alias("live")
+        dispatcher_live = _add_bootstrap_live_alias(dispatcher_lambda)
 
         migrate_lambda = lambda_.Function(
             self,
@@ -725,7 +885,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment=common_lambda_env,
         )
-        migrate_live = migrate_lambda.add_alias("live")
+        migrate_live = _add_bootstrap_live_alias(migrate_lambda)
 
         scheduler_role = iam.Role(
             self,

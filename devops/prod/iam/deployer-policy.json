@@ -6,8 +6,10 @@
       "Effect": "Allow",
       "Action": ["lambda:InvokeFunction"],
       "Resource": [
-        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda:live",
-        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-api-lambda:live"
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda:*",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-api-lambda",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-api-lambda:*"
       ]
     },
     {
@@ -15,10 +17,14 @@
       "Effect": "Allow",
       "Action": [
         "lambda:PublishVersion",
+        "lambda:CreateAlias",
         "lambda:UpdateAlias",
         "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
         "lambda:GetAlias",
         "lambda:ListVersionsByFunction",
+        "codedeploy:ListApplications",
+        "codedeploy:ListDeploymentGroups",
         "codedeploy:CreateDeployment",
         "codedeploy:GetDeployment",
         "codedeploy:GetDeploymentConfig",
@@ -30,20 +36,22 @@
         "arn:aws:lambda:us-east-1:371544405947:function:aiorg-worker-lambda*",
         "arn:aws:lambda:us-east-1:371544405947:function:aiorg-dispatcher-lambda*",
         "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda*",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-website-form-lambda*",
         "arn:aws:codedeploy:us-east-1:371544405947:application:aiorg-prod-lambdas*",
         "arn:aws:codedeploy:us-east-1:371544405947:deploymentgroup:aiorg-prod-lambdas*",
         "arn:aws:codedeploy:us-east-1:371544405947:deploymentconfig:*"
       ]
     },
     {
-      "Sid": "PublishSpaObjects",
+      "Sid": "PublishSpaObjectsAndVerifyBuckets",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
         "s3:PutObject",
         "s3:DeleteObject",
         "s3:ListBucket",
-        "s3:GetObjectVersion"
+        "s3:GetObjectVersion",
+        "s3:GetBucketPublicAccessBlock"
       ],
       "Resource": [
         "arn:aws:s3:::aiorg-website-prod-371544405947",
@@ -51,7 +59,11 @@
         "arn:aws:s3:::aiorg-ui-prod-371544405947",
         "arn:aws:s3:::aiorg-ui-prod-371544405947/*",
         "arn:aws:s3:::aiorg-backoffice-prod-371544405947",
-        "arn:aws:s3:::aiorg-backoffice-prod-371544405947/*"
+        "arn:aws:s3:::aiorg-backoffice-prod-371544405947/*",
+        "arn:aws:s3:::aiorg-blobs-prod-371544405947",
+        "arn:aws:s3:::aiorg-blobs-prod-371544405947/*",
+        "arn:aws:s3:::aiorg-logs-prod-371544405947",
+        "arn:aws:s3:::aiorg-logs-prod-371544405947/*"
       ]
     },
     {
@@ -76,6 +88,21 @@
       "Resource": "arn:aws:cloudformation:us-east-1:371544405947:stack/AIOrgProdStack/*"
     },
     {
+      "Sid": "AllowDeployAndVerifySupportReads",
+      "Effect": "Allow",
+      "Action": [
+        "cloudfront:ListDistributions",
+        "ec2:DescribeVpcs",
+        "ec2:DescribeNatGateways",
+        "rds:DescribeDBClusters",
+        "logs:DescribeLogGroups",
+        "cloudformation:DescribeStacks",
+        "cloudformation:ListStackResources",
+        "cloudformation:GetTemplate"
+      ],
+      "Resource": "*"
+    },
+    {
       "Sid": "DenyInfraProvisioning",
       "Effect": "Deny",
       "Action": [
@@ -87,8 +114,18 @@
         "iam:*",
         "route53:*",
         "acm:*",
-        "rds:*",
-        "ec2:*",
+        "rds:Create*",
+        "rds:Delete*",
+        "rds:Modify*",
+        "rds:Reboot*",
+        "rds:Restore*",
+        "rds:Start*",
+        "rds:Stop*",
+        "ec2:Create*",
+        "ec2:Delete*",
+        "ec2:Modify*",
+        "ec2:RunInstances",
+        "ec2:TerminateInstances",
         "apigateway:POST",
         "apigateway:PUT",
         "apigateway:PATCH",

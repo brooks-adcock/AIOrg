@@ -5,27 +5,47 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      dependencies:
+        patterns:
+          - "*"
 
   - package-ecosystem: pip
     directory: /devops/prod/cdk
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      dependencies:
+        patterns:
+          - "*"
 
   - package-ecosystem: npm
     directory: /services/ui/code
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      dependencies:
+        patterns:
+          - "*"
 
   - package-ecosystem: npm
     directory: /services/website/code
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      dependencies:
+        patterns:
+          - "*"
 
   - package-ecosystem: npm
     directory: /services/backoffice/code
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      dependencies:
+        patterns:
+          - "*"

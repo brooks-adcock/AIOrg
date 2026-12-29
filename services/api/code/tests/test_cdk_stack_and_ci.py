@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,12 +46,48 @@ _EXPECTED_LAMBDAS = {
     "aiorg-website-form-lambda",
 }
 
+_EXPECTED_ALIAS_LOGICAL_IDS = {
+    "WebsiteFormLambdaAliaslive4DB2A4D1",
+    "ApiLambdaAliasliveB7267959",
+    "WorkerLambdaAliaslive897388FF",
+    "DispatcherLambdaAliaslive17EB043B",
+    "MigrateLambdaAliaslive28B65D93",
+}
+
 _ISMS_COMPLIANCE_DOCS = (
     "isms_scope.md",
     "asset_inventory.md",
     "risk_register.md",
     "vendor_dpas.md",
     "pitr_restore_drills.md",
+)
+
+_DEPRECATED_NODE20_ACTION_SHAS = (
+    "11bd71901bbe5b1630ceea73d27597364c9af683",
+    "49933ea5288caeca8642d1e84afbd3f7d6820020",
+    "a26af69be951a213d495a4c3e4e4022e16d87065",
+    "e3dd6a429d7300a6a4c196c26e071d42e0343502",
+)
+
+_CDK_BOOTSTRAP_ROLE_ARN = (
+    "arn:aws:iam::371544405947:role/cdk-hnb659fds-*-371544405947-us-east-1"
+)
+
+_INVALID_S3_CONDITION_KEYS = (
+    "s3:PublicAccessBlockConfiguration",
+    "s3:x-amz-public-access-block-configuration",
+)
+
+_DEPLOYER_ALLOW_ACTIONS = (
+    "cloudfront:ListDistributions",
+    "ec2:DescribeVpcs",
+    "ec2:DescribeNatGateways",
+    "rds:DescribeDBClusters",
+    "logs:DescribeLogGroups",
+    "s3:GetBucketPublicAccessBlock",
+    "lambda:CreateAlias",
+    "lambda:GetFunctionConfiguration",
+    "codedeploy:ListDeploymentGroups",
 )
 
 _ACTION_SHA_RE = re.compile(
@@ -61,6 +99,7 @@ _AWS_ENV_ASSIGNMENT_RE = re.compile(
     r"(?m)^\s*AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY):\s+\S+"
 )
 _DCLI_INVOCATION_RE = re.compile(r"(?m)^\s*-\s*run:.*\bdcli\s+(?:exec|read)\b")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _assert_workflow_secret_policy(text: str) -> None:
@@ -69,15 +108,74 @@ def _assert_workflow_secret_policy(text: str) -> None:
     assert not _DCLI_INVOCATION_RE.search(text)
 
 
+def _seed_lambda_hash_fixture(root: Path) -> None:
+    paths = {
+        root / "services/api/requirements.txt": "flask==1\n",
+        root / "services/api/code/app.py": "def handler():\n    return {}\n",
+        root / "services/api/code/tests/test_dummy.py": "def test_dummy():\n    pass\n",
+        root / "services/db/migrations/001_init.sql": "CREATE TABLE t (id int);\n",
+        root / "services/ui/code/src/App.tsx": "export default function App() { return null; }\n",
+        root / "docs/README.md": "# docs\n",
+    }
+    for path, content in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def _iam_policy_text_contains_action(policy: dict, action: str) -> bool:
+    for statement in policy.get("Statement", []):
+        actions = statement.get("Action", [])
+        if isinstance(actions, str):
+            actions = [actions]
+        if action in actions:
+            return True
+    return False
+
+
+def _iam_policy_statement_named(policy: dict, sid: str) -> dict | None:
+    for statement in policy.get("Statement", []):
+        if statement.get("Sid") == sid:
+            return statement
+    return None
+
+
+def _extract_bash_function(source: str, name: str) -> str:
+    match = re.search(
+        rf"^(?:function\s+)?{re.escape(name)}\s*\(\)\s*\{{",
+        source,
+        re.MULTILINE,
+    )
+    assert match, f"missing bash function {name}"
+    start = match.start()
+    depth = 0
+    i = match.end() - 1
+    while i < len(source):
+        ch = source[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : i + 1]
+        i += 1
+    raise AssertionError(f"unterminated bash function {name}")
+
+
 @pytest.fixture(scope="module", name="aiorg_template")
 def _aiorg_template() -> Template:
-    app = App()
+    app = App(context={"aws:cdk:bundling-stacks": []})
     stack = AIOrgStack(
         app,
         "AIOrgProdStack",
         env=Environment(account="371544405947", region="us-east-1"),
     )
     return Template.from_stack(stack)
+
+
+@pytest.fixture(name="lambda_hash_repo")
+def _lambda_hash_repo(tmp_path: Path) -> Path:
+    _seed_lambda_hash_fixture(tmp_path)
+    return tmp_path
 
 
 class TestAIOrgCdkStack:
@@ -160,6 +258,96 @@ class TestAIOrgCdkStack:
         ]
         assert codedeploy_groups
 
+    def test_live_alias_logical_ids_and_no_update_policy(
+        self, aiorg_template: Template
+    ) -> None:
+        resources = aiorg_template.to_json()["Resources"]
+        alias_resources = {
+            lid: resource
+            for lid, resource in resources.items()
+            if resource["Type"] == "AWS::Lambda::Alias"
+        }
+        assert set(alias_resources) == _EXPECTED_ALIAS_LOGICAL_IDS
+        for resource in alias_resources.values():
+            assert resource.get("Properties", {}).get("Name") == "live"
+            assert resource.get("UpdatePolicy") is None
+
+    def test_lambda_bootstrap_versions_retained(self, aiorg_template: Template) -> None:
+        resources = aiorg_template.to_json()["Resources"]
+        versions = {
+            lid: resource
+            for lid, resource in resources.items()
+            if resource["Type"] == "AWS::Lambda::Version"
+        }
+        assert len(versions) == 5
+        for lid, resource in versions.items():
+            assert "BootstrapVersion" in lid
+            assert "CurrentVersion" not in lid
+            assert resource.get("DeletionPolicy") == "Retain"
+            assert resource.get("UpdateReplacePolicy") == "Retain"
+
+    def test_api_lambda_asset_hash_is_sha256_hex(self, lambda_hash_repo: Path) -> None:
+        digest = _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
+        assert isinstance(digest, str)
+        assert _SHA256_HEX_RE.fullmatch(digest)
+
+    @pytest.mark.parametrize(
+        "relative_path,mutator",
+        [
+            ("services/ui/code/src/App.tsx", lambda p: p.write_text("export default 1;\n")),
+            ("docs/README.md", lambda p: p.write_text("# changed\n")),
+            (
+                "services/api/code/tests/test_dummy.py",
+                lambda p: p.write_text("def test_other(): pass\n"),
+            ),
+        ],
+    )
+    def test_api_lambda_asset_hash_ignores_out_of_scope_paths(
+        self,
+        lambda_hash_repo: Path,
+        relative_path: str,
+        mutator,
+    ) -> None:
+        baseline = _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
+        target = lambda_hash_repo / relative_path
+        mutator(target)
+        assert _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo) == baseline
+
+    @pytest.mark.parametrize(
+        "relative_path,mutator",
+        [
+            ("services/api/requirements.txt", lambda p: p.write_text("requests==2\n")),
+            ("services/api/code/app.py", lambda p: p.write_text("def handler(): return 1\n")),
+            (
+                "services/db/migrations/001_init.sql",
+                lambda p: p.write_text("CREATE TABLE u (id int);\n"),
+            ),
+        ],
+    )
+    def test_api_lambda_asset_hash_changes_for_in_scope_paths(
+        self,
+        lambda_hash_repo: Path,
+        relative_path: str,
+        mutator,
+    ) -> None:
+        baseline = _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
+        target = lambda_hash_repo / relative_path
+        mutator(target)
+        assert _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo) != baseline
+
+    def test_local_api_lambda_bundling_copies_and_excludes(
+        self, lambda_hash_repo: Path, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "bundle"
+        out_dir.mkdir()
+        bundler = _STACK_MOD._LocalApiLambdaBundling(
+            lambda_hash_repo, install_deps=False
+        )
+        assert bundler.try_bundle(str(out_dir)) is True
+        assert (out_dir / "app.py").is_file()
+        assert (out_dir / "migrations" / "001_init.sql").is_file()
+        assert not (out_dir / "tests").exists()
+
     def test_security_audit_log_group_retention(self, aiorg_template: Template) -> None:
         aiorg_template.has_resource_properties(
             "AWS::Logs::LogGroup",
@@ -184,6 +372,154 @@ class TestAIOrgCdkStack:
         )
 
 
+class TestIamAndDeployScripts:
+    @pytest.mark.parametrize(
+        "policy_path",
+        [
+            _REPO_ROOT / "devops/prod/iam/provisioner-policy.json",
+            _REPO_ROOT / "devops/prod/iam/deployer-policy.json",
+            _REPO_ROOT / "devops/prod/iam/permissions-boundary.json",
+        ],
+    )
+    def test_iam_policy_json_is_valid(self, policy_path: Path) -> None:
+        text = policy_path.read_text(encoding="utf-8")
+        json.loads(text)
+
+    def test_provisioner_policy_assumes_cdk_bootstrap_roles(self) -> None:
+        policy = json.loads(
+            (_REPO_ROOT / "devops/prod/iam/provisioner-policy.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert _iam_policy_text_contains_action(policy, "sts:AssumeRole")
+        assert _iam_policy_text_contains_action(policy, "sts:TagSession")
+        found_arn = False
+        for statement in policy.get("Statement", []):
+            resources = statement.get("Resource", [])
+            if isinstance(resources, str):
+                resources = [resources]
+            if _CDK_BOOTSTRAP_ROLE_ARN in resources:
+                found_arn = True
+        assert found_arn
+
+    @pytest.mark.parametrize(
+        "policy_path",
+        [
+            _REPO_ROOT / "devops/prod/iam/provisioner-policy.json",
+            _REPO_ROOT / "devops/prod/iam/permissions-boundary.json",
+        ],
+    )
+    def test_iam_policies_exclude_invalid_s3_condition_keys(self, policy_path: Path) -> None:
+        text = policy_path.read_text(encoding="utf-8")
+        for key in _INVALID_S3_CONDITION_KEYS:
+            assert key not in text
+
+    def test_deployer_policy_read_actions_and_deny_shape(self) -> None:
+        policy = json.loads(
+            (_REPO_ROOT / "devops/prod/iam/deployer-policy.json").read_text(encoding="utf-8")
+        )
+        for action in _DEPLOYER_ALLOW_ACTIONS:
+            assert _iam_policy_text_contains_action(policy, action)
+        deny = _iam_policy_statement_named(policy, "DenyInfraProvisioning")
+        assert deny is not None
+        deny_actions = deny.get("Action", [])
+        if isinstance(deny_actions, str):
+            deny_actions = [deny_actions]
+        assert "rds:*" not in deny_actions
+        assert "ec2:*" not in deny_actions
+
+    def test_bootstrap_iam_deletes_policy_version_before_create(self) -> None:
+        text = (_REPO_ROOT / "devops/prod/bootstrap_iam.sh").read_text(encoding="utf-8")
+        fn = _extract_bash_function(text, "ensure_boundary_policy")
+        delete_pos = fn.find("delete-policy-version")
+        create_pos = fn.find("create-policy-version")
+        assert delete_pos != -1 and create_pos != -1
+        assert delete_pos < create_pos
+
+    @pytest.mark.parametrize(
+        "script_path",
+        [
+            _REPO_ROOT / "devops/prod/deploy.sh",
+            _REPO_ROOT / "devops/prod/verify.sh",
+            _REPO_ROOT / "devops/prod/bootstrap_iam.sh",
+        ],
+    )
+    def test_deploy_scripts_pass_bash_syntax_check(self, script_path: Path) -> None:
+        result = subprocess.run(
+            ["bash", "-n", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_deploy_sh_runs_schema_before_backend_shift(self) -> None:
+        text = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")
+        main_match = re.search(
+            r"^main\(\)\s*\{.*^\}",
+            text,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert main_match
+        main_body = main_match.group(0)
+        schema_pos = main_body.find("if step_enabled schema; then run_schema; fi")
+        backend_pos = main_body.find(
+            "if step_enabled backend; then run_backend_shift; fi"
+        )
+        assert schema_pos != -1 and backend_pos != -1
+        assert schema_pos < backend_pos
+
+    def test_run_schema_publishes_migrate_before_live_invoke(self) -> None:
+        text = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")
+        fn = _extract_bash_function(text, "run_schema")
+        publish_pos = fn.find("aiorg-migrate-lambda")
+        update_pos = fn.rfind("aiorg-migrate-lambda")
+        invoke_pos = fn.find("invoke_migrate_lambda")
+        assert publish_pos != -1 and invoke_pos != -1
+        assert publish_pos < invoke_pos
+        assert update_pos < invoke_pos
+        invoke_fn = _extract_bash_function(text, "invoke_migrate_lambda")
+        assert "aiorg-migrate-lambda:live" in invoke_fn
+
+    def test_deploy_dry_run_orders_schema_before_backend(self) -> None:
+        result = subprocess.run(
+            [
+                "bash",
+                str(_REPO_ROOT / "devops/prod/deploy.sh"),
+                "--dry-run",
+                "--skip-checks",
+                "--steps",
+                "schema,backend,frontends,verify",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=str(_REPO_ROOT),
+        )
+        assert result.returncode == 0, result.stderr + result.stdout
+        out = result.stdout
+        schema_pos = out.find("Step 3: schema")
+        backend_pos = out.find("Step 4: backend rolling shift")
+        assert schema_pos != -1 and backend_pos != -1
+        assert schema_pos < backend_pos
+
+    def test_codedeploy_appspec_json_versions(self) -> None:
+        deploy_sh = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")
+        fn_source = _extract_bash_function(deploy_sh, "codedeploy_appspec")
+        script = f"{fn_source}\ncodedeploy_appspec \"aiorg-api-lambda\" \"live\" \"13\" \"14\"\n"
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        props = payload["Resources"][0]["aiorg-api-lambda"]["Properties"]
+        assert props["CurrentVersion"] == "13"
+        assert props["TargetVersion"] == "14"
+
+
 class TestGithubWorkflows:
     @pytest.mark.parametrize(
         "workflow",
@@ -200,6 +536,49 @@ class TestGithubWorkflows:
         for line in uses_lines:
             assert _ACTION_SHA_RE.search(line), f"unpinned action line: {line.strip()}"
         _assert_workflow_secret_policy(text)
+
+    @pytest.mark.parametrize(
+        "workflow",
+        [
+            _REPO_ROOT / ".github/workflows/pr-checks.yml",
+            _REPO_ROOT / ".github/workflows/deploy.yml",
+        ],
+    )
+    def test_workflows_exclude_deprecated_node20_action_shas(self, workflow: Path) -> None:
+        text = workflow.read_text(encoding="utf-8")
+        for sha in _DEPRECATED_NODE20_ACTION_SHAS:
+            assert sha not in text, f"deprecated Node 20 action SHA present in {workflow}: {sha}"
+
+    def test_deploy_workflow_enables_npm_and_pip_caching(self) -> None:
+        text = (_REPO_ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
+        assert "cache: npm" in text
+        assert "cache: pip" in text
+
+    @pytest.mark.parametrize(
+        "workflow",
+        [
+            _REPO_ROOT / ".github/workflows/pr-checks.yml",
+            _REPO_ROOT / ".github/workflows/deploy.yml",
+        ],
+    )
+    def test_workflows_do_not_run_cdk_app_before_synth(self, workflow: Path) -> None:
+        text = workflow.read_text(encoding="utf-8")
+        app_pos = text.find("python devops/prod/cdk/app.py")
+        synth_pos = text.find("cdk synth")
+        if app_pos == -1:
+            return
+        assert synth_pos != -1
+        assert app_pos > synth_pos
+
+    def test_dependabot_groups_all_ecosystems(self) -> None:
+        path = _REPO_ROOT / ".github/dependabot.yml"
+        assert path.is_file()
+        yaml = pytest.importorskip("yaml")
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        updates = config.get("updates", [])
+        assert len(updates) == 5
+        for entry in updates:
+            assert "groups" in entry and entry["groups"]
 
 
 class TestIsmsComplianceDocs:

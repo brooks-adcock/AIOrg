@@ -13,7 +13,7 @@ VERIFY_ONLY=0
 INITIAL_DEPLOY=0
 SYNC_SECRETS=0
 REESTABLISH_DOGFOOD=0
-DEPLOY_STEPS="checks,infra,backend,schema,frontends,verify"
+DEPLOY_STEPS="checks,infra,schema,backend,frontends,verify"
 
 AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-371544405947}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
@@ -27,6 +27,7 @@ LAMBDA_FUNCTIONS=(
   aiorg-website-form-lambda
 )
 CODEDEPLOY_LINEAR="CodeDeployDefault.LambdaLinear10PercentEvery1Minute"
+CF_DISTRIBUTIONS_JSON=""
 
 usage() {
   cat <<'EOF'
@@ -40,7 +41,7 @@ Options:
   --sync-secrets   Resolve dl:// refs via devops/resolve_secrets.sh prod (local only)
   --reestablish-dogfood
                    Invoke migrate lambda with reestablish_dogfood payload after schema step
-  --steps LIST     Comma-separated subset: checks,infra,backend,schema,frontends,verify
+  --steps LIST     Comma-separated subset: checks,infra,schema,backend,frontends,verify
 EOF
 }
 
@@ -152,7 +153,7 @@ run_checks() {
   fi
 
   setup_cdk_venv
-  (cd "$CDK_DIR" && run_cdk synth >/dev/null)
+  (cd "$CDK_DIR" && AIORG_CDK_SKIP_BUNDLING_DEPS=1 npx --yes aws-cdk@2 synth --no-lookups >/dev/null)
   echo "Checks passed."
 }
 
@@ -274,28 +275,36 @@ update_alias_atomic() {
 }
 
 codedeploy_appspec() {
-  local fn="$1"
-  local alias="$2"
-  local target_version="$3"
-  jq -n \
-    --arg fn "$fn" \
-    --arg alias "$alias" \
-    --arg ver "$target_version" \
-    '{
-      version: 0.0,
-      Resources: [
+  local fn_name="$1"
+  local alias_name="$2"
+  local current_version="$3"
+  local target_version="$4"
+  python3 -c '
+import json
+import sys
+
+fn_name, alias_name, current_version, target_version = sys.argv[1:5]
+print(
+    json.dumps(
         {
-          ($fn): {
-            Type: "AWS::Lambda::Function",
-            Properties: {
-              Name: $fn,
-              Alias: $alias,
-              TargetVersion: $ver
-            }
-          }
+            "version": 0.0,
+            "Resources": [
+                {
+                    fn_name: {
+                        "Type": "AWS::Lambda::Function",
+                        "Properties": {
+                            "Name": fn_name,
+                            "Alias": alias_name,
+                            "CurrentVersion": str(current_version),
+                            "TargetVersion": str(target_version),
+                        },
+                    }
+                }
+            ],
         }
-      ]
-    }'
+    )
+)
+' "$fn_name" "$alias_name" "$current_version" "$target_version"
 }
 
 find_codedeploy_group() {
@@ -332,14 +341,15 @@ shift_alias_codedeploy() {
   local fn="$1"
   local alias="$2"
   local target_version="$3"
-  local mapping app dg appspec deployment_id
+  local mapping app dg appspec deployment_id prev
   if ! mapping="$(find_codedeploy_group "$fn" "$alias")"; then
     echo "CodeDeploy deployment group not found for $fn (use --initial for first bring-up)" >&2
     exit 1
   fi
   app="${mapping%%$'\t'*}"
   dg="${mapping#*$'\t'}"
-  appspec="$(codedeploy_appspec "$fn" "$alias" "$target_version")"
+  prev="$(get_alias_version "$fn" "$alias")"
+  appspec="$(codedeploy_appspec "$fn" "$alias" "$prev" "$target_version")"
   local revision_file
   revision_file="$(mktemp)"
   jq -n --arg content "$appspec" \
@@ -363,12 +373,10 @@ shift_alias_codedeploy() {
   fi
 }
 
-shift_lambda_live() {
+shift_alias() {
   local fn="$1"
-  local use_codedeploy="$2"
-  local new_version prev
-  new_version="$(publish_lambda_version "$fn")"
-  echo "Published $fn version $new_version"
+  local new_version="$2"
+  local prev
   prev="$(get_alias_version "$fn" live)"
   if [[ -z "$prev" || "$prev" == "None" ]]; then
     aws lambda create-alias \
@@ -384,12 +392,35 @@ shift_lambda_live() {
     echo "$fn :live already at $new_version"
     return
   fi
-  if [[ "$use_codedeploy" -eq 1 && "$INITIAL_DEPLOY" -eq 0 ]]; then
+  if [[ "$INITIAL_DEPLOY" -eq 0 ]]; then
     shift_alias_codedeploy "$fn" live "$new_version"
   else
     update_alias_atomic "$fn" live "$new_version"
     echo "Updated $fn:live $prev -> $new_version (atomic)"
   fi
+}
+
+atomic_shift_live() {
+  local fn="$1"
+  local new_version="$2"
+  local prev
+  prev="$(get_alias_version "$fn" live)"
+  if [[ -z "$prev" || "$prev" == "None" ]]; then
+    aws lambda create-alias \
+      --region "$AWS_REGION" \
+      --function-name "$fn" \
+      --name live \
+      --function-version "$new_version" \
+      >/dev/null
+    echo "Created :live alias for $fn -> $new_version"
+    return
+  fi
+  if [[ "$prev" == "$new_version" ]]; then
+    echo "$fn :live already at $new_version"
+    return
+  fi
+  update_alias_atomic "$fn" live "$new_version"
+  echo "Updated $fn:live $prev -> $new_version (atomic)"
 }
 
 run_schema() {
@@ -400,6 +431,10 @@ run_schema() {
   fi
   require_cmd aws
   require_cmd jq
+  local migrate_ver
+  migrate_ver="$(publish_lambda_version "aiorg-migrate-lambda")"
+  echo "Published aiorg-migrate-lambda version $migrate_ver"
+  update_alias_atomic "aiorg-migrate-lambda" live "$migrate_ver"
   invoke_migrate_lambda
 }
 
@@ -410,21 +445,50 @@ run_backend_shift() {
     return
   fi
   require_cmd aws
-  shift_lambda_live "aiorg-api-lambda" 1
-  shift_lambda_live "aiorg-worker-lambda" 1
-  shift_lambda_live "aiorg-dispatcher-lambda" 0
-  shift_lambda_live "aiorg-migrate-lambda" 0
-  shift_lambda_live "aiorg-website-form-lambda" 0
+  local api_ver worker_ver
+  api_ver="$(publish_lambda_version "aiorg-api-lambda")"
+  echo "Published aiorg-api-lambda version $api_ver"
+  worker_ver="$(publish_lambda_version "aiorg-worker-lambda")"
+  echo "Published aiorg-worker-lambda version $worker_ver"
+
+  local api_pid worker_pid shift_rc=0
+  shift_alias "aiorg-api-lambda" "$api_ver" &
+  api_pid=$!
+  shift_alias "aiorg-worker-lambda" "$worker_ver" &
+  worker_pid=$!
+  wait "$api_pid" || shift_rc=$?
+  wait "$worker_pid" || shift_rc=$?
+  if [[ "$shift_rc" -ne 0 ]]; then
+    echo "ERROR: CodeDeploy alias shift failed" >&2
+    exit "$shift_rc"
+  fi
+
+  local disp_ver form_ver
+  disp_ver="$(publish_lambda_version "aiorg-dispatcher-lambda")"
+  echo "Published aiorg-dispatcher-lambda version $disp_ver"
+  atomic_shift_live "aiorg-dispatcher-lambda" "$disp_ver"
+
+  form_ver="$(publish_lambda_version "aiorg-website-form-lambda")"
+  echo "Published aiorg-website-form-lambda version $form_ver"
+  atomic_shift_live "aiorg-website-form-lambda" "$form_ver"
+
+  if ! step_enabled schema; then
+    local migrate_ver
+    migrate_ver="$(publish_lambda_version "aiorg-migrate-lambda")"
+    echo "Published aiorg-migrate-lambda version $migrate_ver"
+    atomic_shift_live "aiorg-migrate-lambda" "$migrate_ver"
+  fi
 }
 
 cloudfront_dist_for_alias() {
   local alias="$1"
-  aws cloudfront list-distributions \
-    --output json \
-    | jq -r --arg a "$alias" '
-      .DistributionList.Items[]?
-      | select(.Aliases.Items[]? == $a)
-      | .Id' | head -n 1
+  if [[ -z "$CF_DISTRIBUTIONS_JSON" ]]; then
+    CF_DISTRIBUTIONS_JSON="$(aws cloudfront list-distributions --output json)"
+  fi
+  jq -r --arg a "$alias" '
+    .DistributionList.Items[]?
+    | select(.Aliases.Items[]? == $a)
+    | .Id' <<<"$CF_DISTRIBUTIONS_JSON" | head -n 1
 }
 
 publish_spa() {
@@ -433,12 +497,16 @@ publish_spa() {
   local cf_alias="$3"
 
   echo "Publishing SPA $cf_alias -> s3://$bucket"
-  (
-    cd "$service_dir"
-    export VITE_API_BASE_URL="${VITE_API_BASE_URL:-https://api.aiorg.ceptionlabs.ai}"
-    npm ci
-    npm run build
-  )
+  if [[ "${SKIP_SPA_BUILD:-0}" == "1" && -f "$service_dir/dist/index.html" ]]; then
+    echo "Using prebuilt SPA assets in $service_dir/dist"
+  else
+    (
+      cd "$service_dir"
+      export VITE_API_BASE_URL="${VITE_API_BASE_URL:-https://api.aiorg.ceptionlabs.ai}"
+      npm ci
+      npm run build
+    )
+  fi
 
   local dist="$service_dir/dist"
   if [[ ! -d "$dist" ]]; then
@@ -513,9 +581,8 @@ main() {
   fi
 
   if step_enabled infra; then run_infra; fi
-  # Publish new Lambda versions (incl. migrate :live) before schema/migrate invoke.
-  if step_enabled backend; then run_backend_shift; fi
   if step_enabled schema; then run_schema; fi
+  if step_enabled backend; then run_backend_shift; fi
   if step_enabled frontends; then run_frontends; fi
   if step_enabled verify; then run_verify; fi
 

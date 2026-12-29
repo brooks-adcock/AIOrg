@@ -1,0 +1,56 @@
+{
+  "branch": "26_12_28_cicd",
+  "created": "2026-12-28",
+  "goal": "Fix non-standard and deficient CI/CD deployment configurations across CDK Lambda bundling and :live alias management, deploy.sh rollout ordering and CodeDeploy AppSpec generation, drifted IAM policies and bootstrap version pruning, and GitHub Actions caching, Node 24 action SHAs, and Dependabot grouping.",
+  "non_goals": [
+    "Changing application runtime logic in services/api, services/ui, services/backoffice, or services/website",
+    "Adding paid third-party CI/CD or security scanning SaaS tools",
+    "Modifying CeptionLabs stack resources or account-wide CloudTrail configuration"
+  ],
+  "constraints": [
+    "Implementation delegees never write or edit test files; separate spec-driven test delegees write unit and contract tests from the spec",
+    "Every GitHub Actions uses: reference must remain pinned to a full 40-character commit SHA with zero static AWS credentials or Dashlane CLI calls in CI",
+    "CDK deploy (--steps infra) must update Lambda $LATEST code and configuration without mutating :live aliases before schema migrations run and without deleting version N-1",
+    "Database migrations (schema step) must execute and succeed before customer-facing Lambda :live aliases (api, worker, dispatcher, website-form) shift to version N",
+    "Existing CloudFormation logical IDs for all 5 AWS::Lambda::Alias resources (*Aliaslive*) must be preserved so API Gateway, SQS, EventBridge, Function URL, and CodeDeploy integrations update in place without replacement"
+  ],
+  "acceptance_checks": [
+    "AIOrgStack synthesizes all 5 Lambdas with retained BootstrapVersion resources (DeletionPolicy: Retain) and preserves the 5 existing *Aliaslive* logical IDs with no UpdatePolicy, preventing cdk deploy from overwriting :live or deleting N-1 during --steps infra",
+    "_bundled_api_lambda_code() scopes its custom asset hash to services/api/requirements.txt, services/api/code/ (excluding tests/, __pycache__/, .pytest_cache/), and services/db/migrations/, and supports host/CI local manylinux2014_x86_64 wheel bundling with Docker fallback",
+    "devops/prod/deploy.sh executes run_schema before run_backend_shift, updates aiorg-migrate-lambda:live before invoking migrations, includes CurrentVersion and TargetVersion in CodeDeploy AppSpecs, shifts aiorg-api-lambda and aiorg-worker-lambda in parallel, and caches CloudFront distribution lookups",
+    "devops/prod/iam/provisioner-policy.json, devops/prod/iam/deployer-policy.json, and devops/prod/iam/permissions-boundary.json match live AWS OIDC permissions without invalid S3 condition keys or wildcard rds:*/ec2:* denies, and devops/prod/bootstrap_iam.sh prunes oldest non-default policy versions at the 5-version IAM limit",
+    ".github/workflows/pr-checks.yml and .github/workflows/deploy.yml use Node 24 40-char action SHAs, enable npm and pip caching in deploy.yml, eliminate duplicate python app.py + Docker bundling during cdk synth, and .github/dependabot.yml groups updates per ecosystem"
+  ],
+  "touch_list": {
+    "modify": [
+      ".github/dependabot.yml",
+      ".github/workflows/deploy.yml",
+      ".github/workflows/pr-checks.yml",
+      "devops/prod/bootstrap_iam.sh",
+      "devops/prod/cdk/stacks/aiorg_stack.py",
+      "devops/prod/deploy.sh",
+      "devops/prod/iam/deployer-policy.json",
+      "devops/prod/iam/permissions-boundary.json",
+      "devops/prod/iam/provisioner-policy.json",
+      "docs/devops_plan.md",
+      "services/api/code/tests/test_cdk_stack_and_ci.py"
+    ],
+    "create": [
+      "devops/prod/iam/README.md",
+      "docs/changes/26_12_28_cicd/approach.md",
+      "docs/changes/26_12_28_cicd/change_contract.json",
+      "docs/changes/26_12_28_cicd/decision_log.md",
+      "docs/changes/26_12_28_cicd/distillation.md",
+      "docs/changes/26_12_28_cicd/notes.md",
+      "docs/changes/26_12_28_cicd/plan.md",
+      "docs/changes/26_12_28_cicd/testing_plan.md"
+    ],
+    "delete": []
+  },
+  "invariants": [
+    "Implementation delegees never write or edit test files; separate spec-driven test delegees write tests from the spec",
+    "All GitHub Actions uses: lines are pinned to 40-character commit SHAs and workflows never contain static AWS keys or dcli invocations",
+    "All 5 S3 buckets remain private with PublicAccessBlockConfiguration enabled, NAT Gateway count remains 0, and all 5 Lambdas remain outside the VPC",
+    "CloudFormation logical IDs for all 5 AWS::Lambda::Alias resources (*Aliaslive*) are preserved"
+  ]
+}

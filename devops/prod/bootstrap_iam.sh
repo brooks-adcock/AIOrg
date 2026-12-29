@@ -33,6 +33,27 @@ ensure_boundary_policy() {
       --policy-document "file://${IAM_DIR}/permissions-boundary.json" \
       --tags Key=Project,Value=aiorg >/dev/null
   fi
+  local version_count
+  version_count="$(aws iam list-policy-versions \
+    --policy-arn "$BOUNDARY_ARN" \
+    --query 'length(Versions)' \
+    --output text)"
+  while [[ "$version_count" -ge 5 ]]; do
+    local vid
+    vid="$(aws iam list-policy-versions --policy-arn "$BOUNDARY_ARN" --output json | python3 -c '
+import json, sys
+versions = json.load(sys.stdin)["Versions"]
+non_default = [v for v in versions if not v["IsDefaultVersion"]]
+non_default.sort(key=lambda v: v["CreateDate"])
+if not non_default:
+    sys.exit(1)
+print(non_default[0]["VersionId"])
+')"
+    aws iam delete-policy-version \
+      --policy-arn "$BOUNDARY_ARN" \
+      --version-id "$vid" >/dev/null
+    version_count=$((version_count - 1))
+  done
   local version_id
   version_id="$(aws iam create-policy-version \
     --policy-arn "$BOUNDARY_ARN" \
