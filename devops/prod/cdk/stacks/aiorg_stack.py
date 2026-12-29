@@ -362,6 +362,7 @@ function handler(event) {
             self,
             "WebsiteFormLambda",
             function_name="aiorg-website-form-lambda",
+            description="AIOrg website form proxy",
             runtime=lambda_.Runtime.PYTHON_3_12,
             handler="website_form_proxy.handler",
             code=lambda_.Code.from_asset(str(_LAMBDA_ASSET_DIR)),
