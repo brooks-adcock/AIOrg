@@ -32,28 +32,36 @@ ensure_boundary_policy() {
       --path "/" \
       --policy-document "file://${IAM_DIR}/permissions-boundary.json" \
       --tags Key=Project,Value=aiorg >/dev/null
+    echo "Created permissions boundary policy ${BOUNDARY_ARN}"
+    return
   fi
-  local version_count
-  version_count="$(aws iam list-policy-versions \
+
+  local versions_to_delete
+  versions_to_delete="$(aws iam list-policy-versions \
     --policy-arn "$BOUNDARY_ARN" \
-    --query 'length(Versions)' \
-    --output text)"
-  while [[ "$version_count" -ge 5 ]]; do
-    local vid
-    vid="$(aws iam list-policy-versions --policy-arn "$BOUNDARY_ARN" --output json | python3 -c '
+    --output json | python3 -c '
 import json, sys
 versions = json.load(sys.stdin)["Versions"]
-non_default = [v for v in versions if not v["IsDefaultVersion"]]
-non_default.sort(key=lambda v: v["CreateDate"])
-if not non_default:
+excess = len(versions) - 4
+if excess <= 0:
+    sys.exit(0)
+non_default = sorted(
+    (v for v in versions if not v["IsDefaultVersion"]),
+    key=lambda v: v["CreateDate"],
+)
+if len(non_default) < excess:
     sys.exit(1)
-print(non_default[0]["VersionId"])
+for v in non_default[:excess]:
+    print(v["VersionId"])
 ')"
+  local vid
+  while IFS= read -r vid; do
+    [[ -z "$vid" ]] && continue
     aws iam delete-policy-version \
       --policy-arn "$BOUNDARY_ARN" \
       --version-id "$vid" >/dev/null
-    version_count=$((version_count - 1))
-  done
+  done <<<"$versions_to_delete"
+
   local version_id
   version_id="$(aws iam create-policy-version \
     --policy-arn "$BOUNDARY_ARN" \

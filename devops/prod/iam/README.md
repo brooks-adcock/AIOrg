@@ -1,16 +1,16 @@
 # AIOrg production IAM policies
 
-JSON in this directory defines inline policies and the account permissions boundary for `aiorg-provisioning-supervisor`, `aiorg-provisioner`, and `aiorg-deployer`. Apply them with `../bootstrap_iam.sh` (human SSO); use `--widen` to refresh provisioner and deployer inline policies without recreating roles.
+JSON in this directory defines inline policies and the account permissions boundary for `aiorg-provisioning-supervisor`, `aiorg-provisioner`, and `aiorg-deployer`. Apply them with `../bootstrap_iam.sh` (human SSO).
 
 ## Source of truth
 
-`provisioner-policy.json` and `deployer-policy.json` are kept in sync with the live inline policies on `aiorg-provisioner` and `aiorg-deployer` in AWS (`aiorg-provisioner-inline`, `aiorg-deployer-inline`). After editing those files, run `bootstrap_iam.sh --widen` (or a full bootstrap) so AWS matches the repo.
+`provisioner-policy.json` and `deployer-policy.json` are kept in sync with the live inline policies on `aiorg-provisioner` and `aiorg-deployer` in AWS (`aiorg-provisioner-inline`, `aiorg-deployer-inline`). After editing those files, run `../bootstrap_iam.sh` so AWS matches the repo.
 
 `permissions-boundary.json` is uploaded as the managed policy `aiorg-permissions-boundary` on each bootstrap run.
 
 ## Boundary version pruning
 
-IAM allows at most five versions per managed policy. In `ensure_boundary_policy()`, `bootstrap_iam.sh` lists policy versions; when the count is already five, it deletes the oldest **non-default** version(s) before `aws iam create-policy-version --set-as-default`, so bootstrap does not fail with `LimitExceededException`.
+IAM allows at most five versions per managed policy. When `aiorg-permissions-boundary` already exists, `ensure_boundary_policy()` in `bootstrap_iam.sh` lists versions once and deletes the oldest **non-default** version(s) to leave room before `aws iam create-policy-version --set-as-default`, preventing `LimitExceededException`.
 
 ## Files
 

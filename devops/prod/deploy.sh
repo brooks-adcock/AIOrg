@@ -19,13 +19,6 @@ AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-371544405947}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
 CDK_STACK_NAME="${CDK_STACK_NAME:-AIOrgProdStack}"
 
-LAMBDA_FUNCTIONS=(
-  aiorg-api-lambda
-  aiorg-worker-lambda
-  aiorg-dispatcher-lambda
-  aiorg-migrate-lambda
-  aiorg-website-form-lambda
-)
 CODEDEPLOY_LINEAR="CodeDeployDefault.LambdaLinear10PercentEvery1Minute"
 CF_DISTRIBUTIONS_JSON=""
 
@@ -153,7 +146,7 @@ run_checks() {
   fi
 
   setup_cdk_venv
-  (cd "$CDK_DIR" && AIORG_CDK_SKIP_BUNDLING_DEPS=1 npx --yes aws-cdk@2 synth --no-lookups >/dev/null)
+  (cd "$CDK_DIR" && run_cdk synth --no-lookups --quiet)
   echo "Checks passed."
 }
 
@@ -279,32 +272,27 @@ codedeploy_appspec() {
   local alias_name="$2"
   local current_version="$3"
   local target_version="$4"
-  python3 -c '
-import json
-import sys
-
-fn_name, alias_name, current_version, target_version = sys.argv[1:5]
-print(
-    json.dumps(
+  jq -n \
+    --arg fn "$fn_name" \
+    --arg alias "$alias_name" \
+    --arg cur "$current_version" \
+    --arg ver "$target_version" \
+    '{
+      version: 0.0,
+      Resources: [
         {
-            "version": 0.0,
-            "Resources": [
-                {
-                    fn_name: {
-                        "Type": "AWS::Lambda::Function",
-                        "Properties": {
-                            "Name": fn_name,
-                            "Alias": alias_name,
-                            "CurrentVersion": str(current_version),
-                            "TargetVersion": str(target_version),
-                        },
-                    }
-                }
-            ],
+          ($fn): {
+            Type: "AWS::Lambda::Function",
+            Properties: {
+              Name: $fn,
+              Alias: $alias,
+              CurrentVersion: $cur,
+              TargetVersion: $ver
+            }
+          }
         }
-    )
-)
-' "$fn_name" "$alias_name" "$current_version" "$target_version"
+      ]
+    }'
 }
 
 find_codedeploy_group() {
@@ -340,16 +328,16 @@ find_codedeploy_group() {
 shift_alias_codedeploy() {
   local fn="$1"
   local alias="$2"
-  local target_version="$3"
-  local mapping app dg appspec deployment_id prev
+  local current_version="$3"
+  local target_version="$4"
+  local mapping app dg appspec deployment_id
   if ! mapping="$(find_codedeploy_group "$fn" "$alias")"; then
     echo "CodeDeploy deployment group not found for $fn (use --initial for first bring-up)" >&2
     exit 1
   fi
   app="${mapping%%$'\t'*}"
   dg="${mapping#*$'\t'}"
-  prev="$(get_alias_version "$fn" "$alias")"
-  appspec="$(codedeploy_appspec "$fn" "$alias" "$prev" "$target_version")"
+  appspec="$(codedeploy_appspec "$fn" "$alias" "$current_version" "$target_version")"
   local revision_file
   revision_file="$(mktemp)"
   jq -n --arg content "$appspec" \
@@ -373,10 +361,12 @@ shift_alias_codedeploy() {
   fi
 }
 
-shift_alias() {
+shift_lambda_live() {
   local fn="$1"
-  local new_version="$2"
-  local prev
+  local mode="${2:-atomic}"
+  local new_version prev
+  new_version="$(publish_lambda_version "$fn")"
+  echo "Published $fn version $new_version"
   prev="$(get_alias_version "$fn" live)"
   if [[ -z "$prev" || "$prev" == "None" ]]; then
     aws lambda create-alias \
@@ -392,35 +382,12 @@ shift_alias() {
     echo "$fn :live already at $new_version"
     return
   fi
-  if [[ "$INITIAL_DEPLOY" -eq 0 ]]; then
-    shift_alias_codedeploy "$fn" live "$new_version"
+  if [[ "$mode" == "codedeploy" && "$INITIAL_DEPLOY" -eq 0 ]]; then
+    shift_alias_codedeploy "$fn" live "$prev" "$new_version"
   else
     update_alias_atomic "$fn" live "$new_version"
     echo "Updated $fn:live $prev -> $new_version (atomic)"
   fi
-}
-
-atomic_shift_live() {
-  local fn="$1"
-  local new_version="$2"
-  local prev
-  prev="$(get_alias_version "$fn" live)"
-  if [[ -z "$prev" || "$prev" == "None" ]]; then
-    aws lambda create-alias \
-      --region "$AWS_REGION" \
-      --function-name "$fn" \
-      --name live \
-      --function-version "$new_version" \
-      >/dev/null
-    echo "Created :live alias for $fn -> $new_version"
-    return
-  fi
-  if [[ "$prev" == "$new_version" ]]; then
-    echo "$fn :live already at $new_version"
-    return
-  fi
-  update_alias_atomic "$fn" live "$new_version"
-  echo "Updated $fn:live $prev -> $new_version (atomic)"
 }
 
 run_schema() {
@@ -431,10 +398,7 @@ run_schema() {
   fi
   require_cmd aws
   require_cmd jq
-  local migrate_ver
-  migrate_ver="$(publish_lambda_version "aiorg-migrate-lambda")"
-  echo "Published aiorg-migrate-lambda version $migrate_ver"
-  update_alias_atomic "aiorg-migrate-lambda" live "$migrate_ver"
+  shift_lambda_live "aiorg-migrate-lambda" atomic
   invoke_migrate_lambda
 }
 
@@ -445,16 +409,12 @@ run_backend_shift() {
     return
   fi
   require_cmd aws
-  local api_ver worker_ver
-  api_ver="$(publish_lambda_version "aiorg-api-lambda")"
-  echo "Published aiorg-api-lambda version $api_ver"
-  worker_ver="$(publish_lambda_version "aiorg-worker-lambda")"
-  echo "Published aiorg-worker-lambda version $worker_ver"
+  require_cmd jq
 
   local api_pid worker_pid shift_rc=0
-  shift_alias "aiorg-api-lambda" "$api_ver" &
+  shift_lambda_live "aiorg-api-lambda" codedeploy &
   api_pid=$!
-  shift_alias "aiorg-worker-lambda" "$worker_ver" &
+  shift_lambda_live "aiorg-worker-lambda" codedeploy &
   worker_pid=$!
   wait "$api_pid" || shift_rc=$?
   wait "$worker_pid" || shift_rc=$?
@@ -463,32 +423,24 @@ run_backend_shift() {
     exit "$shift_rc"
   fi
 
-  local disp_ver form_ver
-  disp_ver="$(publish_lambda_version "aiorg-dispatcher-lambda")"
-  echo "Published aiorg-dispatcher-lambda version $disp_ver"
-  atomic_shift_live "aiorg-dispatcher-lambda" "$disp_ver"
-
-  form_ver="$(publish_lambda_version "aiorg-website-form-lambda")"
-  echo "Published aiorg-website-form-lambda version $form_ver"
-  atomic_shift_live "aiorg-website-form-lambda" "$form_ver"
+  shift_lambda_live "aiorg-dispatcher-lambda" atomic
+  shift_lambda_live "aiorg-website-form-lambda" atomic
 
   if ! step_enabled schema; then
-    local migrate_ver
-    migrate_ver="$(publish_lambda_version "aiorg-migrate-lambda")"
-    echo "Published aiorg-migrate-lambda version $migrate_ver"
-    atomic_shift_live "aiorg-migrate-lambda" "$migrate_ver"
+    shift_lambda_live "aiorg-migrate-lambda" atomic
   fi
 }
 
 cloudfront_dist_for_alias() {
   local alias="$1"
-  if [[ -z "$CF_DISTRIBUTIONS_JSON" ]]; then
-    CF_DISTRIBUTIONS_JSON="$(aws cloudfront list-distributions --output json)"
+  local dists_json="$CF_DISTRIBUTIONS_JSON"
+  if [[ -z "$dists_json" ]]; then
+    dists_json="$(aws cloudfront list-distributions --output json)"
   fi
   jq -r --arg a "$alias" '
     .DistributionList.Items[]?
     | select(.Aliases.Items[]? == $a)
-    | .Id' <<<"$CF_DISTRIBUTIONS_JSON" | head -n 1
+    | .Id' <<<"$dists_json" | head -n 1
 }
 
 publish_spa() {
@@ -497,16 +449,12 @@ publish_spa() {
   local cf_alias="$3"
 
   echo "Publishing SPA $cf_alias -> s3://$bucket"
-  if [[ "${SKIP_SPA_BUILD:-0}" == "1" && -f "$service_dir/dist/index.html" ]]; then
-    echo "Using prebuilt SPA assets in $service_dir/dist"
-  else
-    (
-      cd "$service_dir"
-      export VITE_API_BASE_URL="${VITE_API_BASE_URL:-https://api.aiorg.ceptionlabs.ai}"
-      npm ci
-      npm run build
-    )
-  fi
+  (
+    cd "$service_dir"
+    export VITE_API_BASE_URL="${VITE_API_BASE_URL:-https://api.aiorg.ceptionlabs.ai}"
+    npm ci
+    npm run build
+  )
 
   local dist="$service_dir/dist"
   if [[ ! -d "$dist" ]]; then
@@ -546,6 +494,7 @@ run_frontends() {
   fi
   require_cmd aws
   require_cmd jq
+  CF_DISTRIBUTIONS_JSON="$(aws cloudfront list-distributions --output json)"
   publish_spa "$REPO_ROOT/services/ui/code" \
     "aiorg-ui-prod-${AWS_ACCOUNT_ID}" \
     "app.aiorg.ceptionlabs.ai"

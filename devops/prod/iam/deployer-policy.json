@@ -43,15 +43,14 @@
       ]
     },
     {
-      "Sid": "PublishSpaObjectsAndVerifyBuckets",
+      "Sid": "PublishSpaObjects",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
         "s3:PutObject",
         "s3:DeleteObject",
         "s3:ListBucket",
-        "s3:GetObjectVersion",
-        "s3:GetBucketPublicAccessBlock"
+        "s3:GetObjectVersion"
       ],
       "Resource": [
         "arn:aws:s3:::aiorg-website-prod-371544405947",
@@ -59,11 +58,21 @@
         "arn:aws:s3:::aiorg-ui-prod-371544405947",
         "arn:aws:s3:::aiorg-ui-prod-371544405947/*",
         "arn:aws:s3:::aiorg-backoffice-prod-371544405947",
-        "arn:aws:s3:::aiorg-backoffice-prod-371544405947/*",
+        "arn:aws:s3:::aiorg-backoffice-prod-371544405947/*"
+      ]
+    },
+    {
+      "Sid": "VerifyBucketPublicAccessBlock",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetBucketPublicAccessBlock"
+      ],
+      "Resource": [
+        "arn:aws:s3:::aiorg-website-prod-371544405947",
+        "arn:aws:s3:::aiorg-ui-prod-371544405947",
+        "arn:aws:s3:::aiorg-backoffice-prod-371544405947",
         "arn:aws:s3:::aiorg-blobs-prod-371544405947",
-        "arn:aws:s3:::aiorg-blobs-prod-371544405947/*",
-        "arn:aws:s3:::aiorg-logs-prod-371544405947",
-        "arn:aws:s3:::aiorg-logs-prod-371544405947/*"
+        "arn:aws:s3:::aiorg-logs-prod-371544405947"
       ]
     },
     {
@@ -95,10 +104,7 @@
         "ec2:DescribeVpcs",
         "ec2:DescribeNatGateways",
         "rds:DescribeDBClusters",
-        "logs:DescribeLogGroups",
-        "cloudformation:DescribeStacks",
-        "cloudformation:ListStackResources",
-        "cloudformation:GetTemplate"
+        "logs:DescribeLogGroups"
       ],
       "Resource": "*"
     },

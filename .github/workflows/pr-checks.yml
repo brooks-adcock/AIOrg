@@ -164,7 +164,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: devops/prod/cdk/requirements.txt
+          cache-dependency-path: |
+            devops/prod/cdk/requirements.txt
+            services/api/requirements.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
@@ -177,7 +179,8 @@ jobs:
           npm install -g aws-cdk@2
           python3 -m venv devops/prod/cdk/.venv
           devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
-          cd devops/prod/cdk && AIORG_CDK_SKIP_BUNDLING_DEPS=1 npx --yes aws-cdk@2 synth --no-lookups >/dev/null
+          export PATH="$PWD/devops/prod/cdk/.venv/bin:$PATH"
+          cd devops/prod/cdk && cdk synth --no-lookups --quiet
 
   supply-chain:
     runs-on: ubuntu-latest

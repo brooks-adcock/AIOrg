@@ -68,9 +68,11 @@ jobs:
           pid_website=$!
           (cd services/backoffice/code && npm ci && npm run lint && npm run build) &
           pid_backoffice=$!
-          wait "$pid_ui"
-          wait "$pid_website"
-          wait "$pid_backoffice"
+          rc=0
+          wait "$pid_ui" || rc=$?
+          wait "$pid_website" || rc=$?
+          wait "$pid_backoffice" || rc=$?
+          exit "$rc"
       - name: API tests
         run: |
           sudo apt-get update -qq
@@ -88,7 +90,8 @@ jobs:
           npm install -g aws-cdk@2
           python3 -m venv devops/prod/cdk/.venv
           devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
-          cd devops/prod/cdk && AIORG_CDK_SKIP_BUNDLING_DEPS=1 npx --yes aws-cdk@2 synth --no-lookups >/dev/null
+          export PATH="$PWD/devops/prod/cdk/.venv/bin:$PATH"
+          cd devops/prod/cdk && cdk synth --no-lookups --quiet
 
   deploy:
     needs: gates
@@ -115,8 +118,6 @@ jobs:
           npm install -g aws-cdk@2
           sudo apt-get update -qq
           sudo apt-get install -y -qq jq
-          python3 -m venv devops/prod/cdk/.venv
-          devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
           chmod +x devops/prod/deploy.sh devops/prod/verify.sh
       - name: Configure AWS credentials (provisioner)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3

@@ -2,33 +2,30 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _CDK_ROOT = _REPO_ROOT / "devops/prod/cdk"
-_CDK_VENV_SITE = _CDK_ROOT / ".venv/lib/python3.10/site-packages"
-if _CDK_VENV_SITE.is_dir() and str(_CDK_VENV_SITE) not in sys.path:
-    sys.path.append(str(_CDK_VENV_SITE))
+for site_dir in (_CDK_ROOT / ".venv/lib").glob("python*/site-packages"):
+    if site_dir.is_dir() and str(site_dir) not in sys.path:
+        sys.path.append(str(site_dir))
+if str(_CDK_ROOT) not in sys.path:
+    sys.path.append(str(_CDK_ROOT))
 
 aws_cdk = pytest.importorskip("aws_cdk")
 
 from aws_cdk import App, Environment
 from aws_cdk.assertions import Match, Template
 
-_STACK_SPEC = importlib.util.spec_from_file_location(
-    "aiorg_stack", _CDK_ROOT / "stacks/aiorg_stack.py"
-)
-assert _STACK_SPEC and _STACK_SPEC.loader
-_STACK_MOD = importlib.util.module_from_spec(_STACK_SPEC)
-_STACK_SPEC.loader.exec_module(_STACK_MOD)
-AIOrgStack = _STACK_MOD.AIOrgStack
+from stacks import lambda_bundling
+from stacks.aiorg_stack import AIOrgStack
 
 _EXPECTED_BUCKETS = {
     "aiorg-website-prod-371544405947",
@@ -110,8 +107,9 @@ def _assert_workflow_secret_policy(text: str) -> None:
 
 def _seed_lambda_hash_fixture(root: Path) -> None:
     paths = {
-        root / "services/api/requirements.txt": "flask==1\n",
+        root / "services/api/requirements.txt": "flask==1\npytest==9.2.0\n",
         root / "services/api/code/app.py": "def handler():\n    return {}\n",
+        root / "services/api/code/.DS_Store": "junk\n",
         root / "services/api/code/tests/test_dummy.py": "def test_dummy():\n    pass\n",
         root / "services/db/migrations/001_init.sql": "CREATE TABLE t (id int);\n",
         root / "services/ui/code/src/App.tsx": "export default function App() { return null; }\n",
@@ -122,8 +120,10 @@ def _seed_lambda_hash_fixture(root: Path) -> None:
         path.write_text(content, encoding="utf-8")
 
 
-def _iam_policy_text_contains_action(policy: dict, action: str) -> bool:
+def _iam_policy_allows_action(policy: dict, action: str) -> bool:
     for statement in policy.get("Statement", []):
+        if statement.get("Effect") != "Allow":
+            continue
         actions = statement.get("Action", [])
         if isinstance(actions, str):
             actions = [actions]
@@ -287,7 +287,7 @@ class TestAIOrgCdkStack:
             assert resource.get("UpdateReplacePolicy") == "Retain"
 
     def test_api_lambda_asset_hash_is_sha256_hex(self, lambda_hash_repo: Path) -> None:
-        digest = _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
+        digest = lambda_bundling.compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
         assert isinstance(digest, str)
         assert _SHA256_HEX_RE.fullmatch(digest)
 
@@ -300,6 +300,7 @@ class TestAIOrgCdkStack:
                 "services/api/code/tests/test_dummy.py",
                 lambda p: p.write_text("def test_other(): pass\n"),
             ),
+            ("services/api/code/.DS_Store", lambda p: p.write_text("changed\n")),
         ],
     )
     def test_api_lambda_asset_hash_ignores_out_of_scope_paths(
@@ -308,10 +309,10 @@ class TestAIOrgCdkStack:
         relative_path: str,
         mutator,
     ) -> None:
-        baseline = _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
+        baseline = lambda_bundling.compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
         target = lambda_hash_repo / relative_path
         mutator(target)
-        assert _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo) == baseline
+        assert lambda_bundling.compute_api_lambda_asset_hash(repo_root=lambda_hash_repo) == baseline
 
     @pytest.mark.parametrize(
         "relative_path,mutator",
@@ -330,23 +331,39 @@ class TestAIOrgCdkStack:
         relative_path: str,
         mutator,
     ) -> None:
-        baseline = _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
+        baseline = lambda_bundling.compute_api_lambda_asset_hash(repo_root=lambda_hash_repo)
         target = lambda_hash_repo / relative_path
         mutator(target)
-        assert _STACK_MOD._compute_api_lambda_asset_hash(repo_root=lambda_hash_repo) != baseline
+        assert lambda_bundling.compute_api_lambda_asset_hash(repo_root=lambda_hash_repo) != baseline
 
     def test_local_api_lambda_bundling_copies_and_excludes(
         self, lambda_hash_repo: Path, tmp_path: Path
     ) -> None:
         out_dir = tmp_path / "bundle"
-        out_dir.mkdir()
-        bundler = _STACK_MOD._LocalApiLambdaBundling(
-            lambda_hash_repo, install_deps=False
-        )
-        assert bundler.try_bundle(str(out_dir)) is True
+        bundler = lambda_bundling.LocalApiLambdaBundling(lambda_hash_repo)
+        with patch.object(lambda_bundling.subprocess, "run") as mock_run:
+            assert bundler.try_bundle(str(out_dir)) is True
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args.args[0]
+            assert "--platform" in cmd and "manylinux2014_x86_64" in cmd
+            assert "--only-binary=:all:" in cmd
         assert (out_dir / "app.py").is_file()
         assert (out_dir / "migrations" / "001_init.sql").is_file()
         assert not (out_dir / "tests").exists()
+        assert not (out_dir / ".DS_Store").exists()
+
+    def test_local_api_lambda_bundling_logs_and_returns_false_on_error(
+        self, lambda_hash_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        out_dir = tmp_path / "bundle_fail"
+        bundler = lambda_bundling.LocalApiLambdaBundling(lambda_hash_repo)
+        with patch.object(
+            lambda_bundling.subprocess,
+            "run",
+            side_effect=subprocess.CalledProcessError(1, ["pip"]),
+        ):
+            assert bundler.try_bundle(str(out_dir)) is False
+        assert "Local bundling failed" in capsys.readouterr().err
 
     def test_security_audit_log_group_retention(self, aiorg_template: Template) -> None:
         aiorg_template.has_resource_properties(
@@ -391,8 +408,8 @@ class TestIamAndDeployScripts:
                 encoding="utf-8"
             )
         )
-        assert _iam_policy_text_contains_action(policy, "sts:AssumeRole")
-        assert _iam_policy_text_contains_action(policy, "sts:TagSession")
+        assert _iam_policy_allows_action(policy, "sts:AssumeRole")
+        assert _iam_policy_allows_action(policy, "sts:TagSession")
         found_arn = False
         for statement in policy.get("Statement", []):
             resources = statement.get("Resource", [])
@@ -419,7 +436,7 @@ class TestIamAndDeployScripts:
             (_REPO_ROOT / "devops/prod/iam/deployer-policy.json").read_text(encoding="utf-8")
         )
         for action in _DEPLOYER_ALLOW_ACTIONS:
-            assert _iam_policy_text_contains_action(policy, action)
+            assert _iam_policy_allows_action(policy, action)
         deny = _iam_policy_statement_named(policy, "DenyInfraProvisioning")
         assert deny is not None
         deny_actions = deny.get("Action", [])
@@ -427,6 +444,26 @@ class TestIamAndDeployScripts:
             deny_actions = [deny_actions]
         assert "rds:*" not in deny_actions
         assert "ec2:*" not in deny_actions
+
+    def test_deployer_policy_does_not_grant_object_access_to_blobs_or_logs(self) -> None:
+        policy = json.loads(
+            (_REPO_ROOT / "devops/prod/iam/deployer-policy.json").read_text(encoding="utf-8")
+        )
+        object_actions = {"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectVersion"}
+        for statement in policy.get("Statement", []):
+            if statement.get("Effect") != "Allow":
+                continue
+            actions = statement.get("Action", [])
+            if isinstance(actions, str):
+                actions = [actions]
+            if not (set(actions) & object_actions):
+                continue
+            resources = statement.get("Resource", [])
+            if isinstance(resources, str):
+                resources = [resources]
+            for arn in resources:
+                assert "aiorg-blobs-prod-" not in arn
+                assert "aiorg-logs-prod-" not in arn
 
     def test_bootstrap_iam_deletes_policy_version_before_create(self) -> None:
         text = (_REPO_ROOT / "devops/prod/bootstrap_iam.sh").read_text(encoding="utf-8")
@@ -472,14 +509,20 @@ class TestIamAndDeployScripts:
     def test_run_schema_publishes_migrate_before_live_invoke(self) -> None:
         text = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")
         fn = _extract_bash_function(text, "run_schema")
-        publish_pos = fn.find("aiorg-migrate-lambda")
-        update_pos = fn.rfind("aiorg-migrate-lambda")
+        shift_pos = fn.find('shift_lambda_live "aiorg-migrate-lambda" atomic')
         invoke_pos = fn.find("invoke_migrate_lambda")
-        assert publish_pos != -1 and invoke_pos != -1
-        assert publish_pos < invoke_pos
-        assert update_pos < invoke_pos
+        assert shift_pos != -1 and invoke_pos != -1
+        assert shift_pos < invoke_pos
         invoke_fn = _extract_bash_function(text, "invoke_migrate_lambda")
         assert "aiorg-migrate-lambda:live" in invoke_fn
+
+    def test_run_frontends_caches_cloudfront_distributions_before_publish_spa(self) -> None:
+        text = (_REPO_ROOT / "devops/prod/deploy.sh").read_text(encoding="utf-8")
+        fn = _extract_bash_function(text, "run_frontends")
+        cache_pos = fn.find('CF_DISTRIBUTIONS_JSON="$(aws cloudfront list-distributions')
+        publish_pos = fn.find("publish_spa ")
+        assert cache_pos != -1 and publish_pos != -1
+        assert cache_pos < publish_pos
 
     def test_deploy_dry_run_orders_schema_before_backend(self) -> None:
         result = subprocess.run(
@@ -561,14 +604,13 @@ class TestGithubWorkflows:
             _REPO_ROOT / ".github/workflows/deploy.yml",
         ],
     )
-    def test_workflows_do_not_run_cdk_app_before_synth(self, workflow: Path) -> None:
+    def test_workflows_synth_with_venv_path_and_clean_cdk_cli(self, workflow: Path) -> None:
         text = workflow.read_text(encoding="utf-8")
-        app_pos = text.find("python devops/prod/cdk/app.py")
-        synth_pos = text.find("cdk synth")
-        if app_pos == -1:
-            return
-        assert synth_pos != -1
-        assert app_pos > synth_pos
+        assert "python devops/prod/cdk/app.py" not in text
+        assert "AIORG_CDK_SKIP_BUNDLING_DEPS" not in text
+        assert "-c aws:" not in text and "-c 'aws:" not in text
+        assert 'export PATH="$PWD/devops/prod/cdk/.venv/bin:$PATH"' in text
+        assert "cdk synth --no-lookups --quiet" in text
 
     def test_dependabot_groups_all_ecosystems(self) -> None:
         path = _REPO_ROOT / ".github/dependabot.yml"

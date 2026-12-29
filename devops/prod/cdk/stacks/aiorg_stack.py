@@ -1,20 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import os
-import shutil
-import subprocess
-import sys
-import tempfile
 from pathlib import Path
-from typing import Any
 
-import jsii
 from aws_cdk import (
-    AssetHashType,
-    BundlingOptions,
     CfnOutput,
-    ILocalBundling,
     Duration,
     RemovalPolicy,
     Stack,
@@ -46,9 +36,13 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from stacks.lambda_bundling import (
+    bundled_api_lambda_code,
+    ensure_website_lambda_asset,
+)
+
 _STACK_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _STACK_DIR.parent.parent.parent.parent
-_API_SERVICE_DIR = _REPO_ROOT / "services/api"
 _LAMBDA_ASSET_DIR = _STACK_DIR.parent.parent / "lambda"
 
 
@@ -80,160 +74,6 @@ def _env_or_prod_default(key: str, fallback: str = "") -> str:
     return _PROD_ENV_DEFAULTS.get(key, fallback)
 
 
-def _compute_api_lambda_asset_hash(repo_root: Path = _REPO_ROOT) -> str:
-    entries: list[tuple[str, Path]] = []
-
-    req_path = repo_root / "services/api/requirements.txt"
-    if req_path.is_file():
-        entries.append((req_path.relative_to(repo_root).as_posix(), req_path))
-
-    api_code_dir = repo_root / "services/api/code"
-    if api_code_dir.is_dir():
-        for path in api_code_dir.rglob("*"):
-            if not path.is_file():
-                continue
-            rel_to_code = path.relative_to(api_code_dir)
-            parts = rel_to_code.parts
-            name = path.name
-            if (
-                "tests" in parts
-                or "__pycache__" in parts
-                or ".pytest_cache" in parts
-                or name.endswith((".pyc", ".pyo"))
-                or name.startswith(".")
-            ):
-                continue
-            entries.append((path.relative_to(repo_root).as_posix(), path))
-
-    migrations_dir = repo_root / "services/db/migrations"
-    if migrations_dir.is_dir():
-        for path in migrations_dir.rglob("*"):
-            if not path.is_file():
-                continue
-            rel_to_migrations = path.relative_to(migrations_dir)
-            if "__pycache__" in rel_to_migrations.parts or path.name.startswith("."):
-                continue
-            entries.append((path.relative_to(repo_root).as_posix(), path))
-
-    entries.sort(key=lambda item: item[0])
-    digest = hashlib.sha256()
-    for rel_path, path in entries:
-        digest.update(rel_path.encode("utf-8") + b"\0")
-        digest.update(path.read_bytes() + b"\0")
-    return digest.hexdigest()
-
-
-@jsii.implements(ILocalBundling)
-class _LocalApiLambdaBundling:
-    def __init__(
-        self,
-        repo_root: Path = _REPO_ROOT,
-        *,
-        install_deps: bool | None = None,
-    ) -> None:
-        self._repo_root = repo_root
-        if install_deps is None:
-            install_deps = os.environ.get("AIORG_CDK_SKIP_BUNDLING_DEPS", "").strip() != "1"
-        self._install_deps = install_deps
-
-    def try_bundle(self, output_dir: str, *, image: Any = None, **kwargs: Any) -> bool:
-        try:
-            out_path = Path(output_dir)
-            out_path.mkdir(parents=True, exist_ok=True)
-            if self._install_deps:
-                req_src = self._repo_root / "services/api/requirements.txt"
-                filtered_lines: list[str] = []
-                for line in req_src.read_text(encoding="utf-8").splitlines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith("#") or stripped.startswith("pytest"):
-                        continue
-                    filtered_lines.append(line)
-                tmp_req = tempfile.NamedTemporaryFile(
-                    mode="w",
-                    suffix=".txt",
-                    delete=False,
-                    encoding="utf-8",
-                )
-                tmp_req_path = tmp_req.name
-                try:
-                    tmp_req.write("\n".join(filtered_lines))
-                    if filtered_lines:
-                        tmp_req.write("\n")
-                    tmp_req.close()
-                    subprocess.run(
-                        [
-                            sys.executable,
-                            "-m",
-                            "pip",
-                            "install",
-                            "--platform",
-                            "manylinux2014_x86_64",
-                            "--implementation",
-                            "cp",
-                            "--python-version",
-                            "3.12",
-                            "--only-binary=:all:",
-                            "--upgrade",
-                            "-r",
-                            tmp_req_path,
-                            "-t",
-                            str(out_path),
-                            "--quiet",
-                        ],
-                        check=True,
-                    )
-                finally:
-                    Path(tmp_req_path).unlink(missing_ok=True)
-
-            shutil.copytree(
-                self._repo_root / "services/api/code",
-                out_path,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns(
-                    "tests",
-                    "__pycache__",
-                    ".pytest_cache",
-                    "*.pyc",
-                    "*.pyo",
-                ),
-            )
-            shutil.copytree(
-                self._repo_root / "services/db/migrations",
-                out_path / "migrations",
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("__pycache__", ".*"),
-            )
-            return True
-        except Exception:
-            return False
-
-
-def _bundled_api_lambda_code() -> lambda_.Code:
-    """Install API Python deps into the Lambda asset (linux/amd64; matches x86_64 Lambdas)."""
-    return lambda_.Code.from_asset(
-        str(_REPO_ROOT),
-        asset_hash=_compute_api_lambda_asset_hash(),
-        asset_hash_type=AssetHashType.CUSTOM,
-        bundling=BundlingOptions(
-            image=lambda_.Runtime.PYTHON_3_12.bundling_image,
-            platform="linux/amd64",
-            environment={"PIP_CACHE_DIR": "/tmp/pip-cache"},
-            local=_LocalApiLambdaBundling(),
-            command=[
-                "bash",
-                "-c",
-                "grep -Ev '^pytest|^#|^\\s*$' services/api/requirements.txt "
-                "| pip install -r /dev/stdin -t /asset-output && "
-                "cp -au services/api/code/. /asset-output/ && "
-                "rm -rf /asset-output/tests /asset-output/__pycache__ "
-                "/asset-output/.pytest_cache && "
-                "mkdir -p /asset-output/migrations && "
-                "cp -au services/db/migrations/. /asset-output/migrations/",
-            ],
-        ),
-    )
-
-
 def _add_bootstrap_live_alias(fn: lambda_.Function) -> lambda_.Alias:
     bootstrap_version = lambda_.Version(
         fn,
@@ -241,26 +81,12 @@ def _add_bootstrap_live_alias(fn: lambda_.Function) -> lambda_.Alias:
         lambda_=fn,
         removal_policy=RemovalPolicy.RETAIN,
     )
-    alias = lambda_.Alias(
+    return lambda_.Alias(
         fn,
         "Aliaslive",
         alias_name="live",
         version=bootstrap_version,
     )
-    alias.node.default_child.cfn_options.update_policy = None
-    return alias
-
-
-def _ensure_website_lambda_asset() -> None:
-    """Create a minimal website form proxy asset for offline ``cdk synth``."""
-    _LAMBDA_ASSET_DIR.mkdir(parents=True, exist_ok=True)
-    handler_path = _LAMBDA_ASSET_DIR / "website_form_proxy.py"
-    if not handler_path.exists():
-        handler_path.write_text(
-            "def handler(event, context):\n"
-            '    return {"statusCode": 503, "body": "form proxy not configured"}\n',
-            encoding="utf-8",
-        )
 
 
 def _account_id_for_names(stack: Stack) -> str:
@@ -508,7 +334,7 @@ function handler(event) {
         # ------------------------------------------------------------------
         # Website form proxy Lambda
         # ------------------------------------------------------------------
-        _ensure_website_lambda_asset()
+        ensure_website_lambda_asset(_LAMBDA_ASSET_DIR)
 
         website_form_role = iam.Role(
             self,
@@ -781,7 +607,7 @@ function handler(event) {
             )
         )
 
-        api_code = _bundled_api_lambda_code()
+        api_code = bundled_api_lambda_code(_REPO_ROOT)
 
         common_lambda_env = {
             "APP_ENV": "prod",
