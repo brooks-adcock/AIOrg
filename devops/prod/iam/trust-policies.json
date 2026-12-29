@@ -58,10 +58,11 @@
         "Action": "sts:AssumeRoleWithWebIdentity",
         "Condition": {
           "StringEquals": {
-            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
-          },
-          "StringLike": {
-            "token.actions.githubusercontent.com:sub": "repo:brooks-adcock/AIOrg:ref:refs/heads/main"
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+            "token.actions.githubusercontent.com:sub": [
+              "repo:brooks-adcock/AIOrg:ref:refs/heads/main",
+              "repo:brooks-adcock@5894322/AIOrg@1489039546:ref:refs/heads/main"
+            ]
           }
         }
       },
@@ -108,10 +109,11 @@
         "Action": "sts:AssumeRoleWithWebIdentity",
         "Condition": {
           "StringEquals": {
-            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
-          },
-          "StringLike": {
-            "token.actions.githubusercontent.com:sub": "repo:brooks-adcock/AIOrg:ref:refs/heads/main"
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+            "token.actions.githubusercontent.com:sub": [
+              "repo:brooks-adcock/AIOrg:ref:refs/heads/main",
+              "repo:brooks-adcock@5894322/AIOrg@1489039546:ref:refs/heads/main"
+            ]
           }
         }
       },
