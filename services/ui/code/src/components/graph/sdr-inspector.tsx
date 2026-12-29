@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { useAuth } from '@/lib/auth'
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8888'
 
@@ -59,8 +60,10 @@ export function SdrInspector({
   open,
   onOpenChange,
   agentId,
-  embedKey = 'pk_dogfood_inbound_sdr',
+  embedKey,
 }: SdrInspectorProps) {
+  const { activeTenantSlug } = useAuth()
+  const resolvedEmbedKey = embedKey ?? embedKeyForAgentSlug('inbound-sdr', activeTenantSlug)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -129,7 +132,7 @@ export function SdrInspector({
     }
   }
 
-  const snippet = tavusEmbedSnippet(embedKey)
+  const snippet = tavusEmbedSnippet(resolvedEmbedKey)
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -217,9 +220,10 @@ export function tavusEmbedSnippet(embedKey: string): string {
   return `<script src="${apiBase}/embed/aiorg-sdr.js"></script>\n<aiorg-sdr embed-key="${embedKey}" api-base="${apiBase}"></aiorg-sdr>`
 }
 
-export function embedKeyForAgentSlug(slug: string | undefined): string {
-  if (slug === 'in-app-ai-support') return 'pk_dogfood_in_app_support'
-  return 'pk_dogfood_inbound_sdr'
+export function embedKeyForAgentSlug(slug: string | undefined, tenantSlug?: string): string {
+  const resolvedTenant = tenantSlug || 'default'
+  if (slug === 'in-app-ai-support') return `pk_${resolvedTenant}_in_app_support`
+  return `pk_${resolvedTenant}_inbound_sdr`
 }
 
 function VariantEditor({

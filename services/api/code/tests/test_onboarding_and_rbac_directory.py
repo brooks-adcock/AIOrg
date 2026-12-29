@@ -194,7 +194,7 @@ def test_seed_dogfood_rejects_non_dogfood_tenant_slug() -> None:
     client = _client()
     headers = {"X-Tenant-Slug": "some-other-tenant", "X-Dev-User-Id": "dev-admin"}
     resp = client.post("/v1/seed/dogfood", headers=headers, json={"reset": False})
-    assert resp.status_code == 403, resp.text
+    assert resp.status_code == 404, resp.text
 
 
 def test_self_onboarding_respects_allow_self_signup(

@@ -6,17 +6,16 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aiorg import db
 from aiorg.metering import AllowanceExceededError
-from aiorg.auth import AuthContext, app_env, get_auth_context
+from aiorg.auth import AuthContext, get_auth_context
 from aiorg.nodes import has_min_permission, resolve_node_permission
 from aiorg.jsonutil import jsonable
 from aiorg.ratelimit import embed_session_limiter
 from aiorg.security_audit import emit_security_audit
-from aiorg.seed import seed_dogfood
 from aiorg.uuid7 import uuid7
 from specialist_agents.registry import get_handler
 from specialist_agents.tavus_sdr import verify_tavus_signature
@@ -538,21 +537,6 @@ def usage_summary(
             )
             rows = cur.fetchall()
     return {"tenant": slug, "usage": [jsonable(r) for r in rows]}
-
-
-@router.post("/v1/seed/dogfood")
-def seed(
-    body: dict[str, Any] | None = Body(default=None),
-    x_tenant_slug: str | None = Header(default=None, alias="X-Tenant-Slug"),
-) -> dict[str, Any]:
-    if app_env() in {"prod", "production"}:
-        raise HTTPException(status_code=403, detail="seed disabled in production")
-    if x_tenant_slug is not None and x_tenant_slug.strip() != "dogfood":
-        raise HTTPException(
-            status_code=403,
-            detail="dogfood seed is only allowed for the dogfood tenant",
-        )
-    return seed_dogfood(reset=bool((body or {}).get("reset", False)))
 
 
 def _resolve_surface_tenant(embed_key: str) -> UUID | None:

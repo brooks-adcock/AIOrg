@@ -53,6 +53,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { apiBase, parseApiError, selectClassName } from '@/lib/api'
+import { useAuth } from '@/lib/auth'
 import { cn } from '@/lib/utils'
 import {
   DEPARTMENT_LABEL,
@@ -1552,6 +1553,7 @@ function AgentConfigureTab(props: {
   onInspectVersion: (id: string) => void
   onRevertVersion: (id: string, versionNum: number) => void
 }) {
+  const { activeTenantSlug } = useAuth()
   const cfg = props.detail.configure
   const nextVersion = cfg.version_num + 1
 
@@ -1565,7 +1567,7 @@ function AgentConfigureTab(props: {
   }
 
   if (cfg.handler_ref === 'specialist.tavus_sdr') {
-    const embedKey = embedKeyForAgentSlug(props.detail.slug)
+    const embedKey = embedKeyForAgentSlug(props.detail.slug, activeTenantSlug)
     const savedVariants = ((cfg.config || {}).variants || {}) as Record<string, VariantConfig>
     const isTavusDirty =
       JSON.stringify(props.variantA) !== JSON.stringify(savedVariants.A || {}) ||

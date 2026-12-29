@@ -8,8 +8,6 @@ import time
 
 import uvicorn
 
-from aiorg.seed import seed_dogfood
-
 log = logging.getLogger("aiorg.api")
 
 
@@ -65,9 +63,6 @@ def main() -> None:
     port = int(os.environ.get("API_PORT", "8888"))
     _wait_for_db()
     _wait_for_s3()
-    if os.environ.get("SEED_DOGFOOD", "1") == "1":
-        result = seed_dogfood()
-        log.info("dogfood seed ready: embed_key=%s", result["embed_public_key"])
 
     log.info("API listening on :%s", port)
     uvicorn.run(

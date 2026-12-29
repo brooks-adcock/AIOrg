@@ -454,6 +454,18 @@ def materialize_starter_graph(
     from aiorg.nodes import recompute_agent_dependencies
 
     blueprint = load_blueprint(blueprint_slug)
+    if blueprint.get("include_sample_data"):
+        summary = seed.materialize_demo_subgraph(
+            conn,
+            tenant_id=tenant_id,
+            tenant_slug=tenant_slug,
+            initial_admin_user_id=initial_admin_user_id,
+            populate_sample_data=True,
+        )
+        _wipe_bootstrap_telemetry(conn, tenant_id=tenant_id)
+        summary["blueprint_slug"] = blueprint_slug
+        return summary
+
     seed._ensure_node_templates(conn)
 
     path_to_id: dict[str, UUID] = {}

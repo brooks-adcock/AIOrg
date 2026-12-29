@@ -114,7 +114,9 @@ export function AppShell({
   const tenantOptions =
     devTenants.length > 0
       ? devTenants
-      : [{ id: 'dogfood', slug: activeTenantSlug, name: activeTenantSlug }]
+      : activeTenantSlug
+        ? [{ id: activeTenantSlug, slug: activeTenantSlug, name: activeTenantSlug }]
+        : []
 
   const navItems = NAV.filter((item) => {
     if ('divider' in item) return true
