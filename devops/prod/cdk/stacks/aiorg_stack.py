@@ -904,6 +904,27 @@ function handler(event) {
         _cf_5xx_alarm(backoffice_distribution, "Backoffice")
 
         # CodeDeploy
+        codedeploy_configs: dict[str, codedeploy.ILambdaDeploymentConfig] = {
+            "CodeDeployDefault.LambdaAllAtOnce": codedeploy.LambdaDeploymentConfig.ALL_AT_ONCE,
+            "CodeDeployDefault.LambdaLinear10PercentEvery1Minute": codedeploy.LambdaDeploymentConfig.LINEAR_10_PERCENT_EVERY_1_MINUTE,
+            "CodeDeployDefault.LambdaLinear10PercentEvery2Minutes": codedeploy.LambdaDeploymentConfig.LINEAR_10_PERCENT_EVERY_2_MINUTES,
+            "CodeDeployDefault.LambdaLinear10PercentEvery3Minutes": codedeploy.LambdaDeploymentConfig.LINEAR_10_PERCENT_EVERY_3_MINUTES,
+            "CodeDeployDefault.LambdaLinear10PercentEvery10Minutes": codedeploy.LambdaDeploymentConfig.LINEAR_10_PERCENT_EVERY_10_MINUTES,
+            "CodeDeployDefault.LambdaCanary10Percent5Minutes": codedeploy.LambdaDeploymentConfig.CANARY_10_PERCENT_5_MINUTES,
+            "CodeDeployDefault.LambdaCanary10Percent10Minutes": codedeploy.LambdaDeploymentConfig.CANARY_10_PERCENT_10_MINUTES,
+            "CodeDeployDefault.LambdaCanary10Percent15Minutes": codedeploy.LambdaDeploymentConfig.CANARY_10_PERCENT_15_MINUTES,
+            "CodeDeployDefault.LambdaCanary10Percent30Minutes": codedeploy.LambdaDeploymentConfig.CANARY_10_PERCENT_30_MINUTES,
+        }
+        deployment_config_name = _env_or_prod_default(
+            "CODEDEPLOY_DEPLOYMENT_CONFIG",
+            "CodeDeployDefault.LambdaAllAtOnce",
+        )
+        if deployment_config_name not in codedeploy_configs:
+            raise ValueError(
+                f"Unsupported CODEDEPLOY_DEPLOYMENT_CONFIG: {deployment_config_name}"
+            )
+        lambda_deployment_config = codedeploy_configs[deployment_config_name]
+
         codedeploy_app = codedeploy.LambdaApplication(
             self, "LambdaCodeDeployApp", application_name="aiorg-prod-lambdas"
         )
@@ -914,7 +935,7 @@ function handler(event) {
             application=codedeploy_app,
             deployment_group_name="aiorg-api-lambda-live",
             alias=api_live,
-            deployment_config=codedeploy.LambdaDeploymentConfig.LINEAR_10_PERCENT_EVERY_1_MINUTE,
+            deployment_config=lambda_deployment_config,
             alarms=[api_errors_alarm],
             auto_rollback=codedeploy.AutoRollbackConfig(
                 deployment_in_alarm=True,
@@ -929,7 +950,7 @@ function handler(event) {
             application=codedeploy_app,
             deployment_group_name="aiorg-worker-lambda-live",
             alias=worker_live,
-            deployment_config=codedeploy.LambdaDeploymentConfig.LINEAR_10_PERCENT_EVERY_1_MINUTE,
+            deployment_config=lambda_deployment_config,
             alarms=[worker_errors_alarm],
             auto_rollback=codedeploy.AutoRollbackConfig(
                 deployment_in_alarm=True,

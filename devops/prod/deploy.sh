@@ -19,7 +19,7 @@ AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-371544405947}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
 CDK_STACK_NAME="${CDK_STACK_NAME:-AIOrgProdStack}"
 
-CODEDEPLOY_LINEAR="CodeDeployDefault.LambdaLinear10PercentEvery1Minute"
+CODEDEPLOY_DEPLOYMENT_CONFIG="${CODEDEPLOY_DEPLOYMENT_CONFIG:-CodeDeployDefault.LambdaAllAtOnce}"
 CF_DISTRIBUTIONS_JSON=""
 
 usage() {
@@ -347,7 +347,7 @@ shift_alias_codedeploy() {
     --application-name "$app" \
     --deployment-group-name "$dg" \
     --revision "file://$revision_file" \
-    --deployment-config-name "$CODEDEPLOY_LINEAR" \
+    --deployment-config-name "${CODEDEPLOY_DEPLOYMENT_CONFIG:-CodeDeployDefault.LambdaAllAtOnce}" \
     --description "AIOrg deploy shift $fn:$alias -> $target_version" \
     --query deploymentId \
     --output text)"
