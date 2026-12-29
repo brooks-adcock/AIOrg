@@ -78,7 +78,7 @@ jobs:
           devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
           devops/prod/cdk/.venv/bin/python devops/prod/cdk/app.py
           export PATH="$PWD/devops/prod/cdk/.venv/bin:$PATH"
-          cd devops/prod/cdk && cdk synth
+          cd devops/prod/cdk && cdk synth --no-lookups
 
   deploy:
     needs: gates
