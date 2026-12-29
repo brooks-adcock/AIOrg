@@ -19,12 +19,6 @@ create table if not exists chat_turns (
   referenced_thread_ids uuid[] not null default '{}',
   deterministic boolean not null default false,
   simulate_saturation boolean not null default false,
-  thinking_steps jsonb not null default '[]'::jsonb,
-  tool_calls jsonb not null default '[]'::jsonb,
-  ui_cards jsonb not null default '[]'::jsonb,
-  ui_effects jsonb not null default '{}'::jsonb,
-  streamed_text text not null default '',
-  usage jsonb not null default '{}'::jsonb,
   error_detail text,
   last_seq integer not null default 0,
   worker_id text,
@@ -33,6 +27,14 @@ create table if not exists chat_turns (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table chat_turns
+  drop column if exists thinking_steps,
+  drop column if exists tool_calls,
+  drop column if exists ui_cards,
+  drop column if exists ui_effects,
+  drop column if exists streamed_text,
+  drop column if exists usage;
 
 create index if not exists chat_turns_tenant_thread_created_idx
   on chat_turns (tenant_id, thread_id, created_at desc);

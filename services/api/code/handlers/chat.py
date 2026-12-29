@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from typing import Any, Literal
 from uuid import UUID
 
@@ -16,7 +15,6 @@ from aiorg import aws_runtime, chat, db, llm
 from aiorg.auth import AuthContext, app_env, get_auth_context
 from aiorg.chat.store import (
     DEFAULT_MODEL,
-    TERMINAL_TURN_STATUSES,
     fetch_thread_row,
     resolve_chat_model,
 )
@@ -33,14 +31,17 @@ class ThreadCreateBody(BaseModel):
     parent_thread_id: UUID | None = None
 
 
-class ChatMessageBody(BaseModel):
+class _ChatTurnInputBody(BaseModel):
     message: str = Field(min_length=1)
     model: str | None = None
-    stream: bool = True
     ui_context: dict[str, Any] | None = None
     referenced_thread_ids: list[UUID] = Field(default_factory=list)
     deterministic: bool = False
     simulate_saturation: bool = False
+
+
+class ChatMessageBody(_ChatTurnInputBody):
+    stream: bool = True
 
 
 class ConfirmDraftBody(BaseModel):
@@ -49,13 +50,8 @@ class ConfirmDraftBody(BaseModel):
     decision: Literal["force", "cancel"]
 
 
-class ChatTurnCreateBody(BaseModel):
-    message: str = Field(min_length=1)
-    model: str | None = None
-    ui_context: dict[str, Any] | None = None
-    referenced_thread_ids: list[UUID] = Field(default_factory=list)
-    deterministic: bool = False
-    simulate_saturation: bool = False
+class ChatTurnCreateBody(_ChatTurnInputBody):
+    pass
 
 
 def _http_from_chat_error(exc: Exception) -> HTTPException:
@@ -237,6 +233,7 @@ def create_chat_turn_route(
                 referenced_thread_ids=body.referenced_thread_ids or None,
                 deterministic=is_deterministic,
                 simulate_saturation=body.simulate_saturation,
+                thread=thread,
             )
     except (LookupError, ValueError, PermissionError, AllowanceExceededError, chat.ChatTurnConflictError) as exc:
         raise _http_from_chat_error(exc) from exc
@@ -306,77 +303,6 @@ def list_chat_turn_events_route(
     except LookupError as exc:
         raise _http_from_chat_error(exc) from exc
     return {"turn": turn, "events": events}
-
-
-@router.get("/v1/chat/threads/{thread_id}/turns/{turn_id}/stream")
-def stream_chat_turn_route(
-    thread_id: UUID,
-    turn_id: UUID,
-    after_seq: int = Query(default=0, ge=0),
-    auth: AuthContext = Depends(get_auth_context),
-) -> StreamingResponse:
-    try:
-        with db.connect(tenant_id=auth.tenant_id) as conn:
-            chat.get_chat_turn(
-                conn,
-                auth=auth,
-                thread_id=thread_id,
-                turn_id=turn_id,
-            )
-    except LookupError as exc:
-        raise _http_from_chat_error(exc) from exc
-
-    def event_generator():
-        cursor_seq = after_seq
-        started = time.monotonic()
-        try:
-            while True:
-                with db.connect(tenant_id=auth.tenant_id) as conn:
-                    events = chat.list_turn_events_after(
-                        conn,
-                        tenant_id=auth.tenant_id,
-                        turn_id=turn_id,
-                        after_seq=cursor_seq,
-                    )
-                    turn = chat.get_chat_turn(
-                        conn,
-                        auth=auth,
-                        thread_id=thread_id,
-                        turn_id=turn_id,
-                    )
-                for event in events:
-                    seq = int(event.get("seq") or 0)
-                    if seq > cursor_seq:
-                        cursor_seq = seq
-                    yield f"data: {json.dumps(event, default=str)}\n\n"
-                if turn["status"] in TERMINAL_TURN_STATUSES and not events:
-                    break
-                if time.monotonic() - started >= 900:
-                    break
-                time.sleep(0.15)
-        except Exception as exc:  # noqa: BLE001
-            error_id = uuid7().hex[:8]
-            logger.exception(
-                "async chat turn stream error [%s] for turn %s",
-                error_id,
-                turn_id,
-            )
-            detail = (
-                f"Chat stream failed (ref {error_id}). Please try again."
-                if app_env() in {"prod", "production"}
-                else str(exc)
-            )
-            payload = {"type": "error", "detail": detail}
-            yield f"data: {json.dumps(payload, default=str)}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
 
 
 @router.post("/v1/chat/threads/{thread_id}/turns/{turn_id}/cancel")

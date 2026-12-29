@@ -1,48 +1,43 @@
 # Testing Plan — Decoupled Async Chat Worker + AWS AppSync Events (`26_12_29_async_chat`)
 
-## 1. Automated Backend Tests (`pytest`)
-- **Command:** `docker exec aiorg-api-1 pytest -q tests/test_chat.py tests/test_devops_aws_runtime.py tests/test_usage_meter.py`
+## 1. Automated Backend Tests (`pytest` — all files `<1,000` lines)
+- **Command:** `docker exec aiorg-api-1 pytest -q tests/test_chat.py tests/test_chat_async_turns.py tests/test_devops_aws_runtime.py tests/test_chat_events_and_streaming.py tests/test_llm_runtime.py tests/test_usage_meter.py`
 - **Coverage:**
-  1. **Migration, Store & `AuthContext` Snapshot (`test_chat.py`):**
-     - `015_async_chat_turns.sql` applies idempotently and enforces `app_user` RLS (`tenant_isolation_policy`) on `chat_turns` and `chat_turn_events`.
-     - `create_queued_turn` enforces single active turn per thread (`ChatTurnConflictError` → `409 Conflict`).
-     - `claim_chat_turn_by_id` is idempotent on duplicate claims; `list_orphaned_queued_turns_batch` leaves `'queued'` status untouched; `fail_stale_turns_batch` marks stale `'running'` turns `'failed'` and appends a terminal `error` event.
+  1. **Migration, Single-Source `chat_turn_events` & Store (`test_chat_async_turns.py`):**
+     - `015_async_chat_turns.sql` applies idempotently, enforces `app_user` RLS (`tenant_isolation_policy`) on `chat_turns` and `chat_turn_events`, and omits duplicate mutable checkpoint columns on `chat_turns`.
+     - `create_queued_turn` enforces single active turn per thread (`ChatTurnConflictError` → `409 Conflict`), including when `RdsDataApiConnection._execute` translates AWS Data API unique-constraint `ClientError` (`SQLSTATE 23505`) to `psycopg.errors.UniqueViolation`.
+     - `append_turn_events` inserts multi-event batches in a single multi-row SQL statement.
+     - `claim_chat_turn_by_id` is idempotent on duplicate claims; `list_orphaned_queued_turns_batch` leaves `'queued'` status untouched; `fail_stale_turns_batch` marks stale `'running'` turns `'failed'`, appends a terminal `error` event, and publishes that `error` event to AppSync Events.
      - `AuthContext.to_snapshot()` / `from_snapshot()` preserves `group_ids`, `group_slugs`, `token_scope`, and `can_manage_secrets=False`, and fails closed when privilege fields are omitted.
-  2. **Async Turn Lifecycle (`test_chat.py`):**
-     - `POST /v1/chat/threads/{thread_id}/turns` returns `202 Accepted` with `turn` (`status="queued"`), `user_message`, and `realtime` metadata.
-     - Worker execution (`execute_queued_chat_turn` and `claim_ready_chat_turns_batch`) transitions turn `queued -> running -> succeeded`, populates `chat_turn_events` with strictly monotonic `seq` (`1..N`) and canonical `ChatStreamEvent` keys (`tool_call_id`, `arguments`, `ok`, `summary`), and persists the final assistant `chat_messages` row and `chat_turn` + `compute` `usage_events`.
-     - `GET /v1/chat/threads/{thread_id}/turns/{turn_id}/events?after_seq=K` returns only events with `seq > K`.
-     - `GET /v1/chat/threads/{thread_id}/turns/{turn_id}/stream?after_seq=0` streams local SSE events until terminal state.
-     - `GET /v1/chat/threads/{thread_id}` includes `active_turn` + `realtime` while a turn is `queued` or `running`, and `active_turn = null` once terminal.
-  3. **Multi-Tool Batch Execution (`test_chat.py`):**
-     - Simulates a turn requesting multiple sequential `mutate_agent` tool calls (e.g., turning off multiple agent nodes) and verifies all tool calls execute, SME checks run, `ui_effects` invalidation is emitted, and the turn succeeds.
-  4. **Mid-Turn Cooperative Cancellation (`test_chat.py`):**
-     - Cancelling a `queued` turn via `POST /v1/chat/threads/{thread_id}/turns/{turn_id}/cancel` immediately transitions it to `cancelled` and emits a terminal `done` (`status="cancelled"`) event.
-     - Cancelling a `running` turn mid-tool-loop stops subsequent tool executions, persists completed tool calls and partial text, and transitions the turn to `cancelled`.
-  5. **Isolation, RBAC & Billing Guards (`test_chat.py`):**
-     - Cross-user and cross-tenant requests to `/turns`, `/turns/{turn_id}`, `/turns/{turn_id}/events`, `/turns/{turn_id}/stream`, and `/turns/{turn_id}/cancel` return `404`.
+  2. **Unified Turn Engine, Tool-Preamble Discipline & Atomic Finalization (`test_chat_async_turns.py`):**
+     - `POST /v1/chat/threads/{thread_id}/turns` returns `202 Accepted` with `turn` (`status="queued"`), `user_message`, and `realtime` metadata (`mode="poll"` locally, `mode="appsync_events"` when AppSync domains are set).
+     - Text emitted during an LLM iteration that requests tool calls is emitted as `thinking_delta` (never leaked into `text_delta`), while final-answer iterations emit `text_delta`.
+     - `finalize_chat_turn_atomic` commits `chat_messages`, `chat_threads`, final `chat_turn_events`, and `complete_chat_turn` (`status='succeeded'`) in one transaction **before** `db.after_commit` publishes `done` to AppSync (so an immediate follow-up `POST /turns` never gets a stale `409 Conflict`), while `usage_meter.record` and `usage_meter.record_compute` run in a separate post-commit transaction.
+     - Mid-turn reload (`GET /v1/chat/threads/{thread_id}/turns/{turn_id}/events?after_seq=0`) replays all `thinking_delta`, `tool_call_start`, `tool_call_result`, `ui_card`, and `text_delta` events without loss.
+  3. **Mid-Turn Cooperative Cancellation (`test_chat_async_turns.py`):**
+     - Cancelling a `queued` turn via `POST /v1/chat/threads/{thread_id}/turns/{turn_id}/cancel` immediately transitions it to `cancelled`, appends a terminal `done` (`status="cancelled"`) event to `chat_turn_events`, and publishes `done` to AppSync Events.
+     - Cancelling a `running` turn mid-tool-loop stops subsequent tool executions, atomically persists completed tool calls and partial text, and transitions the turn to `cancelled`.
+  4. **Isolation, RBAC & Billing Guards (`test_chat_async_turns.py` & `test_chat.py`):**
+     - Cross-user and cross-tenant requests to `/turns`, `/turns/{turn_id}`, `/turns/{turn_id}/events`, and `/turns/{turn_id}/cancel` return `404`.
      - `read_only` PAT returns `403` on `POST /turns` and `POST .../cancel`.
-     - Concurrent `POST /turns` while a turn is active returns `409 Conflict`.
      - Exhausted allowance returns `402 Payment Required` on `POST /v1/chat/threads/{thread_id}/turns` without creating orphan `chat_messages` or `chat_turns` rows.
-  6. **AWS Runtime, `PyJWT` AppSync Events Authorizer & Bedrock Streaming (`test_devops_aws_runtime.py`):**
-     - `build_queue_envelope` / `parse_queue_envelope` / `handle_sqs_message` / `dispatch_due_work` for `kind="chat_turn"` while preserving `"tenant_purge"`; verifies `dispatch_due_work` re-enqueues stale `'queued'` turns without flipping them to `'running'`.
-     - `mint_channel_token` / `verify_channel_token` (`PyJWT` HS256, fail-closed in `APP_ENV=prod` without `CHAT_EVENTS_SIGNING_SECRET`) and `appsync_authorizer_handler` using lowercase `requestContext.operation` (`EVENT_CONNECT`, `EVENT_SUBSCRIBE` matching vs. mismatched channel, `EVENT_PUBLISH` rejected, expired/tampered token, `handlerContext` response shape).
-     - `publish_turn_events` SigV4 signing, 5-event batch chunking, and >200 KB payload guard against `APPSYNC_EVENTS_HTTP_DOMAIN`.
-     - `BedrockConverseProvider.invoke_stream` reassembly of `converse_stream` `reasoningContent` (`text`, `signature`, `redactedContent`), `text`, `toolUse` JSON deltas, and `usage`, verified through `_extract_provider_reasoning_blocks()`.
+  5. **AWS Runtime, `PyJWT` AppSync Events Authorizer & `LiteLLM` Streaming (`test_chat_events_and_streaming.py` & `test_llm_runtime.py`):**
+     - `build_queue_envelope` / `parse_queue_envelope` / `handle_sqs_message` / `dispatch_due_work` for `kind="chat_turn"` while preserving `"tenant_purge"`.
+     - `mint_channel_token` / `verify_channel_token` (`PyJWT` HS256, fail-closed in `APP_ENV=prod` without `CHAT_EVENTS_SIGNING_SECRET`) and `appsync_authorizer_handler` calling `assert_prod_runtime_config()` and failing closed on missing/empty/unknown `requestContext.operation` as well as `"EVENT_PUBLISH"`.
+     - `publish_turn_events` reusing a module-level `httpx.Client` and `botocore.session.Session`, SigV4 signing, 5-event batch chunking, and `_prepare_event_json` <240 KB payload guard preserving a valid `ChatMessage` schema when compacting oversized `done.message`.
+     - `aiorg/llm/` (`LiteLLM`-backed `BedrockConverseProvider`, `AnthropicProvider`, `GeminiProvider`, `DirectApiRouterProvider`, `LocalDeterministicProvider`) streaming `thinking_delta`, `text_delta`, and `response` with full Bedrock `reasoningContent` (`text`, `signature`, `redactedContent`) preservation.
 
 ## 2. CDK Infrastructure Synthesis & IAM Policy Tests (`pytest`)
-- **Command:** `pytest -q services/api/code/tests/test_cdk_stack_and_ci.py` (with `devops/prod/cdk/.venv` installed)
+- **Command:** `pytest -q services/api/code/tests/test_cdk_stack_and_ci.py`
 - **Coverage:**
-  - Verifies 6 Lambdas / 6 `:live` aliases / 6 retained `BootstrapVersion`s (including `aiorg-chat-events-auth-lambda`).
-  - Verifies L2-synthesized `AWS::AppSync::Api` (`aiorg-prod-chat-events`), `AWS::AppSync::ChannelNamespace` (`chat`), `appsync.amazonaws.com` `AWS::Lambda::Permission` on `ChatEventsAuthLambda:live`, `APPSYNC_EVENTS_HTTP_DOMAIN` / `APPSYNC_EVENTS_REALTIME_DOMAIN` env vars on `ApiLambda` and `WorkerLambda`, `sqs:SendMessage` on `api_role`, and `appsync:EventPublish` on `worker_role` (and NOT on `api_role`).
-  - Verifies `provisioner-policy.json`, `permissions-boundary.json`, and `deployer-policy.json` (`aiorg-chat-events-auth-lambda*`, read-only `appsync:ListApis`/`GetApi`, and denied AppSync mutations).
+  - Verifies 6 Lambdas / 6 `:live` aliases / 6 retained `BootstrapVersion`s (including `aiorg-chat-events-auth-lambda`), L2 `AWS::AppSync::Api` (`aiorg-prod-chat-events`), `AWS::AppSync::ChannelNamespace` (`chat`), IAM policies, and `LocalApiLambdaBundling` with `litellm` pruning keeping the unzipped Lambda bundle well under 250 MB.
 
 ## 3. Frontend Unit Tests, Lint & Build (`vitest` + `oxlint`/`check-tokens` + `tsc` + `vite build`)
 - **Command:** `npm --prefix services/ui/code test && npm --prefix services/ui/code run lint && npm --prefix services/ui/code run build`
 - **Coverage:**
-  - `chat-api.test.ts`: mocks `aws-amplify/data` `events.connect` to verify Lambda `authMode`/`authToken` wiring, `seq` deduplication between live AppSync Events and `after_seq` catch-up responses, prod fallback to `/events?after_seq=N` polling (never `/stream`), and local `mode === 'sse'` streaming.
+  - `chat-api.test.ts`: mocks `aws-amplify/data` `events.connect` to verify `sub.ready` timeout/abort handling, Lambda `authMode`/`authToken` wiring, `seq` deduplication between live AppSync Events and `after_seq` catch-up responses, `mode: "poll"` and WebSocket error fallback to `/events?after_seq=N` polling, and terminal error surfacing after consecutive poll failures.
 
 ## 4. End-to-End Browser Verification (`Playwright`)
 - **Command:** `npx --prefix services/ui/code playwright test e2e/mcp-and-chat.spec.ts`
 - **Coverage:**
-  - Full docked chat sidebar flow (`⌘J`, non-overlapping `NodeDrawer`, live thinking/tool disclosure, SME `worried` draft review + `Commit Anyway (Force)`, `@`-thread references, context saturation banner, async worker turn execution, and Stop button) against the live local Docker stack.
+  - Full docked chat sidebar flow (`⌘J`, non-overlapping `NodeDrawer`, live thinking/tool disclosure, SME `worried` draft review + `Commit Anyway (Force)`, `@`-thread references, context saturation banner, async worker turn execution over `mode: "poll"`, mid-turn reload replay from `after_seq=0`, and real mid-turn cooperative Stop cancellation) against the live local Docker stack.

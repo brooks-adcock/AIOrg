@@ -4,3 +4,4 @@ psycopg[binary]==3.2.9
 boto3==1.40.45
 zstandard==0.25.0
 PyJWT[crypto]==2.15.1
+litellm==1.91.5

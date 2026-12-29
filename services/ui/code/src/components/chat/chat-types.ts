@@ -127,20 +127,16 @@ export interface ChatTurnRecord {
   model?: string
   status: ChatTurnStatus
   cancel_requested?: boolean
-  thinking_steps?: Array<{ text?: string }>
-  tool_calls?: ToolCallRecord[]
-  ui_cards?: UiCard[]
-  ui_effects?: ChatUiEffects
-  streamed_text?: string
-  usage?: UsageSnapshot
   error_detail?: string | null
   last_seq?: number
+  started_at?: string
+  completed_at?: string
   created_at?: string
   updated_at?: string
 }
 
 export interface ChatRealtimeSubscription {
-  mode: 'appsync_events' | 'sse'
+  mode: 'appsync_events' | 'poll'
   channel: string
   http_domain?: string
   realtime_domain?: string

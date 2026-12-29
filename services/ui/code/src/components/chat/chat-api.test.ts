@@ -43,21 +43,6 @@ function jsonResponse(data: unknown, status = 200): Response {
   })
 }
 
-function sseReadableStream(frames: string[]): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder()
-  let index = 0
-  return new ReadableStream({
-    pull(controller) {
-      if (index < frames.length) {
-        controller.enqueue(encoder.encode(frames[index]!))
-        index += 1
-      } else {
-        controller.close()
-      }
-    },
-  })
-}
-
 describe('subscribeChatTurnEvents', () => {
   const fetchMock = vi.fn()
   const fetchUrls: string[] = []
@@ -83,7 +68,7 @@ describe('subscribeChatTurnEvents', () => {
     mockConnect.mockImplementation(async () => ({
       subscribe: (handlers: typeof subscribeHandlers) => {
         subscribeHandlers = handlers
-        return { unsubscribe: mockUnsubscribe }
+        return { unsubscribe: mockUnsubscribe, ready: Promise.resolve() }
       },
       close: mockClose,
     }))
@@ -107,7 +92,20 @@ describe('subscribeChatTurnEvents', () => {
     vi.restoreAllMocks()
   })
 
-  it('wires AppSync Lambda auth, dedupes seq across catch-up and live events, never uses /stream', async () => {
+  it('wires AppSync Lambda auth, awaits ready, dedupes seq, ignores foreign turn_id, closes on done', async () => {
+    let readyResolve: () => void = () => {}
+    const ready = new Promise<void>((r) => {
+      readyResolve = r
+    })
+
+    mockConnect.mockImplementation(async () => ({
+      subscribe: (handlers: typeof subscribeHandlers) => {
+        subscribeHandlers = handlers
+        return { unsubscribe: mockUnsubscribe, ready }
+      },
+      close: mockClose,
+    }))
+
     fetchMock.mockImplementation((input: RequestInfo | URL) => {
       const urlStr =
         typeof input === 'string'
@@ -127,9 +125,6 @@ describe('subscribeChatTurnEvents', () => {
           }),
         )
       }
-      if (urlStr.includes('/stream')) {
-        return Promise.resolve(new Response('forbidden', { status: 500 }))
-      }
       return Promise.resolve(new Response('not found', { status: 404 }))
     })
 
@@ -143,6 +138,12 @@ describe('subscribeChatTurnEvents', () => {
     })
 
     await vi.waitFor(() => expect(mockConnect).toHaveBeenCalled())
+    expect(fetchUrls.some((u) => u.includes('/events?after_seq=0'))).toBe(false)
+
+    readyResolve()
+    await vi.waitFor(() =>
+      expect(fetchUrls.some((u) => u.includes('/events?after_seq=0'))).toBe(true),
+    )
 
     expect(mockConfigure).toHaveBeenCalledWith({
       API: {
@@ -174,12 +175,14 @@ describe('subscribeChatTurnEvents', () => {
     await subPromise
 
     expect(received.map((e) => e.seq)).toEqual([1, 2, 3])
+    expect(
+      received.some((e) => e.type === 'text_delta' && e.text === 'foreign'),
+    ).toBe(false)
     expect(mockUnsubscribe).toHaveBeenCalled()
     expect(mockClose).toHaveBeenCalled()
-    expect(fetchUrls.some((u) => u.includes('/stream'))).toBe(false)
   })
 
-  it('falls back to /events polling on WebSocket connect failure without /stream', async () => {
+  it('falls back to /events polling on WebSocket connect failure', async () => {
     mockConnect.mockRejectedValue(new Error('websocket unavailable'))
 
     let eventsCall = 0
@@ -232,10 +235,11 @@ describe('subscribeChatTurnEvents', () => {
 
     expect(received.map((e) => e.seq)).toEqual([1, 2])
     expect(eventsCall).toBeGreaterThanOrEqual(2)
-    expect(fetchUrls.some((u) => u.includes('/stream'))).toBe(false)
+    expect(mockConnect).toHaveBeenCalled()
   })
 
-  it('streams local sse mode without AppSync connect', async () => {
+  it('falls back to /events polling when subscription.error fires', async () => {
+    let catchUpDone = false
     fetchMock.mockImplementation((input: RequestInfo | URL) => {
       const urlStr =
         typeof input === 'string'
@@ -245,7 +249,11 @@ describe('subscribeChatTurnEvents', () => {
             : input.toString()
       fetchUrls.push(urlStr)
 
-      if (urlStr.includes('/events?after_seq=0')) {
+      if (!urlStr.includes('/events?')) {
+        return Promise.resolve(new Response('not found', { status: 404 }))
+      }
+      if (urlStr.includes('after_seq=0') && !catchUpDone) {
+        catchUpDone = true
         return Promise.resolve(
           jsonResponse({
             turn: { id: turnId, thread_id: threadId, status: 'running', last_seq: 0 },
@@ -253,26 +261,128 @@ describe('subscribeChatTurnEvents', () => {
           }),
         )
       }
-      if (urlStr.includes('/stream?after_seq=0')) {
-        const body = sseReadableStream([
-          `data: ${JSON.stringify({ type: 'text_delta', text: 'hi', seq: 1, turn_id: turnId })}\n\n`,
-          `data: ${JSON.stringify({ type: 'done', status: 'succeeded', seq: 2, turn_id: turnId })}\n\n`,
-        ])
-        return Promise.resolve(new Response(body, { status: 200 }))
+      if (urlStr.includes('after_seq=0')) {
+        return Promise.resolve(
+          jsonResponse({
+            turn: { id: turnId, thread_id: threadId, status: 'running', last_seq: 1 },
+            events: [{ type: 'text_delta', text: 'from-poll', seq: 1, turn_id: turnId }],
+          }),
+        )
       }
-      return Promise.resolve(new Response('not found', { status: 404 }))
+      return Promise.resolve(
+        jsonResponse({
+          turn: { id: turnId, thread_id: threadId, status: 'succeeded', last_seq: 2 },
+          events: [{ type: 'done', status: 'succeeded', seq: 2, turn_id: turnId }],
+        }),
+      )
+    })
+
+    const received: ChatStreamEvent[] = []
+    const subPromise = subscribeChatTurnEvents({
+      threadId,
+      turnId,
+      realtime: realtimeAppSync,
+      onEvent: (evt) => received.push(evt),
+      pollIntervalMs: 10,
+    })
+
+    await vi.waitFor(() => expect(mockConnect).toHaveBeenCalled())
+    subscribeHandlers.error?.(new Error('socket dropped'))
+    await subPromise
+
+    expect(received.map((e) => e.seq)).toEqual([1, 2])
+  })
+
+  it('poll mode delivers events in seq order without events.connect', async () => {
+    let eventsCall = 0
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const urlStr =
+        typeof input === 'string'
+          ? input
+          : input instanceof Request
+            ? input.url
+            : input.toString()
+      fetchUrls.push(urlStr)
+
+      if (!urlStr.includes('/events?')) {
+        return Promise.resolve(new Response('not found', { status: 404 }))
+      }
+      eventsCall += 1
+      if (urlStr.includes('after_seq=0')) {
+        return Promise.resolve(
+          jsonResponse({
+            turn: { id: turnId, thread_id: threadId, status: 'running', last_seq: 1 },
+            events: [{ type: 'text_delta', text: 'a', seq: 1, turn_id: turnId }],
+          }),
+        )
+      }
+      if (urlStr.includes('after_seq=1')) {
+        return Promise.resolve(
+          jsonResponse({
+            turn: { id: turnId, thread_id: threadId, status: 'succeeded', last_seq: 2 },
+            events: [{ type: 'done', status: 'succeeded', seq: 2, turn_id: turnId }],
+          }),
+        )
+      }
+      return Promise.resolve(
+        jsonResponse({
+          turn: { id: turnId, thread_id: threadId, status: 'succeeded', last_seq: 2 },
+          events: [],
+        }),
+      )
     })
 
     const received: ChatStreamEvent[] = []
     await subscribeChatTurnEvents({
       threadId,
       turnId,
-      realtime: { mode: 'sse', channel: '/local' },
+      realtime: { mode: 'poll', channel: '/local' },
       onEvent: (evt) => received.push(evt),
+      pollIntervalMs: 10,
     })
 
     expect(received.map((e) => e.seq)).toEqual([1, 2])
+    expect(eventsCall).toBeGreaterThanOrEqual(2)
     expect(mockConnect).not.toHaveBeenCalled()
+  })
+
+  it('poll mode emits synthetic error after 5 fetch failures or on 404', async () => {
+    fetchMock.mockImplementation(() => {
+      return Promise.resolve(new Response('missing', { status: 404 }))
+    })
+
+    const received: ChatStreamEvent[] = []
+    await subscribeChatTurnEvents({
+      threadId,
+      turnId,
+      realtime: { mode: 'poll', channel: '/local' },
+      onEvent: (evt) => received.push(evt),
+      pollIntervalMs: 1,
+    })
+
+    expect(received).toHaveLength(1)
+    expect(received[0]?.type).toBe('error')
+    expect(mockConnect).not.toHaveBeenCalled()
+
+    fetchMock.mockReset()
+    let failCount = 0
+    fetchMock.mockImplementation(() => {
+      failCount += 1
+      return Promise.reject(new Error('network down'))
+    })
+
+    const received2: ChatStreamEvent[] = []
+    await subscribeChatTurnEvents({
+      threadId,
+      turnId,
+      realtime: { mode: 'poll', channel: '/local' },
+      onEvent: (evt) => received2.push(evt),
+      pollIntervalMs: 1,
+    })
+
+    expect(failCount).toBe(5)
+    expect(received2).toHaveLength(1)
+    expect(received2[0]?.type).toBe('error')
   })
 })
 
@@ -308,7 +418,7 @@ describe('startChatTurn and cancelChatTurn', () => {
         jsonResponse({
           turn: turnRecord,
           user_message: { id: 'um1', role: 'user', content: 'hello' },
-          realtime: { mode: 'sse', channel: '/local' },
+          realtime: { mode: 'poll', channel: '/local' },
         }),
       )
       .mockResolvedValueOnce(
@@ -329,7 +439,8 @@ describe('startChatTurn and cancelChatTurn', () => {
     expect(JSON.parse(String(startInit.body))).toEqual(startBody)
     expect(started.turn).toEqual(turnRecord)
     expect(started.user_message.content).toBe('hello')
-    expect(started.realtime.mode).toBe('sse')
+    expect(started.realtime.mode).toBe('poll')
+    expect(started.realtime.channel).toBe('/local')
 
     const [cancelUrl, cancelInit] = fetchMock.mock.calls[1] as [string, RequestInit]
     expect(cancelUrl).toBe(

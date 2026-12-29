@@ -63,6 +63,7 @@ def _get_mangum():
 
 def appsync_authorizer_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     _load_secrets_safe()
+    assert_prod_runtime_config()
     token = str(event.get("authorizationToken") or "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
@@ -79,7 +80,7 @@ def appsync_authorizer_handler(event: dict[str, Any], context: Any) -> dict[str,
             if not channel:
                 return {"isAuthorized": False}
             claims = events_bus.verify_channel_token(token, expected_channel=channel)
-        elif operation == "EVENT_CONNECT" or not operation:
+        elif operation == "EVENT_CONNECT":
             claims = events_bus.verify_channel_token(token, expected_channel=None)
         else:
             return {"isAuthorized": False}
@@ -95,6 +96,7 @@ def appsync_authorizer_handler(event: dict[str, Any], context: Any) -> dict[str,
             },
         }
     except Exception:
+        logger.warning("appsync_authorizer_handler failed", exc_info=True)
         return {"isAuthorized": False}
 
 

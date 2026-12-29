@@ -660,15 +660,12 @@ test.describe('Docked chat sidebar & NodeDrawer coexistence', () => {
   test('async POST /turns renders worker reply; Stop posts /cancel and returns idle', async ({
     page,
   }) => {
-    let holdTurnDelivery = true
+    let holdEventsPoll = true
 
-    await page.route('**/v1/chat/threads/*/turns/*/**', async (route) => {
-      const url = route.request().url()
-      const isEvents = url.includes('/events')
-      const isStream = url.includes('/stream')
-      if ((isEvents || isStream) && holdTurnDelivery) {
+    await page.route('**/v1/chat/threads/*/turns/*/events*', async (route) => {
+      if (holdEventsPoll) {
         await expect
-          .poll(() => holdTurnDelivery, { timeout: 120_000 })
+          .poll(() => holdEventsPoll, { timeout: 120_000 })
           .toBe(false)
       }
       await route.continue()
@@ -702,12 +699,18 @@ test.describe('Docked chat sidebar & NodeDrawer coexistence', () => {
     await stopBtn.click()
     await cancelPosted
 
-    holdTurnDelivery = false
+    holdEventsPoll = false
+
+    await expect(stopBtn).toBeHidden({ timeout: 30_000 })
+    await expect(page.getByTestId('chat-send-btn')).toBeVisible()
+    await expect(page.getByTestId('chat-error')).toHaveCount(0)
     await waitForChatIdle(page)
 
-    await expect(page.getByTestId('chat-error')).toHaveCount(0)
+    await sendChatMessage(page, 'Show me the org graph')
+    await waitForChatIdle(page)
     await expect(sidebar.getByText(/get_org_graph|Graph|org/i).first()).toBeVisible({
       timeout: 60_000,
     })
+    await expect(page.getByTestId('chat-error')).toHaveCount(0)
   })
 })

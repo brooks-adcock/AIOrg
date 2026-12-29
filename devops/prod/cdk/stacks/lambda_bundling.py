@@ -140,6 +140,7 @@ class LocalApiLambdaBundling:
                         ],
                         check=True,
                     )
+            shutil.rmtree(out_path / "litellm" / "proxy", ignore_errors=True)
             copy_api_lambda_sources(self._repo_root, out_path)
             return True
         except Exception as exc:
@@ -166,6 +167,7 @@ def bundled_api_lambda_code(repo_root: Path) -> lambda_.Code:
                 "-c",
                 "grep -Ev '^pytest|^#|^\\s*$' services/api/requirements.txt "
                 "| pip install -r /dev/stdin -t /asset-output && "
+                "rm -rf /asset-output/litellm/proxy && "
                 "cp -au services/api/code/. /asset-output/ && "
                 "mkdir -p /asset-output/migrations && "
                 "cp -au services/db/migrations/. /asset-output/migrations/ && "
