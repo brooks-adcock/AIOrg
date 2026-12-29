@@ -231,6 +231,64 @@ Formatting & evidence rules:
 """
 
 
+def materialize_demo_subgraph(
+    conn,
+    *,
+    tenant_id: UUID,
+    tenant_slug: str,
+    initial_admin_user_id: str | None = None,
+    populate_sample_data: bool = True,
+    seed_sample_transcripts: bool = True,
+) -> dict[str, Any]:
+    """Seed the full sample-populated demo subgraph for any tenant."""
+    _ensure_node_templates(conn)
+    connector_connections = _ensure_connector_connections(conn, tenant_id)
+
+    enablement_id = _ensure_enablement(conn, tenant_id)
+    collection_id = _ensure_collection(conn, tenant_id)
+    connection_id = connector_connections["tavus-platform"]
+    agent_id, version_id = _ensure_sdr_agent(
+        conn,
+        tenant_id=tenant_id,
+        enablement_id=enablement_id,
+        collection_id=collection_id,
+        connection_id=connection_id,
+    )
+    embed_public_key = f"pk_{tenant_slug}_inbound_sdr"
+    surface_id = _ensure_surface(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        public_key=embed_public_key,
+    )
+    contexts, agents, admins_group_id = _ensure_canvas_stubs(
+        conn,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        enablement_id=enablement_id,
+        collection_id=collection_id,
+        agent_id=agent_id,
+        connector_connections=connector_connections,
+        populate_sample_data=populate_sample_data,
+        seed_sample_transcripts=seed_sample_transcripts,
+        initial_admin_user_id=initial_admin_user_id,
+    )
+    return {
+        "tenant_id": str(tenant_id),
+        "tenant_slug": tenant_slug,
+        "blueprint_slug": "b2b_saas_demo",
+        "contexts_count": len(contexts),
+        "agents_count": len(agents),
+        "admins_group_id": str(admins_group_id) if admins_group_id else None,
+        "enablement_context_id": str(enablement_id),
+        "prospect_calls_context_id": str(collection_id),
+        "agent_id": str(agent_id),
+        "agent_version_id": str(version_id),
+        "surface_id": str(surface_id),
+        "embed_public_key": embed_public_key,
+    }
+
+
 def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
     """Create or refresh the dogfood tenant subgraph. Safe to re-run.
 
@@ -266,29 +324,12 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
             _wipe_dogfood_reset_state(conn, tenant_id=tenant_id)
 
         populate_sample_data = (not tenant_existed) or reset or force
-
-        _ensure_node_templates(conn)
-        connector_connections = _ensure_connector_connections(conn, tenant_id)
-
-        enablement_id = _ensure_enablement(conn, tenant_id)
-        collection_id = _ensure_collection(conn, tenant_id)
-        connection_id = connector_connections["tavus-platform"]
-        agent_id, version_id = _ensure_sdr_agent(
+        summary = materialize_demo_subgraph(
             conn,
             tenant_id=tenant_id,
-            enablement_id=enablement_id,
-            collection_id=collection_id,
-            connection_id=connection_id,
-        )
-        surface_id = _ensure_surface(conn, tenant_id=tenant_id, agent_id=agent_id)
-        _ensure_canvas_stubs(
-            conn,
-            tenant_id=tenant_id,
-            enablement_id=enablement_id,
-            collection_id=collection_id,
-            agent_id=agent_id,
-            connector_connections=connector_connections,
+            tenant_slug=TENANT_SLUG,
             populate_sample_data=populate_sample_data,
+            seed_sample_transcripts=False,
         )
 
         if populate_sample_data:
@@ -301,16 +342,7 @@ def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
         else:
             _ensure_dogfood_seed_grant_if_missing(conn, tenant_id=tenant_id)
 
-    return {
-        "tenant_id": str(tenant_id),
-        "tenant_slug": TENANT_SLUG,
-        "enablement_context_id": str(enablement_id),
-        "prospect_calls_context_id": str(collection_id),
-        "agent_id": str(agent_id),
-        "agent_version_id": str(version_id),
-        "surface_id": str(surface_id),
-        "embed_public_key": EMBED_PUBLIC_KEY,
-    }
+    return summary
 
 
 def _ensure_enablement(conn, tenant_id: UUID) -> UUID:
@@ -537,12 +569,15 @@ def _ensure_canvas_stubs(
     conn,
     *,
     tenant_id: UUID,
+    tenant_slug: str = TENANT_SLUG,
     enablement_id: UUID,
     collection_id: UUID,
     agent_id: UUID,
     connector_connections: dict[str, UUID],
     populate_sample_data: bool = True,
-) -> None:
+    seed_sample_transcripts: bool = False,
+    initial_admin_user_id: str | None = None,
+) -> tuple[dict[str, UUID], dict[str, UUID], UUID]:
     """Seed the provisional canvas graph. Existing arranged positions are kept."""
     with conn.cursor() as cur:
         cur.execute(
@@ -1143,8 +1178,17 @@ def _ensure_canvas_stubs(
             populate_sample_data=populate_sample_data,
         )
 
-    _ensure_in_app_support_surface(conn, tenant_id=tenant_id, agent_id=agents["support"])
-    _ensure_rbac_seed(conn, tenant_id)
+    _ensure_in_app_support_surface(
+        conn,
+        tenant_id=tenant_id,
+        agent_id=agents["support"],
+        public_key=f"pk_{tenant_slug}_in_app_support",
+    )
+    admins_group_id = _ensure_rbac_seed(
+        conn,
+        tenant_id,
+        initial_admin_user_id=initial_admin_user_id,
+    )
     _ensure_flags_seed(conn, tenant_id=tenant_id, agents=agents, contexts=contexts)
 
     for ear_key in ("cx-ear", "product-ear", "account-ear"):
@@ -1353,7 +1397,12 @@ def _ensure_canvas_stubs(
     _remove_feature_analysis(conn, tenant_id)
     _remove_legacy_crm_nodes(conn, tenant_id)
     if populate_sample_data:
-        _ensure_dogfood_crm_data(conn, tenant_id=tenant_id, contexts=contexts)
+        _ensure_dogfood_crm_data(
+            conn,
+            tenant_id=tenant_id,
+            contexts=contexts,
+            seed_sample_transcripts=seed_sample_transcripts,
+        )
     _assign_context_departments(conn, tenant_id)
     for spec in agent_specs:
         output_agent_keys = spec.get("output_agent_keys") or []
@@ -1464,6 +1513,7 @@ def _ensure_canvas_stubs(
                 )
 
     recompute_agent_dependencies(conn, tenant_id=tenant_id)
+    return contexts, agents, admins_group_id
 
 
 _SEEDED_CRM_ACCOUNT_NAMES = ("Pindrop", "ServiceTrade", "Northstar Logistics")
@@ -2350,7 +2400,11 @@ def _opportunity_operational_is_default(conn, *, tenant_id: UUID, context_id: UU
 
 
 def _ensure_dogfood_crm_data(
-    conn, *, tenant_id: UUID, contexts: dict[str, UUID]
+    conn,
+    *,
+    tenant_id: UUID,
+    contexts: dict[str, UUID],
+    seed_sample_transcripts: bool = False,
 ) -> None:
     account_specs = (
         {
@@ -2795,6 +2849,64 @@ SAML SSO callback times out when customers use a branded login subdomain. Escala
                 entity_kind="opportunity",
                 link_kind=link_kind,
                 created_by="seed",
+            )
+
+    if seed_sample_transcripts and "conversations" in contexts:
+        transcript_specs = (
+            (
+                "raw/prospect-calls/call-pindrop-q1-renewal",
+                "Pindrop — Q1 Renewal & Multi-BU Expansion Call",
+                {
+                    "account": "Pindrop",
+                    "speaker": "Dana Brooks",
+                    "call_type": "renewal",
+                },
+                """# Pindrop — Q1 Renewal & Multi-BU Expansion Call
+
+**Account:** Pindrop (pindrop.com)
+**Participant:** Dana Brooks (VP of Revenue Operations)
+
+- Dana confirmed the $180k annual renewal is approved pending SCIM group sync resolution (>500 users).
+- Wants to expand AIOrg across 4 business units ($95k expansion opportunity) once SAML subdomain callback and SCIM provisioning are verified.
+""",
+            ),
+            (
+                "raw/prospect-calls/call-servicetrade-discovery",
+                "ServiceTrade — Enterprise Rollout Discovery Call",
+                {
+                    "account": "ServiceTrade",
+                    "speaker": "Marcus Grant",
+                    "call_type": "discovery",
+                },
+                """# ServiceTrade — Enterprise Rollout Discovery Call
+
+**Account:** ServiceTrade (servicetrade.com)
+**Participant:** Marcus Grant (Head of RevOps)
+
+- Evaluating Inbound SDR + bidirectional Salesforce sync for a $145k rollout.
+- Raised question on usage-based vs. per-seat packaging for seasonal field-service volume.
+""",
+            ),
+        )
+        for path, title, props, markdown in transcript_specs:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select id from contexts where tenant_id = %s and path = %s",
+                    (tenant_id, path),
+                )
+                if cur.fetchone():
+                    continue
+            commit.create_collection_child_document(
+                conn,
+                tenant_id=tenant_id,
+                parent_collection_id=contexts["conversations"],
+                path=path,
+                title=title,
+                properties=props,
+                markdown=markdown,
+                actor_type="human",
+                actor_id="seed",
+                change_summary="Seed sample call transcript",
             )
 
 
@@ -3800,7 +3912,9 @@ def _ensure_rbac_group(
         return cur.fetchone()["id"]
 
 
-def _ensure_rbac_seed(conn, tenant_id: UUID) -> None:
+def _ensure_rbac_seed(
+    conn, tenant_id: UUID, *, initial_admin_user_id: str | None = None
+) -> UUID:
     admin_view = dict.fromkeys(SWIMLANE_DEPARTMENTS, "admin")
     security_view = dict.fromkeys(SWIMLANE_DEPARTMENTS, "view")
 
@@ -3813,15 +3927,21 @@ def _ensure_rbac_seed(conn, tenant_id: UUID) -> None:
         is_tenant_admin=True,
         can_manage_secrets=True,
     )
+    admin_users = ["dev-admin"]
+    if initial_admin_user_id and str(initial_admin_user_id).strip():
+        clean_admin = str(initial_admin_user_id).strip()
+        if clean_admin not in admin_users:
+            admin_users.append(clean_admin)
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            insert into rbac_group_members (tenant_id, group_id, user_id)
-            values (%s, %s, %s)
-            on conflict (tenant_id, group_id, user_id) do nothing
-            """,
-            (tenant_id, admins_id, "dev-admin"),
-        )
+        for uid in admin_users:
+            cur.execute(
+                """
+                insert into rbac_group_members (tenant_id, group_id, user_id)
+                values (%s, %s, %s)
+                on conflict (tenant_id, group_id, user_id) do nothing
+                """,
+                (tenant_id, admins_id, uid),
+            )
     _ensure_swimlane_permissions(
         conn, tenant_id=tenant_id, group_id=admins_id, permissions=admin_view
     )
@@ -3861,6 +3981,7 @@ def _ensure_rbac_seed(conn, tenant_id: UUID) -> None:
         _ensure_swimlane_permissions(
             conn, tenant_id=tenant_id, group_id=group_id, permissions=permissions
         )
+    return admins_id
 
 
 def _ensure_flags_seed(
@@ -3928,6 +4049,56 @@ def seed_tenant_starter_graph(
     )
 
 
-if __name__ == "__main__":
+def _cli_main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Seed or refresh an AIOrg workspace.")
+    parser.add_argument("--slug", default=TENANT_SLUG, help="Tenant slug (default: dogfood)")
+    parser.add_argument("--name", default="AIOrg Dogfood", help="Tenant display name")
+    parser.add_argument(
+        "--blueprint",
+        default="b2b_saas_demo",
+        help="Blueprint slug (b2b_saas_default or b2b_saas_demo)",
+    )
+    parser.add_argument("--reset", action="store_true", help="Reset transient runs and children")
+    args = parser.parse_args()
+
     logging.basicConfig(level=logging.INFO)
-    print(seed_dogfood())
+    if args.slug == TENANT_SLUG and args.blueprint == "b2b_saas_demo":
+        print(seed_dogfood(reset=args.reset))
+        return
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("select id from tenants where slug = %s", (args.slug,))
+            row = cur.fetchone()
+            if row:
+                tenant_id = row["id"]
+            else:
+                tenant_id = uuid7()
+                cur.execute(
+                    """
+                    insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
+                    values (%s, %s, %s, %s, %s)
+                    """,
+                    (tenant_id, args.slug, args.name, None, 5),
+                )
+            cur.execute(
+                "select set_config('app.current_tenant_id', %s, true)",
+                (str(tenant_id),),
+            )
+        if args.reset and row:
+            _wipe_dogfood_reset_state(conn, tenant_id=tenant_id)
+        result = seed_tenant_starter_graph(
+            conn,
+            tenant_id=tenant_id,
+            tenant_slug=args.slug,
+            blueprint_slug=args.blueprint,
+            initial_admin_user_id="dev-admin",
+        )
+        _ensure_dogfood_seed_grant_if_missing(conn, tenant_id=tenant_id)
+    print(result)
+
+
+if __name__ == "__main__":
+    _cli_main()

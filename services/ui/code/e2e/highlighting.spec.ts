@@ -74,18 +74,6 @@ const MOCK_GRAPH = {
 } as const
 
 async function installSyntheticGraphMocks(page: Page): Promise<void> {
-  await page.route('**/v1/seed/dogfood', async (route) => {
-    if (route.request().method() !== 'POST') {
-      await route.continue()
-      return
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: '{}',
-    })
-  })
-
   await page.route('**/v1/graph', async (route) => {
     if (route.request().method() !== 'GET') {
       await route.continue()

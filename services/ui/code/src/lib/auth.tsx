@@ -308,7 +308,7 @@ function AuthSession({
       activeTenantSlug:
         authMode === 'dev_bypass'
           ? devState.tenantSlug
-          : auth0TenantSlug ?? me?.tenant_slug ?? 'dogfood',
+          : auth0TenantSlug ?? me?.tenant_slug ?? '',
       activeUserId: authMode === 'dev_bypass' ? devState.userId : me?.user_id ?? '',
       activeEmail: authMode === 'dev_bypass' ? devState.email : me?.email ?? '',
       activeGroupSlug:

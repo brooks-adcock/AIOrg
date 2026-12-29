@@ -328,8 +328,7 @@ def test_seed_dogfood_reset_endpoint_clears_transient_runs_and_children() -> Non
             )
             assert int(cur.fetchone()["n"]) >= 1
 
-    reset_resp = client.post("/v1/seed/dogfood", headers=headers, json={"reset": True})
-    assert reset_resp.status_code == 200, reset_resp.text
+    seed_dogfood(reset=True)
 
     with db.connect(admin=True) as conn:
         with conn.cursor() as cur:
@@ -457,3 +456,104 @@ def test_seed_dogfood_refresh_preserves_disabled_agents_and_cleared_crm() -> Non
 
     # Restore default seeded state for subsequent tests
     seed_dogfood(reset=True)
+
+
+def test_b2b_saas_demo_blueprint_materializes_sample_data() -> None:
+    from uuid import uuid4
+
+    from aiorg.blueprints import list_blueprints, materialize_starter_graph
+    from aiorg.uuid7 import uuid7
+    from tests.test_auth0_db_rpcs_and_rls import _purge_tenant
+
+    blueprints = {bp["slug"]: bp for bp in list_blueprints()}
+    assert "b2b_saas_demo" in blueprints
+    assert blueprints["b2b_saas_demo"]["name"] == "B2B SaaS Demo"
+
+    tenant_id = uuid7()
+    slug = f"demo-bp-{uuid4().hex[:8]}"
+    admin_user_id = f"admin-{uuid4().hex[:6]}"
+    try:
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
+                    values (%s, %s, %s, %s, %s)
+                    """,
+                    (tenant_id, slug, f"Demo {slug}", None, 5),
+                )
+                cur.execute(
+                    "select set_config('app.current_tenant_id', %s, true)",
+                    (str(tenant_id),),
+                )
+            summary = materialize_starter_graph(
+                conn,
+                tenant_id=tenant_id,
+                tenant_slug=slug,
+                blueprint_slug="b2b_saas_demo",
+                initial_admin_user_id=admin_user_id,
+            )
+
+        assert summary["blueprint_slug"] == "b2b_saas_demo"
+        assert summary["tenant_id"] == str(tenant_id)
+        assert summary["tenant_slug"] == slug
+        assert summary["embed_public_key"] == f"pk_{slug}_inbound_sdr"
+        assert summary["admins_group_id"]
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select count(*)::int as n from crm_accounts where tenant_id = %s",
+                    (tenant_id,),
+                )
+                assert cur.fetchone()["n"] == 3
+                cur.execute(
+                    "select count(*)::int as n from crm_opportunities where tenant_id = %s",
+                    (tenant_id,),
+                )
+                assert cur.fetchone()["n"] == 5
+                cur.execute(
+                    "select count(*)::int as n from crm_contacts where tenant_id = %s",
+                    (tenant_id,),
+                )
+                assert cur.fetchone()["n"] == 3
+                cur.execute(
+                    """
+                    select count(*)::int as n
+                    from contexts child
+                    join contexts parent on parent.id = child.parent_context_id
+                    where child.tenant_id = %s and parent.path = 'raw/prospect-calls'
+                    """,
+                    (tenant_id,),
+                )
+                assert cur.fetchone()["n"] >= 2
+                cur.execute(
+                    "select count(*)::int as n from node_flags where tenant_id = %s",
+                    (tenant_id,),
+                )
+                assert cur.fetchone()["n"] == 2
+                cur.execute(
+                    "select public_key from agent_surfaces where tenant_id = %s",
+                    (tenant_id,),
+                )
+                keys = {row["public_key"] for row in cur.fetchall()}
+                assert f"pk_{slug}_inbound_sdr" in keys
+                assert f"pk_{slug}_in_app_support" in keys
+                cur.execute(
+                    """
+                    select 1
+                    from rbac_group_members m
+                    join rbac_groups g on g.id = m.group_id
+                    where m.tenant_id = %s and m.user_id = %s and g.slug = 'admins'
+                    """,
+                    (tenant_id, admin_user_id),
+                )
+                assert cur.fetchone() is not None
+                cur.execute(
+                    "select count(*)::int as n from agent_runs where tenant_id = %s",
+                    (tenant_id,),
+                )
+                assert cur.fetchone()["n"] == 0
+    finally:
+        with db.connect(admin=True) as conn:
+            _purge_tenant(conn, tenant_id)

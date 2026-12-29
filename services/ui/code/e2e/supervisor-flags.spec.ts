@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process'
+import path from 'node:path'
+
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 
 test.setTimeout(180_000)
@@ -62,12 +65,28 @@ function graphEdges(graph: Record<string, unknown>): GraphEdge[] {
   )
 }
 
-async function seedDogfoodReset(request: APIRequestContext): Promise<void> {
-  const response = await request.post(`${API_BASE}/v1/seed/dogfood`, {
-    headers: adminHeaders(),
-    data: { reset: true },
-  })
-  expect(response.ok(), await response.text()).toBeTruthy()
+async function seedDogfoodReset(_request: APIRequestContext): Promise<void> {
+  const pyCode =
+    "import json, sys; sys.path.insert(0, '/app/code'); from aiorg.seed import seed_dogfood; print(json.dumps(seed_dogfood(reset=True)))"
+  let stdout = ''
+  try {
+    stdout = execFileSync('docker', ['exec', '-i', 'aiorg-api-1', 'python', '-c', pyCode], {
+      encoding: 'utf-8',
+    })
+  } catch {
+    const apiCodeDir = path.resolve(process.cwd(), '../../api/code')
+    stdout = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import json, sys; sys.path.insert(0, ${JSON.stringify(apiCodeDir)}); from aiorg.seed import seed_dogfood; print(json.dumps(seed_dogfood(reset=True)))`,
+      ],
+      { encoding: 'utf-8' },
+    )
+  }
+  const lines = stdout.trim().split('\n')
+  const body = JSON.parse(lines[lines.length - 1] ?? '{}') as { tenant_id?: string }
+  expect(body.tenant_id).toBeTruthy()
 }
 
 async function assertAgentSupervisorZeroEdges(

@@ -163,30 +163,7 @@ type GraphApiResponse = {
   edges: GraphApiEdge[]
 }
 
-let seedDogfoodPromise: Promise<void> | null = null
-
-async function ensureDogfoodSeeded(): Promise<void> {
-  if (seedDogfoodPromise) {
-    await seedDogfoodPromise
-    return
-  }
-  seedDogfoodPromise = fetch(`${apiBase}/v1/seed/dogfood`, { method: 'POST' }).then((res) => {
-    if (!res.ok) {
-      throw new Error(`Seed failed: HTTP ${res.status}`)
-    }
-  })
-  try {
-    await seedDogfoodPromise
-  } catch (error) {
-    seedDogfoodPromise = null
-    throw error
-  }
-}
-
-async function loadGraph(tenantSlug: string): Promise<GraphApiResponse> {
-  if (tenantSlug === 'dogfood') {
-    await ensureDogfoodSeeded()
-  }
+async function loadGraph(): Promise<GraphApiResponse> {
   const res = await fetch(`${apiBase}/v1/graph`)
   const data = (await res.json()) as GraphApiResponse & { detail?: string }
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
@@ -407,7 +384,7 @@ function OrgGraphCanvas({ onSelectNode, onNodeCreated, focusNodeRequest }: OrgGr
   const [displayMode, setDisplayMode] = useState<GraphDisplayMode>(() => loadDisplayMode())
   const graphQuery = useQuery({
     queryKey: ['graph', activeTenantSlug],
-    queryFn: () => loadGraph(activeTenantSlug),
+    queryFn: () => loadGraph(),
     refetchInterval: displayMode === 'status' ? 2000 : false,
   })
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphFlowNode>([])

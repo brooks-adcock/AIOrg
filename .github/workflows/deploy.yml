@@ -67,7 +67,7 @@ jobs:
             PGPASSWORD=postgres psql -h localhost -U postgres -d aiorg -v ON_ERROR_STOP=1 -f "$f"
           done
           pip install -r services/api/requirements.txt
-          DATABASE_URL=postgresql://postgres:postgres@localhost:5432/aiorg \
+          DATABASE_URL=postgresql://app_user:app_user@localhost:5432/aiorg \
           ADMIN_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/aiorg \
           LLM_BACKEND=local_deterministic AUTH_MODE=dev_bypass APP_ENV=local ALLOW_UNSIGNED_WEBHOOKS=1 \
             pytest services/api/code
@@ -77,7 +77,8 @@ jobs:
           python3 -m venv devops/prod/cdk/.venv
           devops/prod/cdk/.venv/bin/pip install -r devops/prod/cdk/requirements.txt
           devops/prod/cdk/.venv/bin/python devops/prod/cdk/app.py
-          cd devops/prod/cdk && cdk synth
+          export PATH="$PWD/devops/prod/cdk/.venv/bin:$PATH"
+          cd devops/prod/cdk && cdk synth --no-lookups
 
   deploy:
     needs: gates

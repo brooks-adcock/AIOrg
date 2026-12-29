@@ -56,4 +56,13 @@ echo "✅ Services started in background"
 echo "📄 Logs: $LOG_FILE"
 echo "   ./dev_tail.sh"
 
+(
+    for _ in {1..30}; do
+        if docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" exec -T -w /app/code api python -m aiorg.seed >> "$LOG_FILE" 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+) &
+
 docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" logs -f >> "$LOG_FILE" 2>&1 &

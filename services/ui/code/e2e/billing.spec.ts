@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import path from 'node:path'
 
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 
@@ -24,10 +26,6 @@ const E2E_RESTORE_REASON = 'E2E Playwright restore tenant to active'
 
 const PACK_IDS = ['starter_100', 'growth_500', 'scale_2000', 'enterprise_10000'] as const
 
-function adminHeaders(): Record<string, string> {
-  return { 'X-Tenant-Slug': 'dogfood', 'X-Dev-User-Id': 'dev-admin' }
-}
-
 function uniqueStripeEventId(prefix: string): string {
   return `${prefix}_${Date.now()}_${randomBytes(4).toString('hex')}`
 }
@@ -38,14 +36,28 @@ function parseDisplayedInteger(text: string): number {
 }
 
 async function seedDogfoodReset(
-  request: APIRequestContext,
+  _request: APIRequestContext,
 ): Promise<{ tenant_id: string }> {
-  const response = await request.post(`${API_BASE}/v1/seed/dogfood`, {
-    headers: adminHeaders(),
-    data: { reset: true },
-  })
-  expect(response.ok(), await response.text()).toBeTruthy()
-  const body = (await response.json()) as { tenant_id: string }
+  const pyCode =
+    "import json, sys; sys.path.insert(0, '/app/code'); from aiorg.seed import seed_dogfood; print(json.dumps(seed_dogfood(reset=True)))"
+  let stdout = ''
+  try {
+    stdout = execFileSync('docker', ['exec', '-i', 'aiorg-api-1', 'python', '-c', pyCode], {
+      encoding: 'utf-8',
+    })
+  } catch {
+    const apiCodeDir = path.resolve(process.cwd(), '../../api/code')
+    stdout = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import json, sys; sys.path.insert(0, ${JSON.stringify(apiCodeDir)}); from aiorg.seed import seed_dogfood; print(json.dumps(seed_dogfood(reset=True)))`,
+      ],
+      { encoding: 'utf-8' },
+    )
+  }
+  const lines = stdout.trim().split('\n')
+  const body = JSON.parse(lines[lines.length - 1] ?? '{}') as { tenant_id: string }
   expect(body.tenant_id).toBeTruthy()
   return body
 }
