@@ -163,7 +163,7 @@ def credit_tokens_idempotent(
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "select * from apply_tenant_token_delta(%s, %s)",
+                    "select * from apply_tenant_token_delta(%s::uuid, %s::numeric)",
                     (tenant_id, tokens_granted),
                 )
                 delta_row = cur.fetchone()
@@ -345,7 +345,7 @@ def _save_payment_method_metadata(
     card = pm.get("card") if isinstance(pm.get("card"), dict) else {}
     with conn.cursor() as cur:
         cur.execute(
-            "select update_tenant_stripe_metadata(%s, %s, %s, %s, %s, %s, %s)",
+            "select update_tenant_stripe_metadata(%s::uuid, %s::text, %s::text, %s::text, %s::text, %s::int, %s::int)",
             (
                 tenant_id,
                 None,

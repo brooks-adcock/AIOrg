@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from starlette.middleware.cors import CORSMiddleware
 
 from aiorg import db
 from aiorg.rds_data_api import (
@@ -22,11 +23,32 @@ from aiorg.rds_data_api import (
     translate_sql_and_params,
     use_rds_data_api,
 )
+from aiorg.auth import AuthContext
 from aiorg.ratelimit import PostgresTokenBucketLimiter
 from aiorg.uuid7 import uuid7
+from fastapi import HTTPException
+from handlers.graph import (
+    EdgeRouteUpdate,
+    EdgeRoutesUpdate,
+    PositionUpdate,
+    PositionsUpdate,
+    RoutePoint,
+    put_graph_positions,
+    put_graph_routes,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _LAMBDA_PROXY = _REPO_ROOT / "devops/prod/lambda/website_form_proxy.py"
+_AIORG_STACK = _REPO_ROOT / "devops/prod/cdk/stacks/aiorg_stack.py"
+_HARDCODED_DEV_AUTH0_DOMAIN = "dev-wyluhxl7weu18rqi.us.auth0.com"
+
+
+def _cors_allow_origins(app: Any) -> list[str]:
+    for middleware in app.user_middleware:
+        if middleware.cls is CORSMiddleware:
+            origins = middleware.kwargs.get("allow_origins") or []
+            return [str(origin) for origin in origins]
+    raise AssertionError("CORSMiddleware not configured on app")
 
 
 def _load_website_form_proxy() -> ModuleType:
@@ -75,6 +97,50 @@ class FakeCursor:
 
     def fetchone(self) -> dict[str, Any] | None:
         return {"allowed": True}
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return []
+
+
+class JsonbOverviewCursor(FakeCursor):
+    def fetchone(self) -> dict[str, Any] | None:
+        return {"overview": {}, "audit_log": []}
+
+
+class GraphAuthCursor(FakeCursor):
+    def __init__(self, conn: Any, *, agent_rows: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(conn)
+        self.agent_rows = agent_rows or []
+        self.execute_count = 0
+
+    def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        self.execute_count += 1
+        super().execute(sql, params)
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        last_sql = self.statements[-1][0].lower() if self.statements else ""
+        if "from agents" in last_sql:
+            return self.agent_rows
+        return []
+
+
+def _graph_connect_factory(conn: FakeConn):  # type: ignore[no-untyped-def]
+    @contextmanager
+    def _connect(**_kwargs: Any):
+        yield conn
+
+    return _connect
+
+
+def _tenant_auth(tenant_id: UUID) -> AuthContext:
+    return AuthContext(
+        tenant_id=tenant_id,
+        actor_id="devops-runtime-test",
+        tenant_slug="dogfood",
+        mode="dev_bypass",
+    )
+
+
 
 
 class FakeConn:
@@ -338,6 +404,320 @@ class TestPostgresTokenBucketLimiter:
         sql, params = conn._cursor.statements[0]
         assert "check_embed_rate_limit" in sql
         assert params == ("embed:1.2.3.4", 5.0, 2.0)
+
+
+class TestRdsDataApiSqlParameterCasts:
+    @pytest.mark.parametrize(
+        "sql,params,expected_fragment",
+        [
+            (
+                "select * from claim_ready_agent_runs(%s::int, %s::text)",
+                (10, "lambda-dispatcher"),
+                ":p0::int, :p1::text",
+            ),
+            (
+                "select backoffice_platform_overview(%s::int) as overview",
+                (30,),
+                ":p0::int",
+            ),
+            (
+                "select backoffice_list_audit_log(%s::int, %s::uuid) as audit_log",
+                (50, None),
+                ":p0::int, :p1::uuid",
+            ),
+            (
+                """
+            select coalesce(sum(aiorg_tokens), 0) as total_tokens
+            from usage_events
+            where tenant_id = %s
+              and created_at >= now() - make_interval(days => %s::int)
+            """,
+                (uuid4(), 30),
+                "make_interval(days => :p1::int)",
+            ),
+            (
+                "select check_embed_rate_limit(%s::text, %s::double precision, %s::double precision) as allowed",
+                ("203.0.113.1", 5.0, 2.0),
+                ":p0::text, :p1::double precision, :p2::double precision",
+            ),
+        ],
+    )
+    def test_translate_sql_preserves_postgres_casts(
+        self, sql: str, params: tuple[Any, ...], expected_fragment: str
+    ) -> None:
+        translated, _ = translate_sql_and_params(sql, params)
+        assert expected_fragment in " ".join(translated.split())
+
+    def test_dispatch_due_work_claim_ready_agent_runs_casts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aiorg import aws_runtime
+
+        captured: list[tuple[str, tuple[Any, ...] | None]] = []
+
+        class ClaimCursor:
+            def __enter__(self) -> ClaimCursor:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                if "claim_ready_agent_runs" in sql:
+                    captured.append((sql, params))
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return []
+
+        class EmptyConn:
+            def cursor(self) -> ClaimCursor:
+                return ClaimCursor()
+
+        @contextmanager
+        def _connect(**_kwargs: Any):  # type: ignore[no-untyped-def]
+            yield EmptyConn()
+
+        monkeypatch.setattr(aws_runtime, "db", MagicMock(connect=_connect))
+        monkeypatch.setenv(
+            "AGENT_RUNS_QUEUE_URL",
+            "https://sqs.us-east-1.amazonaws.com/371544405947/agent-runs",
+        )
+
+        aws_runtime.dispatch_due_work(limit=7, sqs_client=MagicMock())
+        assert captured
+        sql, params = captured[0]
+        assert "%s::int" in sql and "%s::text" in sql
+        assert params == (7, "lambda-dispatcher")
+        translated, _ = translate_sql_and_params(sql, params)
+        assert ":p0::int" in translated and ":p1::text" in translated
+
+    def test_rds_data_api_connection_executes_casted_claim_sql(self) -> None:
+        client = FakeRdsClient()
+        conn = RdsDataApiConnection(
+            "arn:cluster",
+            "arn:secret",
+            client=client,
+            admin=True,
+        )
+        with conn.cursor() as cur:
+            cur.execute(
+                "select * from claim_ready_agent_runs(%s::int, %s::text)",
+                (12, "worker-a"),
+            )
+        exec_calls = [c for c in client.calls if c[0] == "execute_statement"]
+        claim_calls = [c for c in exec_calls if "claim_ready_agent_runs" in c[1].get("sql", "")]
+        assert claim_calls
+        sql = claim_calls[0][1]["sql"]
+        assert ":p0::int" in sql and ":p1::text" in sql
+
+    def test_backoffice_platform_overview_sql_cast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aiorg import backoffice
+
+        conn = FakeConn()
+        conn._cursor = JsonbOverviewCursor(conn)
+        monkeypatch.setattr(
+            backoffice,
+            "get_aws_billing_insight",
+            lambda **_kwargs: {"mtd_spend_usd": 0.0},
+        )
+        backoffice.get_platform_overview(conn, days=30)
+        sql, params = conn._cursor.statements[0]
+        assert "backoffice_platform_overview(%s::int)" in sql
+        assert params == (30,)
+
+    def test_backoffice_list_audit_log_sql_cast(self) -> None:
+        from aiorg import backoffice
+
+        conn = FakeConn()
+        conn._cursor = JsonbOverviewCursor(conn)
+        tenant_id = uuid4()
+        backoffice.list_audit_log(conn, limit=50, target_tenant_id=tenant_id)
+        sql, params = conn._cursor.statements[0]
+        assert "backoffice_list_audit_log(%s::int, %s::uuid)" in sql
+        assert params == (50, tenant_id)
+
+    def test_billing_overview_make_interval_cast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aiorg import billing
+
+        tenant_id = uuid7()
+
+        class BillingCursor(FakeCursor):
+            def fetchone(self) -> dict[str, Any] | None:
+                return {"total_tokens": 0}
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return []
+
+        conn = FakeConn()
+        conn._cursor = BillingCursor(conn)
+        monkeypatch.setattr(
+            billing.service,
+            "fetch_billing_state",
+            lambda _conn, _tenant_id: {"plan": "free"},
+        )
+        auth = _tenant_auth(tenant_id)
+        billing.service.get_billing_overview(conn, auth=auth, days=30)
+        interval_sql = [
+            sql for sql, _ in conn._cursor.statements if "make_interval(days => %s::int)" in sql
+        ]
+        assert interval_sql
+        for sql, params in conn._cursor.statements:
+            if "make_interval(days => %s::int)" in sql:
+                assert params[1] == 30
+
+    def test_embed_rate_limiter_sql_cast(self) -> None:
+        """Postgres embed limiter (EmbedRateLimiter) uses typed check_embed_rate_limit args."""
+        conn = FakeConn()
+        limiter = PostgresTokenBucketLimiter()
+        limiter.allow("203.0.113.9", rate_per_minute=6.0, burst=3.0, conn=conn)
+        sql, params = conn._cursor.statements[0]
+        assert (
+            "check_embed_rate_limit(%s::text, %s::double precision, %s::double precision)"
+            in sql
+        )
+        assert params == ("203.0.113.9", 6.0, 3.0)
+        translated, _ = translate_sql_and_params(sql, params)
+        assert ":p0::text" in translated
+        assert ":p1::double precision" in translated
+        assert ":p2::double precision" in translated
+
+
+class TestGraphLayoutBatchSql:
+    def test_put_graph_positions_bounded_execute_count(self) -> None:
+        auth = _tenant_auth(uuid7())
+        node_ids = [uuid4() for _ in range(12)]
+        agent_rows = [{"id": node_id, "department": "platform"} for node_id in node_ids]
+        conn = FakeConn()
+        conn._cursor = GraphAuthCursor(conn, agent_rows=agent_rows)
+        agent_perms = {node_id: "view" for node_id in node_ids}
+
+        with patch("handlers.graph.db.connect", _graph_connect_factory(conn)):
+            with patch(
+                "handlers.graph.resolve_all_node_permissions",
+                return_value=({}, agent_perms),
+            ):
+                result = put_graph_positions(
+                    PositionsUpdate(
+                        positions=[
+                            PositionUpdate(
+                                node_type="agent",
+                                node_id=node_id,
+                                x=float(index),
+                                y=float(index) + 0.5,
+                            )
+                            for index, node_id in enumerate(node_ids)
+                        ]
+                    ),
+                    auth,
+                )
+
+        assert result == {"ok": True, "updated": 12}
+        assert conn._cursor.execute_count <= 8
+        batch_insert_sql = [sql for sql, _ in conn._cursor.statements if "graph_node_positions" in sql]
+        assert len(batch_insert_sql) == 1
+
+    def test_put_graph_routes_bounded_execute_count(self) -> None:
+        auth = _tenant_auth(uuid7())
+        endpoints = [uuid4() for _ in range(12)]
+        agent_rows = [{"id": node_id, "department": "platform"} for node_id in endpoints]
+        conn = FakeConn()
+        conn._cursor = GraphAuthCursor(conn, agent_rows=agent_rows)
+        agent_perms = {node_id: "view" for node_id in endpoints}
+
+        routes = [
+            EdgeRouteUpdate(
+                source=endpoints[index],
+                target=endpoints[(index + 1) % len(endpoints)],
+                points=[RoutePoint(x=10.0 + index, y=20.0 + index)],
+            )
+            for index in range(12)
+        ]
+
+        with patch("handlers.graph.db.connect", _graph_connect_factory(conn)):
+            with patch(
+                "handlers.graph.resolve_all_node_permissions",
+                return_value=({}, agent_perms),
+            ):
+                result = put_graph_routes(EdgeRoutesUpdate(routes=routes), auth)
+
+        assert result == {"ok": True, "updated": 12}
+        assert conn._cursor.execute_count <= 8
+        batch_route_sql = [sql for sql, _ in conn._cursor.statements if "graph_edge_routes" in sql]
+        assert len(batch_route_sql) == 1
+
+    def test_put_graph_positions_unknown_node_404(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        missing = uuid4()
+        auth = _tenant_auth(uuid7())
+        conn = FakeConn()
+        conn._cursor = GraphAuthCursor(conn, agent_rows=[])
+
+        with patch("handlers.graph.db.connect", _graph_connect_factory(conn)):
+            with pytest.raises(HTTPException) as exc:
+                put_graph_positions(
+                    PositionsUpdate(
+                        positions=[
+                            PositionUpdate(
+                                node_type="agent",
+                                node_id=missing,
+                                x=1.0,
+                                y=2.0,
+                            )
+                        ]
+                    ),
+                    auth,
+                )
+        assert exc.value.status_code == 404
+        assert exc.value.detail == "graph node not found"
+
+    def test_put_graph_positions_minimum_permission_403(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        node_id = uuid4()
+        auth = _tenant_auth(uuid7())
+        conn = FakeConn()
+        conn._cursor = GraphAuthCursor(
+            conn,
+            agent_rows=[{"id": node_id, "department": "platform"}],
+        )
+
+        with patch("handlers.graph.db.connect", _graph_connect_factory(conn)):
+            with patch(
+                "handlers.graph.resolve_all_node_permissions",
+                return_value=({}, {node_id: "minimum"}),
+            ):
+                with pytest.raises(HTTPException) as exc:
+                    put_graph_positions(
+                        PositionsUpdate(
+                            positions=[
+                                PositionUpdate(
+                                    node_type="agent",
+                                    node_id=node_id,
+                                    x=3.0,
+                                    y=4.0,
+                                )
+                            ]
+                        ),
+                        auth,
+                    )
+        assert exc.value.status_code == 403
+        assert exc.value.detail == "insufficient permission"
+
+
+class TestBedrockModelIdSpecification:
+    def test_claude_opus_4_6_bedrock_model_id(self) -> None:
+        from aiorg.llm import BEDROCK_MODEL_IDS
+
+        assert BEDROCK_MODEL_IDS["claude-opus-4-6"] == "us.anthropic.claude-opus-4-6-v1"
+
+    def test_aiorg_stack_includes_bedrock_model_permissions(self) -> None:
+        assert _AIORG_STACK.is_file(), f"missing stack file: {_AIORG_STACK}"
+        stack_source = _AIORG_STACK.read_text(encoding="utf-8")
+        assert '"arn:aws:bedrock:*::foundation-model/*"' in stack_source
+        assert "us.anthropic.claude-opus-4-6-v1" in stack_source
 
 
 class TestTavusSignatureProd:
@@ -606,7 +986,65 @@ class TestRunForwardMigrations:
         assert "001_a.sql" in applied and "002_b.sql" in applied
 
 
+class TestCreateAppCors:
+    def test_allow_origins_prod_excludes_localhost(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app import create_app
+
+        monkeypatch.setenv("APP_ENV", "prod")
+        origins = _cors_allow_origins(create_app())
+        expected = {
+            "https://app.aiorg.ceptionlabs.ai",
+            "https://backoffice.aiorg.ceptionlabs.ai",
+            "https://aiorg.ceptionlabs.ai",
+        }
+        assert expected.issubset(set(origins))
+        forbidden = {
+            "http://localhost:3000",
+            "http://localhost:3002",
+        }
+        assert forbidden.isdisjoint(set(origins))
+
+    def test_allow_origins_local_includes_localhost_customer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app import create_app
+
+        monkeypatch.setenv("APP_ENV", "local")
+        origins = _cors_allow_origins(create_app())
+        assert "http://localhost:3000" in origins
+        assert "https://app.aiorg.ceptionlabs.ai" in origins
+
+
 class TestLambdaHandlers:
+    def test_migrate_handler_reestablish_dogfood_tenant(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import lambda_handlers
+
+        from aiorg import seed
+
+        migrations = MagicMock(return_value={"applied": ["001_a.sql"]})
+        reestablish = MagicMock(return_value={"slug": "dogfood"})
+        monkeypatch.setattr(lambda_handlers, "run_forward_migrations", migrations)
+        monkeypatch.setattr(seed, "reestablish_dogfood_tenant", reestablish)
+
+        event = {
+            "reestablish_dogfood": True,
+            "dogfood_auth0_org_id": "org_prod_clean",
+            "dogfood_admin_email": "brooks@ceptionlabs.ai",
+            "dogfood_admin_user_id": "auth0|brooks1",
+        }
+        result = lambda_handlers.migrate_handler(event, None)
+
+        migrations.assert_called_once()
+        reestablish.assert_called_once_with(
+            wipe=True,
+            auth0_org_id="org_prod_clean",
+            admin_email="brooks@ceptionlabs.ai",
+            admin_user_id="auth0|brooks1",
+        )
+        assert "dogfood" in result
+
     @pytest.mark.parametrize(
         "env",
         [
@@ -751,3 +1189,10 @@ class TestWebsiteFormProxy:
             f"https://api.aiorg.ceptionlabs.ai/v1/contexts/{context_id}/children"
         )
         assert captured["headers"].get("Authorization") == f"Bearer {api_key}"
+
+
+class TestAiorgStackAuth0Hygiene:
+    def test_does_not_hardcode_dev_auth0_domain(self) -> None:
+        assert _AIORG_STACK.is_file(), f"missing stack file: {_AIORG_STACK}"
+        stack_source = _AIORG_STACK.read_text(encoding="utf-8")
+        assert _HARDCODED_DEV_AUTH0_DOMAIN not in stack_source

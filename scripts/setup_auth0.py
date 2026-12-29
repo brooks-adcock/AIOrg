@@ -11,6 +11,7 @@ Stdout is a single JSON object; credentials and tokens are never printed.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -24,20 +25,37 @@ CUSTOMER_API_NAME = "AIOrg Customer API"
 CUSTOMER_API_AUDIENCE = "https://api.aiorg.ceptionlabs.ai"
 BACKOFFICE_API_NAME = "AIOrg Backoffice API"
 BACKOFFICE_API_AUDIENCE = "aiorg-backoffice"
+TENANT_FRIENDLY_NAME = "AIOrg"
+TENANT_SUPPORT_URL = "https://aiorg.ceptionlabs.ai"
+DEFAULT_DOGFOOD_ADMIN_EMAIL = "brooks@ceptionlabs.ai"
 CUSTOMER_SPA_NAME = "AIOrg Customer Web"
-CUSTOMER_SPA_ORIGINS = [
+CUSTOMER_SPA_PROD_ORIGINS = ["https://app.aiorg.ceptionlabs.ai"]
+CUSTOMER_SPA_LOCAL_ORIGINS = [
     "https://app.aiorg.ceptionlabs.ai",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
+CUSTOMER_SPA_ORIGINS = CUSTOMER_SPA_LOCAL_ORIGINS
 CUSTOMER_SPA_INITIATE_LOGIN_URI = "https://app.aiorg.ceptionlabs.ai"
 BACKOFFICE_SPA_NAME = "AIOrg Backoffice Web"
-BACKOFFICE_SPA_ORIGINS = [
+BACKOFFICE_SPA_PROD_ORIGINS = ["https://backoffice.aiorg.ceptionlabs.ai"]
+BACKOFFICE_SPA_LOCAL_ORIGINS = [
     "https://backoffice.aiorg.ceptionlabs.ai",
     "http://localhost:3002",
     "http://127.0.0.1:3002",
 ]
+BACKOFFICE_SPA_ORIGINS = BACKOFFICE_SPA_LOCAL_ORIGINS
 BACKOFFICE_SPA_INITIATE_LOGIN_URI = "https://backoffice.aiorg.ceptionlabs.ai"
+ORG_PROMPT_CUSTOM_TEXT = {
+    "organization-selection": {
+        "pageTitle": "Sign in to AIOrg",
+        "title": "Enter your organization",
+        "description": "Enter your AIOrg organization slug to continue",
+        "placeholder": "Organization slug (e.g. dogfood)",
+        "buttonText": "Continue",
+        "invalid-organization": "We couldn't find that organization.",
+    }
+}
 POST_LOGIN_ACTION_NAME = "aiorg-enrich-token-claims"
 CLAIMS_NAMESPACE = "https://aiorg.ceptionlabs.ai"
 DB_CONNECTION_NAME = "Username-Password-Authentication"
@@ -106,6 +124,32 @@ def validate_env(env: dict[str, str] | None = None) -> tuple[str, str, str]:
         )
 
     return _normalize_domain(domain_raw), client_id, client_secret
+
+
+def resolve_env_mode(env: dict[str, str] | None = None, explicit_env: str | None = None) -> str:
+    if explicit_env is not None and explicit_env.strip():
+        raw = explicit_env.strip().lower()
+    else:
+        source = env if env is not None else os.environ
+        raw = (source.get("APP_ENV") or "local").strip().lower()
+    if raw in {"prod", "production"}:
+        return "prod"
+    return "local"
+
+
+def resolve_dogfood_admin_email(env: dict[str, str] | None = None) -> str:
+    source = env if env is not None else os.environ
+    for key in ("DOGFOOD_ADMIN_EMAIL", "ALERT_EMAIL"):
+        value = (source.get(key) or "").strip()
+        if value and "@" in value:
+            return value
+    allowlist_raw = (source.get("BACKOFFICE_STAFF_ALLOWLIST") or "").strip()
+    if allowlist_raw:
+        for entry in allowlist_raw.split(","):
+            candidate = entry.strip()
+            if "@" in candidate:
+                return candidate
+    return DEFAULT_DOGFOOD_ADMIN_EMAIL
 
 
 def _http_json(
@@ -453,8 +497,39 @@ class Auth0SetupClient:
             )
         return connection_id
 
+    def ensure_tenant_branding(
+        self,
+        *,
+        friendly_name: str = TENANT_FRIENDLY_NAME,
+        support_email: str | None = None,
+        support_url: str = TENANT_SUPPORT_URL,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "friendly_name": friendly_name,
+            "support_url": support_url,
+        }
+        if support_email and support_email.strip():
+            body["support_email"] = support_email.strip()
+        response = self._mgmt("PATCH", "/api/v2/tenants/settings", body=body)
+        if isinstance(response, dict):
+            return response
+        return body
+
+    def ensure_organization_prompt_text(self, *, language: str = "en") -> dict[str, Any]:
+        response = self._mgmt(
+            "PUT",
+            f"/api/v2/prompts/organizations/custom-text/{language}",
+            body=ORG_PROMPT_CUSTOM_TEXT,
+        )
+        if isinstance(response, dict):
+            return response
+        return ORG_PROMPT_CUSTOM_TEXT
+
     def ensure_dogfood_organization(
-        self, db_connection_id: str | None
+        self,
+        db_connection_id: str | None,
+        *,
+        admin_email: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         created = False
         try:
@@ -487,38 +562,137 @@ class Auth0SetupClient:
                 if exc.status != 409:
                     raise
 
+        admin_user_id: str | None = None
+        if admin_email and admin_email.strip():
+            try:
+                users_resp = self._mgmt(
+                    "GET",
+                    "/api/v2/users-by-email",
+                    query={"email": admin_email.strip()},
+                )
+            except Auth0APIError as exc:
+                if exc.status not in {400, 404, 501}:
+                    raise
+                users_resp = None
+            if isinstance(users_resp, list):
+                for user in users_resp:
+                    if isinstance(user, dict) and user.get("user_id"):
+                        admin_user_id = str(user["user_id"])
+                        break
+            if admin_user_id:
+                try:
+                    self._mgmt(
+                        "POST",
+                        f"/api/v2/organizations/{org_id}/members",
+                        body={"members": [admin_user_id]},
+                    )
+                except Auth0APIError as exc:
+                    if exc.status not in {400, 404, 409}:
+                        raise
+                org = dict(org)
+                org["admin_user_id"] = admin_user_id
+
         return org, created
 
 
-def sync_dogfood_org_id_to_db(auth0_org_id: str, env: dict[str, str] | None = None) -> bool:
+def _prepend_api_code_to_path() -> None:
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    api_code = os.path.join(repo_root, "services", "api", "code")
+    if api_code not in sys.path:
+        sys.path.insert(0, api_code)
+
+
+def _apply_merged_env(source: dict[str, str]) -> None:
+    merged = dict(os.environ)
+    merged.update(source)
+    for key, value in merged.items():
+        if value is not None and str(value).strip():
+            os.environ[key] = str(value)
+
+
+def _try_reestablish_dogfood_tenant(
+    *,
+    auth0_org_id: str,
+    admin_email: str | None,
+    admin_user_id: str | None,
+    wipe: bool,
+) -> bool:
+    _prepend_api_code_to_path()
+    try:
+        from aiorg import seed  # type: ignore[import-not-found]
+
+        fn = getattr(seed, "reestablish_dogfood_tenant", None)
+        if fn is None:
+            return False
+        fn(
+            auth0_org_id=auth0_org_id,
+            admin_email=admin_email,
+            admin_user_id=admin_user_id,
+            wipe=wipe,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _update_dogfood_auth0_org_id_sql(conn: Any, auth0_org_id: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE tenants SET auth0_org_id = %s WHERE slug = %s",
+            (auth0_org_id, DOGFOOD_ORG_SLUG),
+        )
+
+
+def sync_dogfood_org_id_to_db(
+    auth0_org_id: str,
+    env: dict[str, str] | None = None,
+    *,
+    admin_email: str | None = None,
+    admin_user_id: str | None = None,
+    wipe_dogfood: bool = False,
+) -> bool:
     source = env if env is not None else os.environ
     database_url = (source.get("ADMIN_DATABASE_URL") or source.get("DATABASE_URL") or "").strip()
     cluster_arn = (source.get("DB_CLUSTER_ARN") or "").strip()
     secret_arn = (source.get("DB_SECRET_ARN") or source.get("ADMIN_DB_SECRET_ARN") or "").strip()
+
+    reestablish_kwargs = {
+        "auth0_org_id": auth0_org_id,
+        "admin_email": admin_email,
+        "admin_user_id": admin_user_id,
+    }
+
+    if wipe_dogfood:
+        if _try_reestablish_dogfood_tenant(wipe=True, **reestablish_kwargs):
+            return True
+
     if cluster_arn and secret_arn:
-        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        api_code = os.path.join(repo_root, "services", "api", "code")
-        if api_code not in sys.path:
-            sys.path.insert(0, api_code)
+        _prepend_api_code_to_path()
         try:
             from aiorg import db  # type: ignore[import-not-found]
 
-            merged = dict(os.environ)
-            merged.update(source)
-            for key, value in merged.items():
-                if value is not None and str(value).strip():
-                    os.environ[key] = str(value)
+            _apply_merged_env(source)
             os.environ.setdefault("DB_BACKEND", "rds_data_api")
-            if db.use_rds_data_api():
+            if _try_reestablish_dogfood_tenant(wipe=wipe_dogfood, **reestablish_kwargs):
+                return True
+            if not wipe_dogfood and db.use_rds_data_api():
                 with db.connect(admin=True) as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "update tenants set auth0_org_id = %s where slug = %s",
+                            "UPDATE tenants SET auth0_org_id = %s WHERE slug = %s",
                             (auth0_org_id, DOGFOOD_ORG_SLUG),
                         )
                 return True
         except Exception:
-            return False
+            pass
+
+    if not wipe_dogfood:
+        if _try_reestablish_dogfood_tenant(wipe=False, **reestablish_kwargs):
+            return True
+
+    if wipe_dogfood:
+        return False
+
     if not database_url or database_url.startswith("dl://"):
         return False
     try:
@@ -526,12 +700,10 @@ def sync_dogfood_org_id_to_db(auth0_org_id: str, env: dict[str, str] | None = No
     except ImportError:
         return False
     try:
+        if _try_reestablish_dogfood_tenant(wipe=False, **reestablish_kwargs):
+            return True
         with psycopg.connect(database_url) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE tenants SET auth0_org_id = %s WHERE slug = %s",
-                    (auth0_org_id, DOGFOOD_ORG_SLUG),
-                )
+            _update_dogfood_auth0_org_id_sql(conn, auth0_org_id)
             conn.commit()
         return True
     except Exception:
@@ -544,12 +716,33 @@ def run_setup(
     base_url: str | None = None,
     sync_db: bool = True,
     client: Auth0SetupClient | None = None,
+    env_mode: str | None = None,
+    wipe_dogfood: bool = False,
 ) -> dict[str, Any]:
     domain, mgmt_client_id, mgmt_client_secret = validate_env(env)
+    effective_env_mode = resolve_env_mode(env, env_mode)
+    admin_email = resolve_dogfood_admin_email(env)
+    customer_origins = (
+        CUSTOMER_SPA_PROD_ORIGINS
+        if effective_env_mode == "prod"
+        else CUSTOMER_SPA_LOCAL_ORIGINS
+    )
+    backoffice_origins = (
+        BACKOFFICE_SPA_PROD_ORIGINS
+        if effective_env_mode == "prod"
+        else BACKOFFICE_SPA_LOCAL_ORIGINS
+    )
     setup_client = client or Auth0SetupClient(
         domain, mgmt_client_id, mgmt_client_secret, base_url=base_url
     )
     setup_client.obtain_token()
+
+    setup_client.ensure_tenant_branding(
+        friendly_name=TENANT_FRIENDLY_NAME,
+        support_email=admin_email,
+        support_url=TENANT_SUPPORT_URL,
+    )
+    setup_client.ensure_organization_prompt_text()
 
     customer_api, customer_api_created = setup_client.ensure_resource_server(
         CUSTOMER_API_NAME, CUSTOMER_API_AUDIENCE
@@ -559,14 +752,14 @@ def run_setup(
     )
     customer_spa, customer_spa_created = setup_client.ensure_spa_client(
         CUSTOMER_SPA_NAME,
-        CUSTOMER_SPA_ORIGINS,
+        customer_origins,
         CUSTOMER_SPA_INITIATE_LOGIN_URI,
         organization_usage="require",
-        organization_require_behavior="pre_login_prompt",
+        organization_require_behavior="post_login_prompt",
     )
     backoffice_spa, backoffice_spa_created = setup_client.ensure_spa_client(
         BACKOFFICE_SPA_NAME,
-        BACKOFFICE_SPA_ORIGINS,
+        backoffice_origins,
         BACKOFFICE_SPA_INITIATE_LOGIN_URI,
     )
 
@@ -576,15 +769,28 @@ def run_setup(
 
     action_id, action_created = setup_client.ensure_post_login_action()
     db_connection_id = setup_client.configure_ea_db_connection(enabled_ids)
-    dogfood_org, dogfood_org_created = setup_client.ensure_dogfood_organization(db_connection_id)
+    dogfood_org, dogfood_org_created = setup_client.ensure_dogfood_organization(
+        db_connection_id,
+        admin_email=admin_email,
+    )
     dogfood_org_id = str(dogfood_org.get("id") or "")
 
     dogfood_db_synced = False
     if sync_db and dogfood_org_id:
-        dogfood_db_synced = sync_dogfood_org_id_to_db(dogfood_org_id, env)
+        dogfood_db_synced = sync_dogfood_org_id_to_db(
+            dogfood_org_id,
+            env,
+            admin_email=admin_email,
+            admin_user_id=dogfood_org.get("admin_user_id"),
+            wipe_dogfood=wipe_dogfood,
+        )
 
     return {
         "auth0_domain": domain,
+        "env_mode": effective_env_mode,
+        "tenant_friendly_name": TENANT_FRIENDLY_NAME,
+        "dogfood_admin_email": admin_email,
+        "dogfood_admin_user_id": dogfood_org.get("admin_user_id"),
         "customer_api_audience": CUSTOMER_API_AUDIENCE,
         "backoffice_api_audience": BACKOFFICE_API_AUDIENCE,
         "customer_spa_client_id": customer_client_id,
@@ -595,6 +801,8 @@ def run_setup(
         "ea_disable_signup": db_connection_id is not None,
         "dogfood_db_synced": dogfood_db_synced,
         "resources": {
+            "tenant_branding_updated": True,
+            "organization_prompt_updated": True,
             "customer_api_created": customer_api_created,
             "backoffice_api_created": backoffice_api_created,
             "customer_spa_created": customer_spa_created,
@@ -606,9 +814,21 @@ def run_setup(
 
 
 def main(argv: list[str] | None = None) -> int:
-    _ = argv
+    parser = argparse.ArgumentParser(description="One-time Auth0 tenant setup for AIOrg.")
+    parser.add_argument(
+        "--env",
+        choices=("local", "prod"),
+        default=None,
+        help="SPA callback/origin set: local includes localhost; prod does not.",
+    )
+    parser.add_argument(
+        "--wipe-dogfood",
+        action="store_true",
+        help="Re-establish dogfood tenant data in Postgres after syncing auth0_org_id.",
+    )
+    args = parser.parse_args(argv)
     try:
-        summary = run_setup()
+        summary = run_setup(env_mode=args.env, wipe_dogfood=args.wipe_dogfood)
     except ValueError as exc:
         return _fail(str(exc))
     except (RuntimeError, Auth0APIError) as exc:

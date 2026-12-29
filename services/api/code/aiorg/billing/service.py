@@ -97,7 +97,7 @@ def serialize_ledger_row(row: dict[str, Any]) -> dict[str, Any]:
 
 def fetch_billing_state(conn, tenant_id: UUID) -> dict[str, Any]:
     with conn.cursor() as cur:
-        cur.execute("select * from get_tenant_billing_state(%s)", (tenant_id,))
+        cur.execute("select * from get_tenant_billing_state(%s::uuid)", (tenant_id,))
         row = cur.fetchone()
     if row is None:
         raise LookupError("tenant billing state not found")
@@ -123,7 +123,7 @@ def get_billing_overview(conn, *, auth: AuthContext, days: int = 30) -> dict[str
             select coalesce(sum(aiorg_tokens), 0) as total_tokens
             from usage_events
             where tenant_id = %s
-              and created_at >= now() - make_interval(days => %s)
+              and created_at >= now() - make_interval(days => %s::int)
             """,
             (auth.tenant_id, period_days),
         )
@@ -136,7 +136,7 @@ def get_billing_overview(conn, *, auth: AuthContext, days: int = 30) -> dict[str
                    count(*)::bigint as event_count
             from usage_events
             where tenant_id = %s
-              and created_at >= now() - make_interval(days => %s)
+              and created_at >= now() - make_interval(days => %s::int)
             group by source_type
             order by sum(aiorg_tokens) desc
             """,
@@ -153,7 +153,7 @@ def get_billing_overview(conn, *, auth: AuthContext, days: int = 30) -> dict[str
             left join agents a
               on a.tenant_id = ue.tenant_id and a.id = ue.agent_id
             where ue.tenant_id = %s
-              and ue.created_at >= now() - make_interval(days => %s)
+              and ue.created_at >= now() - make_interval(days => %s::int)
             group by coalesce(a.department, 'platform')
             order by sum(ue.aiorg_tokens) desc
             """,
@@ -170,7 +170,7 @@ def get_billing_overview(conn, *, auth: AuthContext, days: int = 30) -> dict[str
             join agents a
               on a.tenant_id = ue.tenant_id and a.id = ue.agent_id
             where ue.tenant_id = %s
-              and ue.created_at >= now() - make_interval(days => %s)
+              and ue.created_at >= now() - make_interval(days => %s::int)
             group by ue.agent_id, a.slug, a.name, a.department
             order by sum(ue.aiorg_tokens) desc
             """,
@@ -184,7 +184,7 @@ def get_billing_overview(conn, *, auth: AuthContext, days: int = 30) -> dict[str
                    coalesce(sum(aiorg_tokens), 0) as aiorg_tokens
             from usage_events
             where tenant_id = %s
-              and created_at >= now() - make_interval(days => %s)
+              and created_at >= now() - make_interval(days => %s::int)
             group by date_trunc('day', created_at)::date
             order by day asc
             """,
@@ -276,7 +276,7 @@ def update_billing_settings(
 
     with conn.cursor() as cur:
         cur.execute(
-            "select update_tenant_billing_settings(%s, %s, %s, %s, %s, %s, %s, %s)",
+            "select update_tenant_billing_settings(%s::uuid, %s::boolean, %s::numeric, %s::text, %s::text, %s::bigint, %s::boolean, %s::boolean)",
             (
                 auth.tenant_id,
                 auto_reload_enabled,
@@ -321,7 +321,7 @@ def ensure_stripe_customer(
     customer_id = str(customer["id"])
     with conn.cursor() as cur:
         cur.execute(
-            "select update_tenant_stripe_metadata(%s, %s, %s, %s, %s, %s, %s)",
+            "select update_tenant_stripe_metadata(%s::uuid, %s::text, %s::text, %s::text, %s::text, %s::int, %s::int)",
             (tenant_id, customer_id, None, None, None, None, None),
         )
     return customer_id

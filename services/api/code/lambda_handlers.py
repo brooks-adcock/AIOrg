@@ -82,4 +82,17 @@ def dispatcher_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 def migrate_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     _load_secrets_safe()
     assert_prod_runtime_config()
-    return run_forward_migrations()
+    result = dict(run_forward_migrations())
+    if isinstance(event, dict) and (
+        event.get("reestablish_dogfood") or event.get("seed_dogfood")
+    ):
+        from aiorg import seed
+
+        dogfood_summary = seed.reestablish_dogfood_tenant(
+            wipe=bool(event.get("reestablish_dogfood")),
+            auth0_org_id=(event.get("dogfood_auth0_org_id") or None),
+            admin_email=(event.get("dogfood_admin_email") or None),
+            admin_user_id=(event.get("dogfood_admin_user_id") or None),
+        )
+        result["dogfood"] = dogfood_summary
+    return result

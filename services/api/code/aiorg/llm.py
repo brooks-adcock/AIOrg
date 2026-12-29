@@ -47,7 +47,7 @@ MODEL_CATALOG: list[dict[str, Any]] = [
 
 BEDROCK_MODEL_IDS: dict[str, str] = {
     "claude-sonnet-4-6": "us.anthropic.claude-sonnet-4-6",
-    "claude-opus-4-6": "us.anthropic.claude-opus-4-6",
+    "claude-opus-4-6": "us.anthropic.claude-opus-4-6-v1",
 }
 
 _COEDITOR_SYSTEM = (

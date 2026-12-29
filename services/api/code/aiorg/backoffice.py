@@ -131,7 +131,7 @@ def record_audit_event(
         conn,
         """
         select backoffice_insert_audit_log(
-          %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s
+          %s::uuid, %s::text, %s::text, %s::uuid, %s::text, %s::text, %s::jsonb, %s::jsonb, %s::text, %s::text
         ) as audit_entry
         """,
         (
@@ -272,7 +272,7 @@ def get_aws_billing_insight(*, days: int = 30) -> dict[str, Any]:
 def get_platform_overview(conn, *, days: int = 30) -> dict[str, Any]:
     overview = _call_jsonb(
         conn,
-        "select backoffice_platform_overview(%s) as overview",
+        "select backoffice_platform_overview(%s::int) as overview",
         (days,),
     )
     if not isinstance(overview, dict):
@@ -341,7 +341,7 @@ def update_provider_rate(
 
     after_row = _call_jsonb(
         conn,
-        "select backoffice_update_provider_base_cost(%s, %s, %s) as rate_row",
+        "select backoffice_update_provider_base_cost(%s::text, %s::numeric, %s::text) as rate_row",
         (meter_key, cost, "manual"),
     )
     if not after_row:
@@ -374,7 +374,7 @@ def sync_provider_rates(
             conn,
             """
             select backoffice_upsert_provider_base_cost(
-              %s, %s, %s, %s, %s, %s, %s, %s
+              %s::text, %s::text, %s::text, %s::text, %s::text, %s::numeric, %s::numeric, %s::text
             ) as rate_row
             """,
             (
@@ -440,7 +440,7 @@ def update_global_margin(
     before_state = get_margin_settings(conn)
     after_row = _call_jsonb(
         conn,
-        "select backoffice_update_default_margin(%s, %s) as settings_row",
+        "select backoffice_update_default_margin(%s::numeric, %s::text) as settings_row",
         (margin, staff.email),
     )
     after_state = _jsonb_result(after_row)
@@ -478,7 +478,7 @@ def update_tenant_margin(
 
     after_row = _call_jsonb(
         conn,
-        "select backoffice_update_tenant_margin(%s, %s::numeric) as margin_row",
+        "select backoffice_update_tenant_margin(%s::uuid, %s::numeric) as margin_row",
         (tenant_id, margin_param),
     )
     if not after_row:
@@ -507,7 +507,7 @@ def list_tenants(conn) -> list[dict[str, Any]]:
 def get_tenant_detail(conn, *, tenant_id: UUID) -> dict[str, Any]:
     detail = _call_jsonb(
         conn,
-        "select backoffice_get_tenant_detail(%s) as tenant_detail",
+        "select backoffice_get_tenant_detail(%s::uuid) as tenant_detail",
         (tenant_id,),
     )
     if not detail:
@@ -535,7 +535,7 @@ def adjust_tenant_tokens(
     result = _call_jsonb(
         conn,
         """
-        select backoffice_adjust_tenant_tokens(%s, %s, %s, %s, %s, %s::jsonb) as adjustment
+        select backoffice_adjust_tenant_tokens(%s::uuid, %s::uuid, %s::numeric, %s::text, %s::text, %s::jsonb) as adjustment
         """,
         (
             tenant_id,
@@ -582,7 +582,7 @@ def flag_tenant_for_deletion(
 
     result = _call_jsonb(
         conn,
-        "select backoffice_flag_tenant_for_deletion(%s, %s) as flag_result",
+        "select backoffice_flag_tenant_for_deletion(%s::uuid, %s::int) as flag_result",
         (tenant_id, purge_days),
     )
     if not isinstance(result, dict):
@@ -624,7 +624,7 @@ def restore_tenant(
 
     result = _call_jsonb(
         conn,
-        "select backoffice_restore_tenant(%s) as restore_result",
+        "select backoffice_restore_tenant(%s::uuid) as restore_result",
         (tenant_id,),
     )
     if not result:
@@ -689,7 +689,7 @@ def update_signup_settings(
         cur.execute(
             """
             select default_starter_tokens, allow_self_signup, updated_by, updated_at
-            from backoffice_update_signup_settings(%s, %s, %s)
+            from backoffice_update_signup_settings(%s::numeric, %s::boolean, %s::text)
             """,
             (tokens_param, allow_self_signup, staff.email),
         )
@@ -785,7 +785,7 @@ def purge_tenant(
 
     artifacts = _call_jsonb(
         conn,
-        "select backoffice_list_tenant_purge_artifacts(%s) as artifacts",
+        "select backoffice_list_tenant_purge_artifacts(%s::uuid) as artifacts",
         (tenant_id,),
     )
     artifacts = artifacts if isinstance(artifacts, dict) else {}
@@ -834,7 +834,7 @@ def purge_tenant(
 
     purge_result = _call_jsonb(
         conn,
-        "select backoffice_mark_tenant_purged(%s) as purge_result",
+        "select backoffice_mark_tenant_purged(%s::uuid) as purge_result",
         (tenant_id,),
     )
     if not purge_result:
@@ -879,7 +879,7 @@ def list_audit_log(
 ) -> list[dict[str, Any]]:
     payload = _call_jsonb(
         conn,
-        "select backoffice_list_audit_log(%s, %s) as audit_log",
+        "select backoffice_list_audit_log(%s::int, %s::uuid) as audit_log",
         (limit, target_tenant_id),
     )
     if isinstance(payload, list):

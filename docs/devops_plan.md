@@ -627,25 +627,29 @@ Day-0 intent, not a design:
 
 Prod uses `AUTH_MODE=auth0` and `BACKOFFICE_AUTH_MODE=auth0` (`devops/prod/.env`). Local Compose keeps `AUTH_MODE=dev_bypass`, `BACKOFFICE_AUTH_MODE=dev_bypass`, and matching `VITE_*_AUTH_MODE=dev_bypass` in `devops/local/.env` for zero-click header dev switching; Auth0 env keys are declared in both files for SPA builds and Management API scripts.
 
-**One-time Auth0 tenant setup:** `scripts/setup_auth0.py` (stdlib `urllib`, no secrets on stdout). Run after resolving management credentials:
+**One-time Auth0 tenant setup:** `scripts/setup_auth0.py` (stdlib `urllib`, no secrets on stdout). It accepts `--env {local,prod}` (defaults from `APP_ENV` when omitted) and `--wipe-dogfood` (destructive dogfood org reset; use only when intentionally re-establishing prod dogfood). Run after resolving management credentials for the target environment:
 
 ```bash
-eval "$(devops/resolve_secrets.sh local)" && ./scripts/setup_auth0.py
+eval "$(devops/resolve_secrets.sh local)" && ./scripts/setup_auth0.py --env local
+eval "$(devops/resolve_secrets.sh prod)" && ./scripts/setup_auth0.py --env prod --wipe-dogfood
 ```
 
 Requires resolved (non-`dl://`) `AUTH0_DOMAIN`, `AUTH0_MGMT_CLIENT_ID`, and `AUTH0_MGMT_CLIENT_SECRET`. Idempotently ensures:
 
 | Auth0 resource | Identifier / name |
 |---|---|
+| Tenant branding | `friendly_name = "AIOrg"`, `support_url = "https://aiorg.ceptionlabs.ai"` |
+| Universal Login | Custom `organization-selection` prompt text |
 | Customer API resource server | audience `https://api.aiorg.ceptionlabs.ai` |
 | Backoffice API resource server | audience `aiorg-backoffice` |
-| Customer SPA | `AIOrg Customer Web` — callbacks/origins `https://app.aiorg.ceptionlabs.ai`, `http://localhost:3000`, `http://127.0.0.1:3000`; `initiate_login_uri` `https://app.aiorg.ceptionlabs.ai` |
-| Backoffice SPA | `AIOrg Backoffice Web` — callbacks/origins `https://backoffice.aiorg.ceptionlabs.ai`, `http://localhost:3002`, `http://127.0.0.1:3002`; `initiate_login_uri` `https://backoffice.aiorg.ceptionlabs.ai` |
+| Customer SPA | `AIOrg Customer Web` — **local (`--env local`):** callbacks, allowed origins, and logout URLs include `https://app.aiorg.ceptionlabs.ai`, `http://localhost:3000`, `http://127.0.0.1:3000`; **prod (`--env prod`):** only `https://app.aiorg.ceptionlabs.ai` (omits `localhost` / `127.0.0.1`), matching `services/api/code/app.py` when `APP_ENV=prod`; `initiate_login_uri` `https://app.aiorg.ceptionlabs.ai` |
+| Backoffice SPA | `AIOrg Backoffice Web` — **local:** `https://backoffice.aiorg.ceptionlabs.ai`, `http://localhost:3002`, `http://127.0.0.1:3002`; **prod:** only `https://backoffice.aiorg.ceptionlabs.ai` (omits local dev hosts), same `APP_ENV=prod` alignment; `initiate_login_uri` `https://backoffice.aiorg.ceptionlabs.ai` |
 | Post-Login Action | `aiorg-enrich-token-claims` — namespaced claims under `https://aiorg.ceptionlabs.ai/` (`email`, `email_verified`, `name`, `groups`) on access tokens (`sub` and `org_id` remain native Auth0 claims) |
 | Database connection | `Username-Password-Authentication` — `options.disable_signup = true` (EA: no public DB signups); enabled on both SPA clients |
 | Dogfood Organization | slug `dogfood`, display name `AIOrg Dogfood`; enables the DB connection on the org |
+| Dogfood initial admin | User from `DOGFOOD_ADMIN_EMAIL` / `BACKOFFICE_STAFF_ALLOWLIST` added to the `dogfood` Organization and the `admins` RBAC group |
 
-When `ADMIN_DATABASE_URL` or `DATABASE_URL` is reachable, the script updates `tenants.auth0_org_id` for `slug = 'dogfood'`. Prints a single JSON summary (`customer_spa_client_id`, `backoffice_spa_client_id`, `dogfood_auth0_org_id`, …); never prints credentials or tokens.
+When `ADMIN_DATABASE_URL` or `DATABASE_URL` is reachable, the script updates `tenants.auth0_org_id` for `slug = 'dogfood'`. **`--wipe-dogfood`** invokes `reestablish_dogfood_tenant` (drops and recreates the dogfood org and related Auth0 state before re-applying the table above). Prod deploy can trigger the same path: `devops/prod/deploy.sh --reestablish-dogfood`. Prints a single JSON summary (`customer_spa_client_id`, `backoffice_spa_client_id`, `dogfood_auth0_org_id`, …); never prints credentials or tokens.
 
 **Runtime env (`devops/local/.env` and `devops/prod/.env`):**
 

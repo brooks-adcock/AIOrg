@@ -1244,7 +1244,7 @@ def execute_agent_run(
                             """
                             update agent_runs
                             set status = 'pending',
-                                run_after = now() + make_interval(secs => %s),
+                                run_after = now() + make_interval(secs => %s::double precision),
                                 error_message = %s,
                                 finished_at = null
                             where id = %s
