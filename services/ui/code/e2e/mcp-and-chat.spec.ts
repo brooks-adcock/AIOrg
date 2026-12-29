@@ -1,6 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto'
 
-import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test'
+import {
+  test,
+  expect,
+  type APIRequestContext,
+  type Locator,
+  type Page,
+  type Route,
+} from '@playwright/test'
 
 test.setTimeout(120_000)
 
@@ -69,17 +76,31 @@ async function installDevIdentityRoute(
   })
 }
 
+async function injectChatDeterministicHeader(route: Route): Promise<void> {
+  if (route.request().method() !== 'POST') {
+    await route.continue()
+    return
+  }
+  const headers = {
+    ...route.request().headers(),
+    'X-Chat-Deterministic': '1',
+  }
+  await route.continue({ headers })
+}
+
 async function installChatDeterministicRoute(page: Page): Promise<void> {
-  await page.route('**/v1/chat/threads/*/messages', async (route) => {
+  await page.route('**/v1/chat/threads/*/messages', injectChatDeterministicHeader)
+  await page.route('**/v1/chat/threads/*/turns', async (route) => {
     if (route.request().method() !== 'POST') {
       await route.continue()
       return
     }
-    const headers = {
-      ...route.request().headers(),
-      'X-Chat-Deterministic': '1',
+    const pathname = new URL(route.request().url()).pathname
+    if (!pathname.endsWith('/turns')) {
+      await route.continue()
+      return
     }
-    await route.continue({ headers })
+    await injectChatDeterministicHeader(route)
   })
 }
 
@@ -589,7 +610,14 @@ test.describe('Docked chat sidebar & NodeDrawer coexistence', () => {
     expect(activeThread?.id).toBeTruthy()
     threadIds.push(activeThread.id)
 
+    const newThreadCreated = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST' &&
+        new URL(res.url()).pathname.endsWith('/v1/chat/threads') &&
+        res.status() === 201,
+    )
     await sidebar.getByRole('button', { name: 'New chat' }).click()
+    await newThreadCreated
 
     await sendChatMessage(page, 'Thread B seed message for history')
     await waitForChatIdle(page)
@@ -627,5 +655,59 @@ test.describe('Docked chat sidebar & NodeDrawer coexistence', () => {
       page.getByText('Ask about your org, request changes, or explore CRM and reports.'),
     ).toBeVisible()
     await expect(sidebar.getByText(/^@/)).toBeVisible()
+  })
+
+  test('async POST /turns renders worker reply; Stop posts /cancel and returns idle', async ({
+    page,
+  }) => {
+    let holdTurnDelivery = true
+
+    await page.route('**/v1/chat/threads/*/turns/*/**', async (route) => {
+      const url = route.request().url()
+      const isEvents = url.includes('/events')
+      const isStream = url.includes('/stream')
+      if ((isEvents || isStream) && holdTurnDelivery) {
+        await expect
+          .poll(() => holdTurnDelivery, { timeout: 120_000 })
+          .toBe(false)
+      }
+      await route.continue()
+    })
+
+    await waitForOperationalMap(page)
+    await openChatViaShortcut(page)
+    const sidebar = chatSidebar(page)
+
+    const turnStarted = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST' &&
+        res.url().includes('/v1/chat/threads/') &&
+        new URL(res.url()).pathname.endsWith('/turns') &&
+        res.status() === 202,
+    )
+
+    void sendChatMessage(page, 'Show me the org graph')
+    await turnStarted
+
+    const stopBtn = page.getByTestId('chat-stop-btn')
+    await expect(stopBtn).toBeVisible({ timeout: 30_000 })
+
+    const cancelPosted = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'POST' &&
+        res.url().includes('/cancel') &&
+        res.status() === 200,
+    )
+
+    await stopBtn.click()
+    await cancelPosted
+
+    holdTurnDelivery = false
+    await waitForChatIdle(page)
+
+    await expect(page.getByTestId('chat-error')).toHaveCount(0)
+    await expect(sidebar.getByText(/get_org_graph|Graph|org/i).first()).toBeVisible({
+      timeout: 60_000,
+    })
   })
 })

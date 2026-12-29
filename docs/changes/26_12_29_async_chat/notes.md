@@ -12,3 +12,11 @@
 - `ChatEventsApi` (`aiorg-prod-chat-events`) and `ChatEventsNamespace` (`chat`) reference `ChatEventsAuthLambda:live` for `AWS_LAMBDA` auth and enable `AWS_IAM` auth for `appsync:EventPublish`.
 - `ApiLambda` and `WorkerLambda` receive `APPSYNC_EVENTS_HTTP_DOMAIN = chat_events_api.attr_dns_http` and `APPSYNC_EVENTS_REALTIME_DOMAIN = chat_events_api.attr_dns_realtime`.
 - This guarantees a strictly acyclic CloudFormation graph (`ChatEventsAuthLambda -> ChatEventsApi -> ApiLambda / WorkerLambda`).
+
+## Build & Verification Findings
+- **Local worker `specialist_agents` mount:** Added `./api/code/specialist_agents:/app/shared/specialist_agents` to `services/docker-compose.dev.yml` (and declared in `change_contract.json`) so local worker turns can run SME graph impact evaluation with full prod parity.
+- **Postgres `tenants` lock ordering:** Separated `usage_meter.record` / `record_compute` into its own DB transaction after message/thread persistence in `execute_queued_chat_turn` (`services/api/code/aiorg/chat/turn.py`), preventing `FOR KEY SHARE` -> `FOR UPDATE` deadlocks on `tenants` during concurrent turn completion.
+- **Terminal `done` event atomicity & dedup safety:** Emitted `ui_effects`, `usage_snapshot`, and `done` (flushed to `chat_turn_events`) *before* calling `complete_chat_turn` (`status='succeeded'|'cancelled'`), and omitted `seq` on synthetic terminal fallbacks in `services/ui/code/src/components/chat/chat-api.ts` so `seenSeqs` deduplication can never drop a synthetic `done`/`error` frame.
+- **PL/pgSQL `fail_stale_chat_turns`:** Used `ON CONFLICT ON CONSTRAINT chat_turn_events_pkey DO NOTHING` in `015_async_chat_turns.sql` to avoid PL/pgSQL `RETURNS TABLE` `turn_id` column ambiguity.
+- **UI Vitest scope:** Configured `"test": "vitest run src"` in `services/ui/code/package.json` so Vitest runs only unit tests under `src/` and does not collect Playwright specs under `e2e/`.
+

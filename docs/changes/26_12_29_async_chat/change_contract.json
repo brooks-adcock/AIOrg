@@ -50,6 +50,7 @@
       "services/api/code/handlers/chat.py",
       "services/worker/requirements.txt",
       "services/worker/code/main.py",
+      "services/docker-compose.dev.yml",
       "devops/local/.env",
       "services/api/code/tests/test_chat.py",
       "services/api/code/tests/test_devops_aws_runtime.py",

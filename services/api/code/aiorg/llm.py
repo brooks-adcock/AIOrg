@@ -6,10 +6,10 @@ import functools
 import json
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 
@@ -115,10 +115,28 @@ class LlmResponse:
     stop_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class LlmStreamEvent:
+    kind: Literal["thinking_delta", "text_delta", "response"]
+    text: str = ""
+    response: LlmResponse | None = None
+
+
+def _default_invoke_stream(provider: Any, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+    resp = provider.invoke(request)
+    if resp.thinking:
+        yield LlmStreamEvent(kind="thinking_delta", text=resp.thinking)
+    if resp.text and not resp.tool_calls:
+        yield LlmStreamEvent(kind="text_delta", text=resp.text)
+    yield LlmStreamEvent(kind="response", response=resp)
+
+
 class LlmProvider(Protocol):
     def list_models(self) -> list[dict[str, str]]: ...
 
     def invoke(self, request: LlmRequest) -> LlmResponse: ...
+
+    def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]: ...
 
 
 class LlmRuntime(Protocol):
@@ -608,6 +626,9 @@ class AnthropicProvider:
             stop_reason=payload.get("stop_reason"),
         )
 
+    def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        yield from _default_invoke_stream(self, request)
+
 
 class GeminiProvider:
     def __init__(
@@ -720,6 +741,9 @@ class GeminiProvider:
             thinking="".join(thinking_parts),
         )
 
+    def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        yield from _default_invoke_stream(self, request)
+
 
 class DirectApiRouterProvider:
     def __init__(self, providers: list[LlmProvider] | None = None) -> None:
@@ -779,6 +803,26 @@ class DirectApiRouterProvider:
             )
         return provider.invoke(request)
 
+    def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        provider, model_id = self._provider_for_model(request.model)
+        if model_id != request.model:
+            request = LlmRequest(
+                model=model_id,
+                system=request.system,
+                messages=request.messages,
+                allow_internet_access=request.allow_internet_access,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
+                output_schema=request.output_schema,
+                metadata=request.metadata,
+                tools=request.tools,
+            )
+        stream_fn = getattr(provider, "invoke_stream", None)
+        if callable(stream_fn):
+            yield from stream_fn(request)
+        else:
+            yield from _default_invoke_stream(provider, request)
+
 
 _BEDROCK_MODEL_PREFIXES = (
     "us.",
@@ -815,7 +859,7 @@ class BedrockConverseProvider:
             if entry["provider"] == "anthropic"
         ]
 
-    def invoke(self, request: LlmRequest) -> LlmResponse:
+    def _build_converse_kwargs(self, request: LlmRequest) -> dict[str, Any]:
         model_map = _bedrock_model_map()
         if request.model in model_map:
             mapped_id = model_map[request.model]
@@ -864,8 +908,14 @@ class BedrockConverseProvider:
             converse_kwargs["additionalModelRequestFields"] = {
                 "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
             }
-        payload = self._client.converse(**converse_kwargs)
-        content = payload["output"]["message"]["content"]
+        return converse_kwargs
+
+    def _response_from_converse_payload(
+        self,
+        request: LlmRequest,
+        payload: dict[str, Any],
+    ) -> LlmResponse:
+        content = (payload.get("output") or {}).get("message", {}).get("content") or []
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         tool_calls: list[LlmToolCall] = []
@@ -915,6 +965,151 @@ class BedrockConverseProvider:
             tool_calls=tuple(tool_calls),
             thinking="".join(thinking_parts),
             stop_reason=payload.get("stopReason"),
+        )
+
+    def invoke(self, request: LlmRequest) -> LlmResponse:
+        payload = self._client.converse(**self._build_converse_kwargs(request))
+        return self._response_from_converse_payload(request, payload)
+
+    def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        if not callable(getattr(self._client, "converse_stream", None)):
+            yield from _default_invoke_stream(self, request)
+            return
+
+        stream_resp = self._client.converse_stream(**self._build_converse_kwargs(request))
+        blocks: dict[int, dict[str, Any]] = {}
+        stop_reason: str | None = None
+        usage: dict[str, Any] = {}
+
+        def _ensure_text_block(index: int) -> None:
+            block = blocks.get(index)
+            if block is None or block.get("kind") != "text":
+                blocks[index] = {"kind": "text", "text_parts": []}
+
+        for event in stream_resp.get("stream") or ():
+            if not isinstance(event, dict):
+                continue
+            if "contentBlockStart" in event:
+                start_payload = event.get("contentBlockStart") or {}
+                start = start_payload.get("start") or {}
+                index = int(
+                    start_payload.get(
+                        "contentBlockIndex",
+                        event.get("contentBlockIndex", 0),
+                    ),
+                )
+                if "toolUse" in start:
+                    tool_start = start["toolUse"] or {}
+                    blocks[index] = {
+                        "kind": "toolUse",
+                        "toolUseId": tool_start.get("toolUseId", ""),
+                        "name": tool_start.get("name", ""),
+                        "input_parts": [],
+                    }
+                continue
+            if "contentBlockDelta" in event:
+                delta_payload = event.get("contentBlockDelta") or {}
+                delta = delta_payload.get("delta") or {}
+                index = int(
+                    delta_payload.get(
+                        "contentBlockIndex",
+                        event.get("contentBlockIndex", 0),
+                    ),
+                )
+                if "text" in delta:
+                    _ensure_text_block(index)
+                    chunk = str(delta.get("text") or "")
+                    blocks[index]["text_parts"].append(chunk)
+                    if chunk:
+                        yield LlmStreamEvent(kind="text_delta", text=chunk)
+                if "reasoningContent" in delta:
+                    reasoning_delta = delta["reasoningContent"] or {}
+                    if (
+                        index not in blocks
+                        or blocks[index].get("kind") != "reasoningContent"
+                    ):
+                        blocks[index] = {
+                            "kind": "reasoningContent",
+                            "text_parts": [],
+                            "signature_parts": [],
+                            "redacted_content": None,
+                        }
+                    if "text" in reasoning_delta:
+                        chunk = str(reasoning_delta.get("text") or "")
+                        blocks[index]["text_parts"].append(chunk)
+                        if chunk:
+                            yield LlmStreamEvent(kind="thinking_delta", text=chunk)
+                    if "signature" in reasoning_delta:
+                        blocks[index]["signature_parts"].append(
+                            str(reasoning_delta.get("signature") or ""),
+                        )
+                    if "redactedContent" in reasoning_delta:
+                        blocks[index]["redacted_content"] = reasoning_delta[
+                            "redactedContent"
+                        ]
+                if "toolUse" in delta:
+                    tool_delta = delta["toolUse"] or {}
+                    block = blocks.get(index)
+                    if block and block.get("kind") == "toolUse":
+                        block["input_parts"].append(str(tool_delta.get("input", "")))
+                continue
+            if "messageStop" in event:
+                stop_reason = (event.get("messageStop") or {}).get("stopReason")
+                continue
+            if "metadata" in event:
+                meta_usage = (event.get("metadata") or {}).get("usage")
+                if isinstance(meta_usage, dict):
+                    usage = meta_usage
+
+        content: list[dict[str, Any]] = []
+        for index in sorted(blocks.keys()):
+            block = blocks[index]
+            kind = block.get("kind")
+            if kind == "text":
+                content.append({"text": "".join(block.get("text_parts") or [])})
+            elif kind == "reasoningContent":
+                if block.get("redacted_content") is not None:
+                    content.append(
+                        {
+                            "reasoningContent": {
+                                "redactedContent": block["redacted_content"],
+                            },
+                        },
+                    )
+                else:
+                    reasoning_text: dict[str, Any] = {
+                        "text": "".join(block.get("text_parts") or []),
+                    }
+                    signature = "".join(block.get("signature_parts") or [])
+                    if signature:
+                        reasoning_text["signature"] = signature
+                    content.append({"reasoningContent": {"reasoningText": reasoning_text}})
+            elif kind == "toolUse":
+                input_str = "".join(block.get("input_parts") or [])
+                try:
+                    parsed_input = json.loads(input_str) if input_str.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_input = {}
+                if not isinstance(parsed_input, dict):
+                    parsed_input = {}
+                content.append(
+                    {
+                        "toolUse": {
+                            "toolUseId": block.get("toolUseId", ""),
+                            "name": block.get("name", ""),
+                            "input": parsed_input,
+                        },
+                    },
+                )
+
+        raw = {
+            "output": {"message": {"role": "assistant", "content": content}},
+            "stopReason": stop_reason,
+            "usage": usage,
+        }
+        yield LlmStreamEvent(
+            kind="response",
+            response=self._response_from_converse_payload(request, raw),
         )
 
 
@@ -1126,6 +1321,9 @@ def _synthesize_local_tool_result(
 class LocalDeterministicProvider:
     def list_models(self) -> list[dict[str, str]]:
         return list(MODEL_CATALOG)
+
+    def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
+        yield from _default_invoke_stream(self, request)
 
     def invoke(self, request: LlmRequest) -> LlmResponse:
         spec = _model_spec(request.model)

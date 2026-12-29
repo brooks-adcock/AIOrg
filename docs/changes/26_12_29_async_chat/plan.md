@@ -8,7 +8,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
 
 ### Milestone 1: Database Migration (`015_async_chat_turns.sql`), Secrets, `AuthContext` Snapshot & Turn Store / Event Bus
 
-#### Task 1.1 (Impl Delegee) — Schema, Platform Secret, `AuthContext` Snapshot & Chat Store / Event Bus
+#### Task 1.1 (Impl Delegee) ✅ — Schema, Platform Secret, `AuthContext` Snapshot & Chat Store / Event Bus
 - **Depends on:** none
 - **Files:**
   - `services/db/migrations/015_async_chat_turns.sql`
@@ -33,7 +33,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
   - Extend `services/api/code/aiorg/chat/store.py` with `ChatTurnConflictError`, `create_queued_turn`, `get_chat_turn`, `claim_chat_turn_by_id`, `claim_ready_chat_turns_batch`, `list_orphaned_queued_turns_batch`, `fail_stale_turns_batch`, `append_turn_events`, `list_turn_events_after`, `request_cancel_turn`, `is_turn_cancel_requested`, `complete_chat_turn`, `fail_chat_turn`, and `active_turn`/`realtime` hydration on `get_thread`.
 - **Test criteria:** Migration applies cleanly twice (idempotent) on Postgres 17; `app_user` RLS isolates `chat_turns` and `chat_turn_events`; `AuthContext` snapshot round-trip preserves `group_ids` and `can_manage_secrets=False`.
 
-#### Task 1.2 (Test Delegee) — Migration, Store, `AuthContext` Snapshot & Event Bus Unit/Integration Tests
+#### Task 1.2 (Test Delegee) ✅ — Migration, Store, `AuthContext` Snapshot & Event Bus Unit/Integration Tests
 - **Depends on:** Task 1.1
 - **Files:**
   - `services/api/code/tests/test_chat.py`
@@ -47,7 +47,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
 
 ### Milestone 2: Streaming LLM Provider, Worker Turn Execution & Async Chat API Endpoints
 
-#### Task 2.1A (Impl Delegee) — Streaming LLM (`converse_stream`) & Async Turn Runner
+#### Task 2.1A (Impl Delegee) ✅ — Streaming LLM (`converse_stream`) & Async Turn Runner
 - **Depends on:** Task 1.2
 - **Files:**
   - `services/api/code/aiorg/llm.py`
@@ -63,7 +63,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
   - Re-export new async turn functions in `services/api/code/aiorg/chat/__init__.py`.
 - **Test criteria:** Multi-turn Bedrock `converse_stream` preserves `reasoningContent.signature` into iteration 2; `execute_queued_chat_turn` completes multi-tool batches and halts cooperatively on cancel.
 
-#### Task 2.1B (Impl Delegee) — Queue Dispatcher, AppSync Authorizer, FastAPI Routes & Local Worker
+#### Task 2.1B (Impl Delegee) ✅ — Queue Dispatcher, AppSync Authorizer, FastAPI Routes & Local Worker
 - **Depends on:** Task 2.1A
 - **Files:**
   - `services/api/code/aiorg/aws_runtime.py`
@@ -71,6 +71,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
   - `services/api/code/handlers/chat.py`
   - `services/worker/requirements.txt`
   - `services/worker/code/main.py`
+  - `services/docker-compose.dev.yml`
   - `devops/local/.env`
 - **Scope:**
   - Extend `services/api/code/aiorg/aws_runtime.py`: preserve existing `"agent_run"` and `"tenant_purge"` kinds and plain-dict envelopes; add `"chat_turn"` kind with `chat_turn_id` / `thread_id`; add `enqueue_chat_turn`; in `dispatch_due_work`, call `fail_stale_turns_batch()` and `list_orphaned_queued_turns_batch()` (re-enqueueing without flipping `'queued' -> 'running'`); in `handle_sqs_message`, route `kind == "chat_turn"` to `execute_queued_chat_turn`.
@@ -89,7 +90,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
   - Set `WORKER_POLL_INTERVAL_SECONDS=0.5` in `devops/local/.env` for responsive local chat turn pickup.
 - **Test criteria:** Local `worker` container builds and starts without import errors; `POST /turns` returns `202` and local worker executes turns end-to-end.
 
-#### Task 2.2 (Test Delegee) — Backend Integration, Streaming, Cancellation & Authorizer Tests
+#### Task 2.2 (Test Delegee) ✅ — Backend Integration, Streaming, Cancellation & Authorizer Tests
 - **Depends on:** Task 2.1B
 - **Files:**
   - `services/api/code/tests/test_chat.py`
@@ -111,7 +112,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
 
 ### Milestone 3: AWS CDK AppSync Events Infrastructure & IAM Policies
 
-#### Task 3.1 (Impl Delegee) — CDK L2 `EventApi`, Authorizer Lambda, IAM Policies & Deploy/Verify Scripts
+#### Task 3.1 (Impl Delegee) ✅ — CDK L2 `EventApi`, Authorizer Lambda, IAM Policies & Deploy/Verify Scripts
 - **Depends on:** Task 2.2
 - **Files:**
   - `devops/prod/cdk/stacks/aiorg_stack.py`
@@ -134,7 +135,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
   - Update `devops/prod/deploy.sh` (`run_backend_shift`) to shift `aiorg-chat-events-auth-lambda` `:live` atomically, and `devops/prod/verify.sh` to verify `aiorg-chat-events-auth-lambda` (not in VPC) and `aiorg-prod-chat-events`.
 - **Test criteria:** `cdk synth --no-lookups --quiet` succeeds with zero circular dependencies and `bash -n` passes on `deploy.sh` / `verify.sh`.
 
-#### Task 3.2 (Test Delegee) — CDK Synthesis & IAM Policy Assertions
+#### Task 3.2 (Test Delegee) ✅ — CDK Synthesis & IAM Policy Assertions
 - **Depends on:** Task 3.1
 - **Files:**
   - `services/api/code/tests/test_cdk_stack_and_ci.py`
@@ -147,7 +148,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
 
 ### Milestone 4: SPA AppSync Events Client (`aws-amplify`), Catch-Up & Stop Button
 
-#### Task 4.1 (Impl Delegee) — `aws-amplify` Events Client, Chat API & Sidebar UI
+#### Task 4.1 (Impl Delegee) ✅ — `aws-amplify` Events Client, Chat API & Sidebar UI
 - **Depends on:** Task 2.2
 - **Files:**
   - `services/ui/code/package.json`
@@ -162,7 +163,7 @@ Per `.agents/skills/source-command-change-groom/SKILL.md`, implementation and te
   - Update `chat-sidebar.tsx` to use `startChatTurn` + `subscribeChatTurnEvents`, hydrate & reconnect `active_turn` on thread load, and render the **Stop** button (`data-testid="chat-stop-btn"`) while streaming.
 - **Test criteria:** `npm --prefix services/ui/code run lint && npm --prefix services/ui/code run build` passes with 0 errors and 0 token violations.
 
-#### Task 4.2 (Test Delegee) — Frontend Unit Tests (`vitest`) & Playwright E2E Tests
+#### Task 4.2 (Test Delegee) ✅ — Frontend Unit Tests (`vitest`) & Playwright E2E Tests
 - **Depends on:** Task 4.1
 - **Files:**
   - `services/ui/code/src/components/chat/chat-api.test.ts`

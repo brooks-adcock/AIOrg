@@ -37,6 +37,45 @@ class AuthContext:
     def is_tenant_admin(self) -> bool:
         return self.is_admin
 
+    def to_snapshot(self) -> dict[str, Any]:
+        return {
+            "tenant_id": str(self.tenant_id),
+            "actor_id": self.actor_id,
+            "tenant_slug": self.tenant_slug,
+            "mode": self.mode,
+            "group_ids": [str(g) for g in self.group_ids],
+            "group_slugs": list(self.group_slugs),
+            "is_admin": self.is_admin,
+            "can_manage_secrets": self.can_manage_secrets,
+            "token_scope": self.token_scope,
+            "auth_channel": self.auth_channel,
+            "email": self.email,
+            "display_name": self.display_name,
+        }
+
+    @classmethod
+    def from_snapshot(cls, data: dict[str, Any]) -> AuthContext:
+        tenant_raw = data.get("tenant_id")
+        actor_id = data.get("actor_id")
+        if not tenant_raw or not actor_id:
+            raise ValueError("auth snapshot requires tenant_id and actor_id")
+        group_ids_raw = data.get("group_ids") or []
+        group_slugs_raw = data.get("group_slugs") or []
+        return cls(
+            tenant_id=UUID(str(tenant_raw)),
+            actor_id=str(actor_id),
+            tenant_slug=str(data.get("tenant_slug") or ""),
+            mode=str(data.get("mode") or "snapshot"),
+            group_ids=tuple(UUID(str(g)) for g in group_ids_raw),
+            group_slugs=tuple(str(s) for s in group_slugs_raw),
+            is_admin=bool(data.get("is_admin", False)),
+            can_manage_secrets=bool(data.get("can_manage_secrets", False)),
+            token_scope=str(data.get("token_scope") or "read_only"),
+            auth_channel=str(data.get("auth_channel") or "session"),
+            email=data.get("email"),
+            display_name=data.get("display_name"),
+        )
+
 
 @dataclass(frozen=True)
 class OnboardingPrincipal:

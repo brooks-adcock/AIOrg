@@ -13,6 +13,7 @@ import {
   Loader2Icon,
   PlusIcon,
   SendIcon,
+  SquareIcon,
   Trash2Icon,
   XIcon,
 } from 'lucide-react'
@@ -34,12 +35,14 @@ import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 
 import {
+  cancelChatTurn,
   createChatThread,
   deleteChatThread,
   fetchChatModels,
   getChatThread,
   listChatThreads,
-  streamChatTurn,
+  startChatTurn,
+  subscribeChatTurnEvents,
 } from './chat-api'
 import { QuickActionCard } from './chat-cards'
 import { SimpleMarkdown } from './chat-markdown'
@@ -47,8 +50,10 @@ import {
   DEFAULT_CHAT_MODEL,
   threadLabel,
   type ChatMessage,
+  type ChatRealtimeSubscription,
   type ChatSidebarProps,
   type ChatStreamEvent,
+  type ChatTurnRecord,
   type ChatUiContext,
   type ChatUiEffects,
   type LiveToolCall,
@@ -112,6 +117,8 @@ export function ChatSidebar({
   const [refPickerOpen, setRefPickerOpen] = useState(false)
   const [usage, setUsage] = useState<UsageSnapshot | null>(null)
   const [streaming, setStreaming] = useState(false)
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
+  const [cancelling, setCancelling] = useState(false)
   const [streamingText, setStreamingText] = useState('')
   const [streamingThinking, setStreamingThinking] = useState('')
   const [streamingTools, setStreamingTools] = useState<LiveToolCall[]>([])
@@ -121,14 +128,41 @@ export function ChatSidebar({
   const scrollAnchorRef = useRef<HTMLDivElement>(null)
   const streamAbortRef = useRef<AbortController | null>(null)
 
-  const abortActiveStream = useCallback(() => {
-    streamAbortRef.current?.abort()
-    streamAbortRef.current = null
+  const clearStreamingState = useCallback(() => {
     setStreaming(false)
+    setActiveTurnId(null)
+    setCancelling(false)
     setStreamingText('')
     setStreamingThinking('')
     setStreamingTools([])
     setStreamingCards([])
+  }, [])
+
+  const abortActiveStream = useCallback(() => {
+    streamAbortRef.current?.abort()
+    streamAbortRef.current = null
+    clearStreamingState()
+  }, [clearStreamingState])
+
+  const hydrateActiveTurn = useCallback((turn: ChatTurnRecord) => {
+    setStreamingText(turn.streamed_text ?? '')
+    const thinking = (turn.thinking_steps ?? [])
+      .map((step) => step.text ?? '')
+      .filter(Boolean)
+      .join('\n\n')
+    setStreamingThinking(thinking)
+    setStreamingTools(
+      (turn.tool_calls ?? []).map((tc, index) => ({
+        id: String(tc.tool_call_id ?? tc.name ?? index),
+        name: tc.name,
+        status: tc.ok === false ? ('error' as const) : ('done' as const),
+        summary: tc.summary,
+      })),
+    )
+    setStreamingCards(turn.ui_cards ?? [])
+    if (turn.usage) {
+      setUsage(turn.usage)
+    }
   }, [])
 
   useEffect(() => {
@@ -195,6 +229,114 @@ export function ChatSidebar({
     scrollToBottom()
   }, [messages, streamingText, streamingThinking, streamingCards, chatError, scrollToBottom])
 
+  const attachTurnSubscription = useCallback(
+    async (
+      threadId: string,
+      turnId: string,
+      realtime: ChatRealtimeSubscription,
+      afterSeq: number,
+      controller: AbortController,
+    ) => {
+      const handleStreamEvent = (evt: ChatStreamEvent) => {
+        if (controller.signal.aborted) return
+        switch (evt.type) {
+          case 'thinking_delta':
+            setStreamingThinking((prev) => prev + evt.text)
+            break
+          case 'tool_call_start': {
+            const id = String(evt.tool_call_id ?? evt.name ?? '')
+            const name = String(evt.name ?? 'tool')
+            setStreamingTools((prev) => [
+              ...prev.filter((t) => t.id !== id),
+              { id, name, status: 'running' },
+            ])
+            break
+          }
+          case 'tool_call_result': {
+            const id = String(evt.tool_call_id ?? evt.name ?? '')
+            const ok = evt.ok !== false
+            setStreamingTools((prev) =>
+              prev.map((t) =>
+                t.id === id
+                  ? {
+                      ...t,
+                      status: ok ? 'done' : 'error',
+                      summary: typeof evt.summary === 'string' ? evt.summary : t.summary,
+                    }
+                  : t,
+              ),
+            )
+            break
+          }
+          case 'ui_card':
+            setStreamingCards((prev) => [...prev, evt.card])
+            break
+          case 'text_delta':
+            setStreamingText((prev) => prev + evt.text)
+            break
+          case 'ui_effects':
+            handleUiEffects(evt.effects)
+            break
+          case 'usage_snapshot':
+            setUsage(evt.usage)
+            break
+          case 'error':
+            clearStreamingState()
+            setChatError(
+              typeof evt.detail === 'string' && evt.detail.trim()
+                ? evt.detail
+                : 'Chat request failed.',
+            )
+            break
+          case 'done': {
+            clearStreamingState()
+            if (evt.message) {
+              const assistant = evt.message
+              setMessages((prev) => {
+                if (prev.some((m) => m.id === assistant.id)) return prev
+                return [...prev, assistant]
+              })
+            }
+            if (evt.thread) {
+              const thread = evt.thread
+              setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)])
+              setUsage({
+                saturation_pct: thread.saturation_pct,
+                recommend_new_chat: thread.recommend_new_chat,
+                context_tokens: thread.context_tokens,
+              })
+            } else {
+              void refreshThreads()
+            }
+            setReferencedThreads([])
+            break
+          }
+        }
+      }
+
+      try {
+        await subscribeChatTurnEvents({
+          threadId,
+          turnId,
+          realtime,
+          afterSeq,
+          signal: controller.signal,
+          onEvent: handleStreamEvent,
+        })
+      } catch (err) {
+        if (isAbortError(err) || controller.signal.aborted) return
+        clearStreamingState()
+        setChatError(errorMessage(err, 'Failed to receive chat response.'))
+      } finally {
+        setCancelling(false)
+        if (streamAbortRef.current === controller) {
+          streamAbortRef.current = null
+        }
+      }
+    },
+    [clearStreamingState, handleUiEffects, refreshThreads],
+  )
+
   const loadThread = useCallback(
     async (threadId: string) => {
       abortActiveStream()
@@ -212,11 +354,30 @@ export function ChatSidebar({
           context_tokens: data.context_tokens,
         })
         setReferencedThreads([])
+
+        const activeTurn = data.active_turn
+        if (
+          activeTurn &&
+          (activeTurn.status === 'queued' || activeTurn.status === 'running')
+        ) {
+          hydrateActiveTurn(activeTurn)
+          setStreaming(true)
+          setActiveTurnId(activeTurn.id)
+          const controller = new AbortController()
+          streamAbortRef.current = controller
+          void attachTurnSubscription(
+            threadId,
+            activeTurn.id,
+            data.realtime ?? { mode: 'sse', channel: '' },
+            activeTurn.last_seq ?? 0,
+            controller,
+          )
+        }
       } catch (err) {
         setChatError(errorMessage(err, 'Failed to load chat thread.'))
       }
     },
-    [abortActiveStream, availableModels],
+    [abortActiveStream, attachTurnSubscription, availableModels, hydrateActiveTurn],
   )
 
   const createThread = useCallback(
@@ -234,6 +395,7 @@ export function ChatSidebar({
 
   const startNewChat = useCallback(async () => {
     abortActiveStream()
+    setActiveThreadId(null)
     setMessages([])
     setReferencedThreads([])
     setUsage(null)
@@ -259,13 +421,15 @@ export function ChatSidebar({
       return
     }
     abortActiveStream()
-    const prev = threads.find((t) => t.id === activeThreadId)
+    const prevThreadId = activeThreadId
+    const prev = threads.find((t) => t.id === prevThreadId)
+    setActiveThreadId(null)
+    setMessages([])
     setChatError(null)
     try {
-      const thread = await createThread({ parent_thread_id: activeThreadId })
+      const thread = await createThread({ parent_thread_id: prevThreadId })
       if (!thread.id) return
       setActiveThreadId(thread.id)
-      setMessages([])
       setReferencedThreads(prev ? [{ id: prev.id, title: threadLabel(prev) }] : [])
       setUsage({
         saturation_pct: thread.saturation_pct,
@@ -336,6 +500,7 @@ export function ChatSidebar({
     setMessages((prev) => [...prev, optimisticUser])
     setInput('')
     setStreaming(true)
+    setActiveTurnId(null)
     setStreamingText('')
     setStreamingThinking('')
     setStreamingTools([])
@@ -358,73 +523,7 @@ export function ChatSidebar({
         setActiveThreadId(threadId)
       }
 
-      const streamResult: {
-        doneMessage: ChatMessage | null
-        doneThread: ThreadSummary | null
-        streamError: string | null
-      } = {
-        doneMessage: null,
-        doneThread: null,
-        streamError: null,
-      }
-
-      const handleEvent = (evt: ChatStreamEvent) => {
-        if (controller.signal.aborted) return
-        switch (evt.type) {
-          case 'thinking_delta':
-            setStreamingThinking((prev) => (prev ? `${prev}\n\n${evt.text}` : evt.text))
-            break
-          case 'tool_call_start': {
-            const id = String(evt.tool_call_id ?? evt.name ?? '')
-            const name = String(evt.name ?? 'tool')
-            setStreamingTools((prev) => [
-              ...prev.filter((t) => t.id !== id),
-              { id, name, status: 'running' },
-            ])
-            break
-          }
-          case 'tool_call_result': {
-            const id = String(evt.tool_call_id ?? evt.name ?? '')
-            const ok = evt.ok !== false
-            setStreamingTools((prev) =>
-              prev.map((t) =>
-                t.id === id
-                  ? {
-                      ...t,
-                      status: ok ? 'done' : 'error',
-                      summary: typeof evt.summary === 'string' ? evt.summary : t.summary,
-                    }
-                  : t,
-              ),
-            )
-            break
-          }
-          case 'ui_card':
-            setStreamingCards((prev) => [...prev, evt.card])
-            break
-          case 'text_delta':
-            setStreamingText((prev) => prev + evt.text)
-            break
-          case 'ui_effects':
-            handleUiEffects(evt.effects)
-            break
-          case 'usage_snapshot':
-            setUsage(evt.usage)
-            break
-          case 'error':
-            streamResult.streamError =
-              typeof evt.detail === 'string' && evt.detail.trim()
-                ? evt.detail
-                : 'Chat request failed.'
-            break
-          case 'done':
-            if (evt.message) streamResult.doneMessage = evt.message
-            if (evt.thread) streamResult.doneThread = evt.thread
-            break
-        }
-      }
-
-      await streamChatTurn(
+      const res = await startChatTurn(
         threadId,
         {
           message: text,
@@ -432,69 +531,45 @@ export function ChatSidebar({
           ui_context: uiContext,
           referenced_thread_ids: referencedIds,
         },
-        handleEvent,
         controller.signal,
       )
 
       if (controller.signal.aborted) return
 
-      setStreaming(false)
-      setStreamingText('')
-      setStreamingThinking('')
-      setStreamingTools([])
-      setStreamingCards([])
+      setMessages((prev) =>
+        prev.map((m) => (m.id === optimisticUser.id ? res.user_message : m)),
+      )
+      setActiveTurnId(res.turn.id)
 
-      if (streamResult.streamError) {
-        rollbackOptimistic()
-        setChatError(streamResult.streamError)
-        return
-      }
-      const finalAssistant = streamResult.doneMessage
-      if (!finalAssistant) {
-        rollbackOptimistic()
-        setChatError('No reply received from assistant.')
-        return
-      }
-
-      setReferencedThreads([])
-      setMessages((prev) => [...prev, finalAssistant])
-
-      const finalThread = streamResult.doneThread
-      if (finalThread) {
-        setThreads((prev) => [finalThread, ...prev.filter((t) => t.id !== finalThread.id)])
-        setUsage({
-          saturation_pct: finalThread.saturation_pct,
-          recommend_new_chat: finalThread.recommend_new_chat,
-          context_tokens: finalThread.context_tokens,
-        })
-      } else {
-        void refreshThreads()
-      }
+      await attachTurnSubscription(threadId, res.turn.id, res.realtime, 0, controller)
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted) return
-      setStreaming(false)
-      setStreamingText('')
-      setStreamingThinking('')
-      setStreamingTools([])
-      setStreamingCards([])
+      clearStreamingState()
       rollbackOptimistic()
       setChatError(errorMessage(err, 'Failed to send chat message.'))
-    } finally {
-      if (streamAbortRef.current === controller) {
-        streamAbortRef.current = null
-      }
     }
   }, [
     activeThreadId,
+    attachTurnSubscription,
+    clearStreamingState,
     createThread,
-    handleUiEffects,
     input,
     model,
     referencedThreads,
-    refreshThreads,
     streaming,
     uiContext,
   ])
+
+  const handleStopTurn = useCallback(async () => {
+    if (!activeThreadId || !activeTurnId || cancelling) return
+    setCancelling(true)
+    try {
+      await cancelChatTurn(activeThreadId, activeTurnId)
+    } catch (err) {
+      setCancelling(false)
+      setChatError(errorMessage(err, 'Failed to stop chat response.'))
+    }
+  }, [activeThreadId, activeTurnId, cancelling])
 
   function onComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -811,16 +886,30 @@ export function ChatSidebar({
             className="min-h-0 resize-none text-sm"
             disabled={streaming}
           />
-          <Button
-            type="button"
-            size="icon"
-            data-testid="chat-send-btn"
-            aria-label="Send message"
-            disabled={streaming || !input.trim()}
-            onClick={() => void sendMessage()}
-          >
-            {streaming ? <Loader2Icon className="animate-spin" /> : <SendIcon />}
-          </Button>
+          {streaming && activeTurnId ? (
+            <Button
+              type="button"
+              size="icon"
+              variant="destructive"
+              data-testid="chat-stop-btn"
+              aria-label="Stop response"
+              disabled={cancelling}
+              onClick={() => void handleStopTurn()}
+            >
+              {cancelling ? <Loader2Icon className="animate-spin" /> : <SquareIcon />}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="icon"
+              data-testid="chat-send-btn"
+              aria-label="Send message"
+              disabled={streaming || !input.trim()}
+              onClick={() => void sendMessage()}
+            >
+              {streaming ? <Loader2Icon className="animate-spin" /> : <SendIcon />}
+            </Button>
+          )}
         </div>
       </footer>
     </aside>

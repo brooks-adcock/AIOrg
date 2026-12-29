@@ -37,6 +37,7 @@
         "arn:aws:lambda:us-east-1:371544405947:function:aiorg-dispatcher-lambda*",
         "arn:aws:lambda:us-east-1:371544405947:function:aiorg-migrate-lambda*",
         "arn:aws:lambda:us-east-1:371544405947:function:aiorg-website-form-lambda*",
+        "arn:aws:lambda:us-east-1:371544405947:function:aiorg-chat-events-auth-lambda*",
         "arn:aws:codedeploy:us-east-1:371544405947:application:aiorg-prod-lambdas*",
         "arn:aws:codedeploy:us-east-1:371544405947:deploymentgroup:aiorg-prod-lambdas*",
         "arn:aws:codedeploy:us-east-1:371544405947:deploymentconfig:*"
@@ -100,6 +101,8 @@
       "Sid": "AllowDeployAndVerifySupportReads",
       "Effect": "Allow",
       "Action": [
+        "appsync:GetApi",
+        "appsync:ListApis",
         "cloudfront:ListDistributions",
         "ec2:DescribeVpcs",
         "ec2:DescribeNatGateways",
@@ -135,7 +138,10 @@
         "apigateway:POST",
         "apigateway:PUT",
         "apigateway:PATCH",
-        "apigateway:DELETE"
+        "apigateway:DELETE",
+        "appsync:Create*",
+        "appsync:Delete*",
+        "appsync:Update*"
       ],
       "Resource": "*"
     },

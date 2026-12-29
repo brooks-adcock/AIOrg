@@ -33,6 +33,13 @@ def assert_prod_runtime_config() -> None:
     if os.environ.get("LLM_BACKEND", "").strip().lower() != "bedrock":
         raise RuntimeError("LLM_BACKEND must be bedrock in production")
 
+    if os.environ.get("APPSYNC_EVENTS_HTTP_DOMAIN", "").strip():
+        if not os.environ.get("CHAT_EVENTS_SIGNING_SECRET", "").strip():
+            raise RuntimeError(
+                "CHAT_EVENTS_SIGNING_SECRET is required in production when "
+                "APPSYNC_EVENTS_HTTP_DOMAIN is set"
+            )
+
 
 def _load_secrets_safe() -> None:
     try:
@@ -52,6 +59,43 @@ def _get_mangum():
 
         _mangum_handler = Mangum(app, lifespan="off")
     return _mangum_handler
+
+
+def appsync_authorizer_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    _load_secrets_safe()
+    token = str(event.get("authorizationToken") or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    req_ctx = event.get("requestContext") or {}
+    operation = str(req_ctx.get("operation") or "").strip().upper()
+    channel = str(req_ctx.get("channel") or "").strip()
+
+    try:
+        from aiorg.chat import events_bus
+
+        if operation == "EVENT_PUBLISH":
+            return {"isAuthorized": False}
+        if operation == "EVENT_SUBSCRIBE":
+            if not channel:
+                return {"isAuthorized": False}
+            claims = events_bus.verify_channel_token(token, expected_channel=channel)
+        elif operation == "EVENT_CONNECT" or not operation:
+            claims = events_bus.verify_channel_token(token, expected_channel=None)
+        else:
+            return {"isAuthorized": False}
+
+        if claims is None:
+            return {"isAuthorized": False}
+        return {
+            "isAuthorized": True,
+            "handlerContext": {
+                "tenant_id": str(claims["tenant_id"]),
+                "user_id": str(claims["sub"]),
+                "thread_id": str(claims["thread_id"]),
+            },
+        }
+    except Exception:
+        return {"isAuthorized": False}
 
 
 def api_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:

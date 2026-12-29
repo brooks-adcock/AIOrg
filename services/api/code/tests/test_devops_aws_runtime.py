@@ -37,7 +37,18 @@ from handlers.graph import (
     put_graph_routes,
 )
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+def _find_repo_root() -> Path:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "devops/prod/cdk/stacks/aiorg_stack.py").is_file():
+            return parent
+    try:
+        return here.parents[4]
+    except IndexError:
+        return here.parents[2]
+
+
+_REPO_ROOT = _find_repo_root()
 _LAMBDA_PROXY = _REPO_ROOT / "devops/prod/lambda/website_form_proxy.py"
 _AIORG_STACK = _REPO_ROOT / "devops/prod/cdk/stacks/aiorg_stack.py"
 _HARDCODED_DEV_AUTH0_DOMAIN = "dev-wyluhxl7weu18rqi.us.auth0.com"
@@ -1290,3 +1301,583 @@ class TestAiorgStackAuth0Hygiene:
         assert _AIORG_STACK.is_file(), f"missing stack file: {_AIORG_STACK}"
         stack_source = _AIORG_STACK.read_text(encoding="utf-8")
         assert _HARDCODED_DEV_AUTH0_DOMAIN not in stack_source
+
+
+class TestChatEventsBus:
+    def test_chat_events_pyjwt_channel_tokens_and_prod_fail_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aiorg.chat import events_bus
+        from aiorg.platform_secrets import PLATFORM_SECRET_KEYS
+
+        assert "CHAT_EVENTS_SIGNING_SECRET" in PLATFORM_SECRET_KEYS
+
+        monkeypatch.setenv("APP_ENV", "local")
+        monkeypatch.setenv("CHAT_EVENTS_SIGNING_SECRET", "unit-test-chat-events-secret")
+        tenant_id = uuid7()
+        thread_id = uuid7()
+        user_id = "events-user"
+        channel = events_bus.channel_name(tenant_id, thread_id)
+
+        token = events_bus.mint_channel_token(tenant_id, user_id, thread_id)
+        assert len(token.split(".")) == 3
+        claims = events_bus.verify_channel_token(token, expected_channel=channel)
+        assert claims is not None
+        assert claims["sub"] == user_id
+        assert claims["channel"] == channel
+
+        expired = events_bus.mint_channel_token(
+            tenant_id, user_id, thread_id, ttl_seconds=-5
+        )
+        assert events_bus.verify_channel_token(expired, expected_channel=channel) is None
+
+        header_b64, payload_b64, sig_b64 = token.split(".")
+        bad_sig = ("A" if sig_b64[0] != "A" else "B") + sig_b64[1:]
+        tampered = f"{header_b64}.{payload_b64}.{bad_sig}"
+        assert events_bus.verify_channel_token(tampered, expected_channel=channel) is None
+        assert events_bus.verify_channel_token("", expected_channel=channel) is None
+        assert (
+            events_bus.verify_channel_token(
+                token,
+                expected_channel="/chat/wrong/tenant/wrong-thread",
+            )
+            is None
+        )
+
+        monkeypatch.setenv("APP_ENV", "prod")
+        monkeypatch.delenv("CHAT_EVENTS_SIGNING_SECRET", raising=False)
+        with pytest.raises(RuntimeError):
+            events_bus.mint_channel_token(tenant_id, user_id, thread_id)
+
+        monkeypatch.setenv("APP_ENV", "local")
+        monkeypatch.setenv("CHAT_EVENTS_SIGNING_SECRET", "unit-test-chat-events-secret")
+        monkeypatch.setenv(
+            "APPSYNC_EVENTS_HTTP_DOMAIN",
+            "abc.appsync-api.us-east-1.amazonaws.com",
+        )
+        monkeypatch.setenv(
+            "APPSYNC_EVENTS_REALTIME_DOMAIN",
+            "abc.appsync-realtime-api.us-east-1.amazonaws.com",
+        )
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        appsync_sub = events_bus.build_realtime_subscription(tenant_id, user_id, thread_id)
+        assert appsync_sub["mode"] == "appsync_events"
+        assert appsync_sub["http_domain"] == "abc.appsync-api.us-east-1.amazonaws.com"
+        assert appsync_sub["realtime_domain"] == (
+            "abc.appsync-realtime-api.us-east-1.amazonaws.com"
+        )
+        assert appsync_sub["region"] == "us-east-1"
+        assert appsync_sub["channel"] == channel
+        assert events_bus.verify_channel_token(
+            appsync_sub["authorization_token"],
+            expected_channel=channel,
+        )
+
+        monkeypatch.delenv("APPSYNC_EVENTS_HTTP_DOMAIN", raising=False)
+        monkeypatch.delenv("APPSYNC_EVENTS_REALTIME_DOMAIN", raising=False)
+        sse_sub = events_bus.build_realtime_subscription(tenant_id, user_id, thread_id)
+        assert sse_sub["mode"] == "sse"
+        assert sse_sub["channel"] == channel
+
+    def test_publish_turn_events_sigv4_batching_and_size_guard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from botocore.credentials import Credentials
+
+        from aiorg.chat import events_bus
+
+        http_domain = "abc.appsync-api.us-east-1.amazonaws.com"
+        monkeypatch.setenv("APPSYNC_EVENTS_HTTP_DOMAIN", http_domain)
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+
+        captured_posts: list[dict[str, Any]] = []
+
+        class StubHttpClient:
+            def post(self, url: str, content: bytes | None = None, headers: Any = None) -> Any:
+                captured_posts.append(
+                    {"url": url, "headers": dict(headers or {}), "content": content}
+                )
+
+                class _Resp:
+                    def raise_for_status(self) -> None:
+                        return None
+
+                return _Resp()
+
+        session = MagicMock()
+        credentials = Credentials("AKIATESTKEYID", "secret")
+        session.get_credentials.return_value = credentials
+
+        tenant_id = uuid7()
+        thread_id = uuid7()
+        huge_blob = "x" * 300_000
+        events = [
+            {"type": "text_delta", "seq": index, "turn_id": str(uuid7()), "text": f"e{index}"}
+            for index in range(1, 8)
+        ]
+        events[3] = {
+            "type": "tool_call_result",
+            "seq": 4,
+            "turn_id": str(thread_id),
+            "summary": huge_blob,
+        }
+
+        published = events_bus.publish_turn_events(
+            tenant_id,
+            thread_id,
+            events,
+            http_client=StubHttpClient(),
+            session=session,
+        )
+        assert published == 7
+        assert len(captured_posts) == 2
+        for post in captured_posts:
+            assert post["url"] == f"https://{http_domain}/event"
+            auth = post["headers"].get("Authorization", "")
+            assert auth.startswith("AWS4-HMAC-SHA256")
+            assert "/appsync/aws4_request" in auth
+            assert post["headers"].get("X-Amz-Date")
+
+        all_serialized: list[str] = []
+        for post in captured_posts:
+            body = json.loads((post["content"] or b"").decode())
+            all_serialized.extend(body.get("events") or [])
+
+        oversized = next(
+            serialized
+            for serialized in all_serialized
+            if json.loads(serialized).get("seq") == 4
+        )
+        oversized_bytes = oversized.encode("utf-8")
+        assert len(oversized_bytes) <= 200_000
+        oversized_payload = json.loads(oversized)
+        assert oversized_payload.get("truncated") is True
+
+
+def test_chat_turn_sqs_envelope_dispatch_and_worker_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiorg import aws_runtime
+
+    tenant_id = uuid7()
+    thread_id = uuid7()
+    turn_id = uuid7()
+
+    chat_env = aws_runtime.build_queue_envelope(
+        kind="chat_turn",
+        tenant_id=tenant_id,
+        thread_id=thread_id,
+        chat_turn_id=turn_id,
+    )
+    parsed_chat = aws_runtime.parse_queue_envelope(json.dumps(chat_env))
+    assert parsed_chat["schema_version"] == 1
+    assert parsed_chat["kind"] == "chat_turn"
+    assert parsed_chat["tenant_id"] == str(tenant_id)
+    assert parsed_chat["thread_id"] == str(thread_id)
+    assert parsed_chat["chat_turn_id"] == str(turn_id)
+
+    bad_chat = dict(chat_env)
+    bad_chat.pop("chat_turn_id")
+    with pytest.raises(ValueError):
+        aws_runtime.parse_queue_envelope(json.dumps(bad_chat))
+
+    agent_env = aws_runtime.build_queue_envelope(
+        kind="agent_run",
+        tenant_id=tenant_id,
+        agent_run_id=uuid7(),
+    )
+    assert aws_runtime.parse_queue_envelope(json.dumps(agent_env))["kind"] == "agent_run"
+
+    purge_env = aws_runtime.build_queue_envelope(kind="tenant_purge", tenant_id=tenant_id)
+    assert aws_runtime.parse_queue_envelope(json.dumps(purge_env))["kind"] == "tenant_purge"
+
+    monkeypatch.delenv("AGENT_RUNS_QUEUE_URL", raising=False)
+    assert (
+        aws_runtime.enqueue_chat_turn(
+            tenant_id=tenant_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+        )
+        is False
+    )
+
+    queue_url = "https://sqs.us-east-1.amazonaws.com/371544405947/agent-runs"
+    sqs = MagicMock()
+    monkeypatch.setenv("AGENT_RUNS_QUEUE_URL", queue_url)
+    assert (
+        aws_runtime.enqueue_chat_turn(
+            tenant_id=tenant_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            sqs_client=sqs,
+        )
+        is True
+    )
+    sent_body = json.loads(sqs.send_message.call_args.kwargs["MessageBody"])
+    assert sent_body["kind"] == "chat_turn"
+    assert sent_body["chat_turn_id"] == str(turn_id)
+
+    orphaned_tid = uuid7()
+    orphaned_thread = uuid7()
+    orphaned_turn = uuid7()
+    fail_stale_calls: list[Any] = []
+    orphan_calls: list[int] = []
+
+    class DispatchCursor:
+        def __init__(self, phase: list[str]) -> None:
+            self.phase = phase
+
+        def __enter__(self) -> DispatchCursor:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            self.phase.append(sql)
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            if self.phase and "claim_ready_agent_runs" in self.phase[-1]:
+                return []
+            if self.phase and "flagged_for_deletion" in self.phase[-1]:
+                return []
+            return []
+
+    class DispatchConn:
+        def __init__(self) -> None:
+            self._phase: list[str] = []
+
+        def cursor(self) -> DispatchCursor:
+            return DispatchCursor(self._phase)
+
+    @contextmanager
+    def _connect(**_kwargs: Any):  # type: ignore[no-untyped-def]
+        yield DispatchConn()
+
+    monkeypatch.setattr(aws_runtime, "db", MagicMock(connect=_connect))
+
+    def _fail_stale(**kwargs: Any) -> list[dict[str, Any]]:
+        fail_stale_calls.append(kwargs)
+        return []
+
+    def _list_orphans(limit: int, min_age_seconds: int = 30) -> list[dict[str, Any]]:
+        orphan_calls.append(limit)
+        return [
+            {
+                "turn_id": orphaned_turn,
+                "tenant_id": orphaned_tid,
+                "thread_id": orphaned_thread,
+            },
+        ]
+
+    monkeypatch.setattr(
+        "aiorg.chat.store.fail_stale_turns_batch",
+        _fail_stale,
+    )
+    monkeypatch.setattr(
+        "aiorg.chat.store.list_orphaned_queued_turns_batch",
+        _list_orphans,
+    )
+
+    dispatched = aws_runtime.dispatch_due_work(
+        limit=7,
+        queue_url=queue_url,
+        sqs_client=sqs,
+    )
+    assert fail_stale_calls
+    assert orphan_calls == [7]
+    assert len(dispatched["enqueued_chat_turns"]) == 1
+    chat_bodies = [
+        json.loads(call.kwargs["MessageBody"])
+        for call in sqs.send_message.call_args_list
+        if json.loads(call.kwargs["MessageBody"]).get("kind") == "chat_turn"
+    ]
+    assert chat_bodies
+    assert chat_bodies[-1]["chat_turn_id"] == str(orphaned_turn)
+    assert chat_bodies[-1]["thread_id"] == str(orphaned_thread)
+
+    executed: list[dict[str, Any]] = []
+
+    def _fake_execute(
+        tenant_uuid: UUID,
+        turn_uuid: UUID,
+        worker_id: str = "worker",
+        *,
+        already_claimed: bool = False,
+        provider: Any = None,
+    ) -> dict[str, Any]:
+        executed.append(
+            {
+                "tenant_id": str(tenant_uuid),
+                "turn_id": str(turn_uuid),
+                "worker_id": worker_id,
+                "already_claimed": already_claimed,
+            },
+        )
+        return {"status": "succeeded"}
+
+    monkeypatch.setattr(
+        "aiorg.chat.turn.execute_queued_chat_turn",
+        _fake_execute,
+    )
+    envelope = aws_runtime.build_queue_envelope(
+        kind="chat_turn",
+        tenant_id=tenant_id,
+        thread_id=thread_id,
+        chat_turn_id=turn_id,
+    )
+    routed = aws_runtime.handle_sqs_message(json.dumps(envelope))
+    assert routed["status"] == "succeeded"
+    assert len(executed) == 1
+    assert executed[0]["tenant_id"] == str(tenant_id)
+    assert executed[0]["turn_id"] == str(turn_id)
+    assert executed[0]["already_claimed"] is False
+    assert executed[0]["worker_id"]
+
+
+def test_appsync_authorizer_handler_and_prod_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lambda_handlers
+    from aiorg.chat import events_bus
+
+    def _prod_baseline_env() -> None:
+        monkeypatch.setenv("APP_ENV", "prod")
+        monkeypatch.setenv("AUTH_MODE", "auth0_jwt")
+        monkeypatch.setenv("BACKOFFICE_AUTH_MODE", "auth0_jwt")
+        monkeypatch.setenv("SECRET_BACKEND", "aws_secrets_manager")
+        monkeypatch.setenv("ALLOW_UNSIGNED_WEBHOOKS", "0")
+        monkeypatch.setenv("LLM_BACKEND", "bedrock")
+        monkeypatch.setenv("APPSYNC_EVENTS_HTTP_DOMAIN", "chat.events.example.com")
+
+    _prod_baseline_env()
+    monkeypatch.delenv("CHAT_EVENTS_SIGNING_SECRET", raising=False)
+    with pytest.raises(RuntimeError, match="CHAT_EVENTS_SIGNING_SECRET"):
+        lambda_handlers.assert_prod_runtime_config()
+
+    monkeypatch.setenv("CHAT_EVENTS_SIGNING_SECRET", "prod-chat-events-secret")
+    lambda_handlers.assert_prod_runtime_config()
+
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setenv("CHAT_EVENTS_SIGNING_SECRET", "unit-test-chat-events-secret")
+    tenant_id = uuid7()
+    thread_id = uuid7()
+    user_id = "authorizer-user"
+    channel = events_bus.channel_name(tenant_id, thread_id)
+    token = events_bus.mint_channel_token(tenant_id, user_id, thread_id)
+
+    connect_ok = lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": token,
+            "requestContext": {"operation": "EVENT_CONNECT"},
+        },
+        None,
+    )
+    assert connect_ok == {
+        "isAuthorized": True,
+        "handlerContext": {
+            "tenant_id": str(tenant_id),
+            "user_id": user_id,
+            "thread_id": str(thread_id),
+        },
+    }
+
+    subscribe_ok = lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": token,
+            "requestContext": {"operation": "EVENT_SUBSCRIBE", "channel": channel},
+        },
+        None,
+    )
+    assert subscribe_ok["isAuthorized"] is True
+    assert subscribe_ok["handlerContext"]["thread_id"] == str(thread_id)
+
+    subscribe_mismatch = lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": token,
+            "requestContext": {
+                "operation": "EVENT_SUBSCRIBE",
+                "channel": "/chat/wrong/wrong",
+            },
+        },
+        None,
+    )
+    assert subscribe_mismatch == {"isAuthorized": False}
+
+    subscribe_empty = lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": token,
+            "requestContext": {"operation": "EVENT_SUBSCRIBE", "channel": ""},
+        },
+        None,
+    )
+    assert subscribe_empty == {"isAuthorized": False}
+
+    publish_denied = lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": token,
+            "requestContext": {"operation": "EVENT_PUBLISH", "channel": channel},
+        },
+        None,
+    )
+    assert publish_denied == {"isAuthorized": False}
+
+    expired = events_bus.mint_channel_token(
+        tenant_id,
+        user_id,
+        thread_id,
+        ttl_seconds=-5,
+    )
+    assert lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": expired,
+            "requestContext": {"operation": "EVENT_CONNECT"},
+        },
+        None,
+    ) == {"isAuthorized": False}
+
+    header_b64, payload_b64, sig_b64 = token.split(".")
+    tampered = f"{header_b64}.{payload_b64}.{('A' if sig_b64[0] != 'A' else 'B')}{sig_b64[1:]}"
+    assert lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": tampered,
+            "requestContext": {"operation": "EVENT_CONNECT"},
+        },
+        None,
+    ) == {"isAuthorized": False}
+
+    assert lambda_handlers.appsync_authorizer_handler(
+        {
+            "authorizationToken": "",
+            "requestContext": {"operation": "EVENT_CONNECT"},
+        },
+        None,
+    ) == {"isAuthorized": False}
+
+
+_BEDROCK_SAMPLE_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "get_report",
+        "description": "Fetch an operational report",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"report_slug": {"type": "string"}},
+            "required": ["report_slug"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def test_bedrock_converse_stream_reassembles_reasoning_signature_text_and_tools() -> None:
+    from aiorg.chat.turn import _extract_provider_reasoning_blocks
+    from aiorg.llm import BedrockConverseProvider, LlmRequest, LlmStreamEvent
+
+    stream_events = [
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"text": "Step 1. "}},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"signature": "sig_part_1"}},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"text": "Step 2."}},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"signature": "_part_2"}},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 1,
+                "delta": {"reasoningContent": {"redactedContent": b"redacted-bytes"}},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 2,
+                "delta": {"text": "Running "},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 2,
+                "delta": {"text": "tool."},
+            },
+        },
+        {
+            "contentBlockStart": {
+                "contentBlockIndex": 3,
+                "start": {
+                    "toolUse": {"toolUseId": "tu_1", "name": "get_report"},
+                },
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 3,
+                "delta": {"toolUse": {"input": '{"report_'}},
+            },
+        },
+        {
+            "contentBlockDelta": {
+                "contentBlockIndex": 3,
+                "delta": {"toolUse": {"input": 'slug":"pipeline"}'}},
+            },
+        },
+        {"messageStop": {"stopReason": "tool_use"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 120, "outputTokens": 45},
+            },
+        },
+    ]
+
+    class FakeBedrockStreamClient:
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"stream": stream_events}
+
+    provider = BedrockConverseProvider(client=FakeBedrockStreamClient())
+    collected: list[LlmStreamEvent] = []
+    response = None
+    for event in provider.invoke_stream(
+        LlmRequest(
+            model="claude-sonnet-4-6",
+            system="sys",
+            messages=[{"role": "user", "content": "pipeline"}],
+            tools=_BEDROCK_SAMPLE_TOOLS,
+        ),
+    ):
+        collected.append(event)
+        if event.kind == "response":
+            response = event.response
+
+    assert any(e.kind == "thinking_delta" for e in collected)
+    assert any(e.kind == "text_delta" for e in collected)
+    assert response is not None
+    assert len(response.tool_calls) == 1
+    assert response.tool_calls[0].name == "get_report"
+    assert response.tool_calls[0].arguments == {"report_slug": "pipeline"}
+    assert response.input_tokens == 120
+    assert response.output_tokens == 45
+    assert response.stop_reason == "tool_use"
+
+    _thinking_blocks, bedrock_blocks = _extract_provider_reasoning_blocks(response.raw)
+    assert len(bedrock_blocks) == 2
+    reasoning_text_block = bedrock_blocks[0]["reasoningContent"]["reasoningText"]
+    assert reasoning_text_block["text"] == "Step 1. Step 2."
+    assert reasoning_text_block["signature"] == "sig_part_1_part_2"
+    assert (
+        bedrock_blocks[1]["reasoningContent"]["redactedContent"] == b"redacted-bytes"
+    )

@@ -17,6 +17,7 @@ PLATFORM_SECRET_KEYS: tuple[str, ...] = (
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "FORM_REQUEST_API_KEY",
+    "CHAT_EVENTS_SIGNING_SECRET",
 )
 
 _loaded: bool = False

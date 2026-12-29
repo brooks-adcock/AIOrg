@@ -116,6 +116,7 @@ services:
     volumes:
       - ./worker/code:/app/code
       - ./api/code/aiorg:/app/shared/aiorg
+      - ./api/code/specialist_agents:/app/shared/specialist_agents
     environment:
       - DATABASE_URL=${DATABASE_URL}
       - ADMIN_DATABASE_URL=${ADMIN_DATABASE_URL}

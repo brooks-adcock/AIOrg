@@ -11,6 +11,7 @@ from aws_cdk import (
     Tags,
     Token,
     aws_apigatewayv2 as apigwv2,
+    aws_appsync as appsync,
     aws_budgets as budgets,
     aws_ce as ce,
     aws_certificatemanager as acm,
@@ -648,6 +649,53 @@ function handler(event) {
             "AGENT_RUNS_QUEUE_URL": self.run_queue.queue_url,
         }
 
+        chat_events_auth_lambda = lambda_.Function(
+            self,
+            "ChatEventsAuthLambda",
+            function_name="aiorg-chat-events-auth-lambda",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="lambda_handlers.appsync_authorizer_handler",
+            code=api_code,
+            role=api_role,
+            timeout=Duration.seconds(10),
+            memory_size=256,
+            log_retention=logs.RetentionDays.THREE_MONTHS,
+            environment=common_lambda_env,
+        )
+        chat_events_auth_live = _add_bootstrap_live_alias(chat_events_auth_lambda)
+
+        chat_events_api = appsync.EventApi(
+            self,
+            "ChatEventsApi",
+            api_name="aiorg-prod-chat-events",
+            authorization_config=appsync.EventApiAuthConfig(
+                auth_providers=[
+                    appsync.AppSyncAuthProvider(
+                        authorization_type=appsync.AppSyncAuthorizationType.IAM,
+                    ),
+                    appsync.AppSyncAuthProvider(
+                        authorization_type=appsync.AppSyncAuthorizationType.LAMBDA,
+                        lambda_authorizer_config=appsync.AppSyncLambdaAuthorizerConfig(
+                            handler=chat_events_auth_live,
+                            results_cache_ttl=Duration.seconds(300),
+                        ),
+                    ),
+                ],
+                connection_auth_mode_types=[appsync.AppSyncAuthorizationType.LAMBDA],
+                default_publish_auth_mode_types=[appsync.AppSyncAuthorizationType.IAM],
+                default_subscribe_auth_mode_types=[
+                    appsync.AppSyncAuthorizationType.LAMBDA
+                ],
+            ),
+        )
+        chat_events_api.add_channel_namespace("chat")
+        chat_events_api.grant_publish(worker_role)
+
+        appsync_events_env = {
+            "APPSYNC_EVENTS_HTTP_DOMAIN": chat_events_api.http_dns,
+            "APPSYNC_EVENTS_REALTIME_DOMAIN": chat_events_api.realtime_dns,
+        }
+
         api_lambda = lambda_.Function(
             self,
             "ApiLambda",
@@ -661,6 +709,7 @@ function handler(event) {
             log_retention=logs.RetentionDays.THREE_MONTHS,
             environment={
                 **common_lambda_env,
+                **appsync_events_env,
                 # Keep multi-tool chat turns inside API Gateway HTTP API's 30s ceiling.
                 "CHAT_TURN_BUDGET_SECONDS": "24",
             },
@@ -678,7 +727,7 @@ function handler(event) {
             timeout=Duration.minutes(15),
             memory_size=1024,
             log_retention=logs.RetentionDays.THREE_MONTHS,
-            environment=common_lambda_env,
+            environment={**common_lambda_env, **appsync_events_env},
         )
         worker_live = _add_bootstrap_live_alias(worker_lambda)
         worker_live.add_event_source(
@@ -1264,4 +1313,8 @@ function handler(event) {
         CfnOutput(self, "AlertsTopicArn", value=alerts_topic.topic_arn)
         CfnOutput(
             self, "SecurityAuditLogGroupName", value=security_audit_log_group.log_group_name
+        )
+        CfnOutput(self, "ChatEventsHttpDomain", value=chat_events_api.http_dns)
+        CfnOutput(
+            self, "ChatEventsRealtimeDomain", value=chat_events_api.realtime_dns
         )

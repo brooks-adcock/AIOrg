@@ -66,6 +66,7 @@
       "Action": [
         "acm:*",
         "apigateway:*",
+        "appsync:*",
         "budgets:*",
         "ce:CreateAnomaly*",
         "ce:DeleteAnomaly*",
