@@ -43,6 +43,34 @@ _API_SERVICE_DIR = _REPO_ROOT / "services/api"
 _LAMBDA_ASSET_DIR = _STACK_DIR.parent.parent / "lambda"
 
 
+def _load_prod_env_defaults() -> dict[str, str]:
+    env_path = Path(__file__).resolve().parents[2] / ".env"
+    result: dict[str, str] = {}
+    if not env_path.is_file():
+        return result
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if not key or value.startswith("dl://") or value.startswith("{{"):
+            continue
+        result[key] = value
+    return result
+
+
+_PROD_ENV_DEFAULTS = _load_prod_env_defaults()
+
+
+def _env_or_prod_default(key: str, fallback: str = "") -> str:
+    val = os.environ.get(key)
+    if val is not None and val.strip():
+        return val.strip()
+    return _PROD_ENV_DEFAULTS.get(key, fallback)
+
+
 def _bundled_api_lambda_code() -> lambda_.Code:
     """Install API Python deps into the Lambda asset (linux/amd64; matches x86_64 Lambdas)."""
     return lambda_.Code.from_asset(
@@ -479,8 +507,10 @@ function handler(event) {
         # ------------------------------------------------------------------
         bedrock_resources = [
             f"arn:aws:bedrock:{region}::foundation-model/*",
+            "arn:aws:bedrock:*::foundation-model/*",
             f"arn:aws:bedrock:{region}:{account_id}:inference-profile/us.anthropic.claude-sonnet-4-6",
             f"arn:aws:bedrock:{region}:{account_id}:inference-profile/us.anthropic.claude-opus-4-6",
+            f"arn:aws:bedrock:{region}:{account_id}:inference-profile/us.anthropic.claude-opus-4-6-v1",
         ]
 
         def _data_api_statement() -> iam.PolicyStatement:
@@ -613,23 +643,17 @@ function handler(event) {
             "BACKOFFICE_STAFF_ALLOWLIST": os.environ.get(
                 "BACKOFFICE_STAFF_ALLOWLIST", "brooks@ceptionlabs.ai"
             ),
-            "AUTH0_DOMAIN": os.environ.get(
-                "AUTH0_DOMAIN", "dev-wyluhxl7weu18rqi.us.auth0.com"
-            ),
-            "AUTH0_AUDIENCE": os.environ.get(
+            "AUTH0_DOMAIN": _env_or_prod_default("AUTH0_DOMAIN"),
+            "AUTH0_AUDIENCE": _env_or_prod_default(
                 "AUTH0_AUDIENCE", "https://api.aiorg.ceptionlabs.ai"
             ),
-            "AUTH0_CLIENT_ID": os.environ.get(
-                "AUTH0_CLIENT_ID", "3eOJ9wnShjmU2m3Kywjd7fVIef03cwP2"
-            ),
-            "BACKOFFICE_AUTH0_DOMAIN": os.environ.get(
-                "BACKOFFICE_AUTH0_DOMAIN", "dev-wyluhxl7weu18rqi.us.auth0.com"
-            ),
-            "BACKOFFICE_AUTH0_AUDIENCE": os.environ.get(
+            "AUTH0_CLIENT_ID": _env_or_prod_default("AUTH0_CLIENT_ID"),
+            "BACKOFFICE_AUTH0_DOMAIN": _env_or_prod_default("BACKOFFICE_AUTH0_DOMAIN"),
+            "BACKOFFICE_AUTH0_AUDIENCE": _env_or_prod_default(
                 "BACKOFFICE_AUTH0_AUDIENCE", "aiorg-backoffice"
             ),
-            "BACKOFFICE_AUTH0_CLIENT_ID": os.environ.get(
-                "BACKOFFICE_AUTH0_CLIENT_ID", "jk8QGkzwH7RGStkolahSfJjdodJbFAvV"
+            "BACKOFFICE_AUTH0_CLIENT_ID": _env_or_prod_default(
+                "BACKOFFICE_AUTH0_CLIENT_ID"
             ),
             "DB_CLUSTER_ARN": self.db_cluster.cluster_arn,
             "DB_SECRET_ARN": db_secret_arn,

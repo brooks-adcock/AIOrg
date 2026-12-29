@@ -320,7 +320,7 @@ class UsageMeter:
     ) -> bool:
         del agent_id
         with conn.cursor() as cur:
-            cur.execute("select * from get_tenant_billing_state(%s)", (tenant_id,))
+            cur.execute("select * from get_tenant_billing_state(%s::uuid)", (tenant_id,))
             row = cur.fetchone()
         if row is None or row["status"] != "active":
             return False
@@ -448,7 +448,7 @@ class UsageMeter:
         if aiorg_tokens > 0:
             with conn.cursor() as cur:
                 cur.execute(
-                    "select * from apply_tenant_token_delta(%s, %s)",
+                    "select * from apply_tenant_token_delta(%s::uuid, %s::numeric)",
                     (event.tenant_id, -aiorg_tokens),
                 )
                 delta_row = cur.fetchone()

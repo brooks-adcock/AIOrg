@@ -8,13 +8,15 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 CUSTOMER_API_AUDIENCE = "https://api.aiorg.ceptionlabs.ai"
 BACKOFFICE_API_AUDIENCE = "aiorg-backoffice"
 CUSTOMER_SPA_INITIATE_LOGIN_URI = "https://app.aiorg.ceptionlabs.ai"
+BACKOFFICE_SPA_INITIATE_LOGIN_URI = "https://backoffice.aiorg.ceptionlabs.ai"
+DOGFOOD_ADMIN_EMAIL = "brooks@ceptionlabs.ai"
 CLAIMS_NAMESPACE = "https://aiorg.ceptionlabs.ai"
 POST_LOGIN_ACTION_NAME = "aiorg-enrich-token-claims"
 DB_CONNECTION_NAME = "Username-Password-Authentication"
@@ -60,6 +62,10 @@ class _MockAuth0SetupState:
         ]
         self.organizations: dict[str, dict[str, Any]] = {}
         self.deployed_actions: set[str] = set()
+        self.tenant_settings: dict[str, Any] = {}
+        self.prompt_custom_text: dict[str, Any] = {}
+        self.users_by_email: dict[str, list[dict[str, Any]]] = {}
+        self.org_members: dict[str, list[str]] = {}
 
 
 def _make_setup_auth0_server(state: _MockAuth0SetupState) -> ThreadingHTTPServer:
@@ -145,6 +151,18 @@ def _make_setup_auth0_server(state: _MockAuth0SetupState) -> ThreadingHTTPServer
             if "/enabled_connections" in parsed.path:
                 self._send_json(201, {"connection_id": "con-up"})
                 return
+            if parsed.path.startswith("/api/v2/organizations/") and parsed.path.endswith(
+                "/members"
+            ):
+                org_id = parsed.path.split("/")[-2]
+                body = self._read_json()
+                members = body.get("members") or []
+                existing = state.org_members.setdefault(org_id, [])
+                for member_id in members:
+                    if member_id not in existing:
+                        existing.append(str(member_id))
+                self._send_json(201, {"members": existing})
+                return
             self._send_json(404, {"message": "not found"})
 
         def do_GET(self) -> None:  # noqa: N802
@@ -184,10 +202,28 @@ def _make_setup_auth0_server(state: _MockAuth0SetupState) -> ThreadingHTTPServer
                     return
                 self._send_json(200, org)
                 return
+            if parsed.path == "/api/v2/users-by-email":
+                email = parse_qs(parsed.query).get("email", [""])[0]
+                self._send_json(200, state.users_by_email.get(email, []))
+                return
+            self._send_json(404, {"message": "not found"})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/v2/prompts/organizations/custom-text/en":
+                body = self._read_json()
+                state.prompt_custom_text["en"] = body
+                self._send_json(200, body)
+                return
             self._send_json(404, {"message": "not found"})
 
         def do_PATCH(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if parsed.path == "/api/v2/tenants/settings":
+                body = self._read_json()
+                state.tenant_settings.update(body)
+                self._send_json(200, state.tenant_settings)
+                return
             if parsed.path == "/api/v2/actions/triggers/post-login/bindings":
                 body = self._read_json()
                 state.action_bindings = list(body.get("bindings", []))
@@ -258,6 +294,21 @@ def _make_setup_auth0_server(state: _MockAuth0SetupState) -> ThreadingHTTPServer
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
+def _spa_by_initiate_login_uri(
+    clients: list[dict[str, Any]], initiate_login_uri: str
+) -> dict[str, Any] | None:
+    matches = [c for c in clients if c.get("initiate_login_uri") == initiate_login_uri]
+    return matches[0] if matches else None
+
+
+def _list_values(client: dict[str, Any], *keys: str) -> list[str]:
+    for key in keys:
+        value = client.get(key)
+        if isinstance(value, list):
+            return [str(v) for v in value]
+    return []
+
+
 @_setup_auth0_skip
 class TestSetupAuth0Script:
     def _base_env(self) -> dict[str, str]:
@@ -321,7 +372,7 @@ class TestSetupAuth0Script:
             assert customer_spas[0].get("organization_usage") == "require"
             assert (
                 customer_spas[0].get("organization_require_behavior")
-                == "pre_login_prompt"
+                == "post_login_prompt"
             )
 
             action = next(
@@ -353,6 +404,132 @@ class TestSetupAuth0Script:
             serialized = json.dumps({"first": first, "second": second}, sort_keys=True)
             assert _MGMT_CLIENT_SECRET not in serialized
             assert _ISSUED_MGMT_TOKEN not in serialized
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_run_setup_updates_tenant_settings_and_organization_prompt(self) -> None:
+        module = _SETUP_AUTH0
+        assert module is not None
+        state = _MockAuth0SetupState()
+        server = _make_setup_auth0_server(state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        base_url = f"http://{host}:{port}"
+        env = self._base_env()
+        try:
+            module.run_setup(env=env, base_url=base_url, sync_db=False)
+            assert state.tenant_settings.get("friendly_name") == "AIOrg"
+            assert state.tenant_settings.get("support_url") == "https://aiorg.ceptionlabs.ai"
+
+            org_prompt = (state.prompt_custom_text.get("en") or {}).get(
+                "organization-selection"
+            )
+            assert isinstance(org_prompt, dict)
+            description = str(org_prompt.get("description", ""))
+            assert "AIOrg" in description
+            assert "dev-" not in description
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    @pytest.mark.parametrize("app_env", ["prod", "local"])
+    def test_run_setup_spa_origins_match_app_env(self, app_env: str) -> None:
+        module = _SETUP_AUTH0
+        assert module is not None
+        state = _MockAuth0SetupState()
+        server = _make_setup_auth0_server(state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        base_url = f"http://{host}:{port}"
+        env = {**self._base_env(), "APP_ENV": app_env}
+        try:
+            module.run_setup(
+                env=env,
+                base_url=base_url,
+                sync_db=False,
+                env_mode=app_env,
+            )
+            customer = _spa_by_initiate_login_uri(
+                state.clients, CUSTOMER_SPA_INITIATE_LOGIN_URI
+            )
+            backoffice = _spa_by_initiate_login_uri(
+                state.clients, BACKOFFICE_SPA_INITIATE_LOGIN_URI
+            )
+            assert customer is not None
+            assert backoffice is not None
+
+            customer_urls = (
+                _list_values(customer, "callbacks", "callback_urls")
+                + _list_values(customer, "allowed_logout_urls", "logout_urls")
+                + _list_values(customer, "web_origins")
+            )
+            backoffice_callbacks = _list_values(
+                backoffice, "callbacks", "callback_urls"
+            )
+            localhost_markers = (
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:3002",
+                "http://127.0.0.1:3002",
+            )
+
+            if app_env == "prod":
+                assert customer.get("callbacks") == [
+                    "https://app.aiorg.ceptionlabs.ai"
+                ]
+                assert customer.get("allowed_logout_urls") == [
+                    "https://app.aiorg.ceptionlabs.ai"
+                ]
+                assert customer.get("web_origins") == [
+                    "https://app.aiorg.ceptionlabs.ai"
+                ]
+                assert backoffice_callbacks == [
+                    "https://backoffice.aiorg.ceptionlabs.ai"
+                ]
+                for url in customer_urls + backoffice_callbacks:
+                    assert not any(marker in url for marker in localhost_markers)
+            else:
+                assert "https://app.aiorg.ceptionlabs.ai" in _list_values(
+                    customer, "callbacks", "callback_urls"
+                )
+                assert "http://localhost:3000" in _list_values(
+                    customer, "callbacks", "callback_urls"
+                )
+                local_callback_urls = _list_values(
+                    customer, "callbacks", "callback_urls"
+                ) + backoffice_callbacks
+                assert "http://localhost:3000" in local_callback_urls
+                assert "http://localhost:3002" in local_callback_urls
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_run_setup_adds_existing_admin_to_dogfood_org_members(self) -> None:
+        module = _SETUP_AUTH0
+        assert module is not None
+        state = _MockAuth0SetupState()
+        state.users_by_email[DOGFOOD_ADMIN_EMAIL] = [
+            {
+                "user_id": "auth0|brooks1",
+                "email": DOGFOOD_ADMIN_EMAIL,
+            }
+        ]
+        server = _make_setup_auth0_server(state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        base_url = f"http://{host}:{port}"
+        env = self._base_env()
+        try:
+            module.run_setup(env=env, base_url=base_url, sync_db=False)
+            members = state.org_members.get("org_dogfood", [])
+            assert "auth0|brooks1" in members
         finally:
             server.shutdown()
             server.server_close()

@@ -147,7 +147,7 @@ def dispatch_due_work(
     with db.connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "select * from claim_ready_agent_runs(%s, %s)",
+                "select * from claim_ready_agent_runs(%s::int, %s::text)",
                 (limit, worker_id),
             )
             claimed = cur.fetchall() or []

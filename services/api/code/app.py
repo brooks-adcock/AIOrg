@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
@@ -50,19 +51,26 @@ def create_app() -> FastAPI:
     load_builtin_handlers()
 
     app = FastAPI(title="AIOrg API", version="0.1.0")
+    app_env = os.environ.get("APP_ENV", "local").strip().lower()
+    cors_origins = [
+        "https://backoffice.aiorg.ceptionlabs.ai",
+        "https://app.aiorg.ceptionlabs.ai",
+        "https://aiorg.ceptionlabs.ai",
+    ]
+    if app_env not in {"prod", "production"}:
+        cors_origins.extend(
+            [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:3001",
+                "http://127.0.0.1:3001",
+                "http://localhost:3002",
+                "http://127.0.0.1:3002",
+            ]
+        )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://localhost:3001",
-            "http://127.0.0.1:3001",
-            "http://localhost:3002",
-            "http://127.0.0.1:3002",
-            "https://backoffice.aiorg.ceptionlabs.ai",
-            "https://app.aiorg.ceptionlabs.ai",
-            "https://aiorg.ceptionlabs.ai",
-        ],
+        allow_origins=cors_origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

@@ -1,13 +1,100 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi.testclient import TestClient
 
 from aiorg import db
-from aiorg.seed import ENABLEMENT_PATH, SDR_AGENT_SLUG, TENANT_SLUG, seed_dogfood
+from aiorg.seed import (
+    ENABLEMENT_PATH,
+    SDR_AGENT_SLUG,
+    TENANT_SLUG,
+    reestablish_dogfood_tenant,
+    seed_dogfood,
+)
 from app import create_app
+
+_DOGFOOD_REESTABLISH_TOKEN_BALANCE = Decimal("5000000.00")
+_STALE_DOGFOOD_AUTH0_ORG = "org_old_dev"
+_STALE_DOGFOOD_USER = "auth0|old_user"
+_REESTABLISH_AUTH0_ORG = "org_prod_new"
+_REESTABLISH_ADMIN_EMAIL = "brooks@ceptionlabs.ai"
+_REESTABLISH_ADMIN_USER = "auth0|new_admin"
+
+
+def _prepare_stale_dogfood_tenant() -> tuple[UUID, UUID]:
+    seed_info = seed_dogfood()
+    tenant_id = UUID(seed_info["tenant_id"])
+
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                update tenants
+                set auth0_org_id = %s, token_balance = %s
+                where slug = %s
+                """,
+                (_STALE_DOGFOOD_AUTH0_ORG, Decimal("1.00"), TENANT_SLUG),
+            )
+            cur.execute(
+                """
+                select id from rbac_groups
+                where tenant_id = %s and slug = 'admins'
+                """,
+                (tenant_id,),
+            )
+            admins_group_row = cur.fetchone()
+            assert admins_group_row is not None
+            admins_group_id = admins_group_row["id"]
+
+            cur.execute("delete from rbac_group_members where tenant_id = %s", (tenant_id,))
+            cur.execute("delete from tenant_users where tenant_id = %s", (tenant_id,))
+            cur.execute("delete from tenant_invitations where tenant_id = %s", (tenant_id,))
+            cur.execute("delete from crm_opportunities where tenant_id = %s", (tenant_id,))
+            cur.execute("delete from crm_contacts where tenant_id = %s", (tenant_id,))
+            cur.execute("delete from crm_accounts where tenant_id = %s", (tenant_id,))
+
+            cur.execute(
+                """
+                insert into tenant_users (
+                  tenant_id, user_id, email, display_name, status
+                ) values (%s, %s, %s, %s, 'active')
+                """,
+                (tenant_id, _STALE_DOGFOOD_USER, "old@example.test", "Old User"),
+            )
+            cur.execute(
+                """
+                insert into rbac_group_members (tenant_id, group_id, user_id)
+                values (%s, %s, %s)
+                """,
+                (tenant_id, admins_group_id, _STALE_DOGFOOD_USER),
+            )
+        conn.commit()
+
+    return tenant_id, admins_group_id
+
+
+def _dogfood_crm_counts(tenant_id: UUID) -> tuple[int, int, int]:
+    with db.connect(admin=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select count(*)::int as n from crm_accounts where tenant_id = %s",
+                (tenant_id,),
+            )
+            accounts = int(cur.fetchone()["n"])
+            cur.execute(
+                "select count(*)::int as n from crm_opportunities where tenant_id = %s",
+                (tenant_id,),
+            )
+            opportunities = int(cur.fetchone()["n"])
+            cur.execute(
+                "select count(*)::int as n from crm_contacts where tenant_id = %s",
+                (tenant_id,),
+            )
+            contacts = int(cur.fetchone()["n"])
+    return accounts, opportunities, contacts
 
 
 def test_dogfood_seed_idempotent() -> None:
@@ -16,6 +103,126 @@ def test_dogfood_seed_idempotent() -> None:
     assert first["tenant_id"] == second["tenant_id"]
     assert first["agent_id"] == second["agent_id"]
     assert first["embed_public_key"] == second["embed_public_key"]
+
+
+def test_reestablish_dogfood_tenant_wipe_swaps_admin_and_resets_graph() -> None:
+    tenant_id, _ = _prepare_stale_dogfood_tenant()
+
+    try:
+        summary = reestablish_dogfood_tenant(
+            auth0_org_id=_REESTABLISH_AUTH0_ORG,
+            admin_email=_REESTABLISH_ADMIN_EMAIL,
+            admin_user_id=_REESTABLISH_ADMIN_USER,
+            wipe=True,
+        )
+        assert summary.get("tenant_id") == str(tenant_id)
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "select auth0_org_id, token_balance from tenants where id = %s",
+                    (tenant_id,),
+                )
+                tenant_row = cur.fetchone()
+                assert tenant_row["auth0_org_id"] == _REESTABLISH_AUTH0_ORG
+                assert Decimal(str(tenant_row["token_balance"])) == _DOGFOOD_REESTABLISH_TOKEN_BALANCE
+
+                cur.execute(
+                    """
+                    select count(*)::int as n from tenant_users
+                    where tenant_id = %s and user_id = %s
+                    """,
+                    (tenant_id, _STALE_DOGFOOD_USER),
+                )
+                assert cur.fetchone()["n"] == 0
+                cur.execute(
+                    """
+                    select count(*)::int as n from rbac_group_members
+                    where tenant_id = %s and user_id = %s
+                    """,
+                    (tenant_id, _STALE_DOGFOOD_USER),
+                )
+                assert cur.fetchone()["n"] == 0
+
+                cur.execute(
+                    """
+                    select email, status from tenant_users
+                    where tenant_id = %s and user_id = %s
+                    """,
+                    (tenant_id, _REESTABLISH_ADMIN_USER),
+                )
+                admin_row = cur.fetchone()
+                assert admin_row is not None
+                assert admin_row["email"] == _REESTABLISH_ADMIN_EMAIL
+                assert admin_row["status"] == "active"
+
+                cur.execute(
+                    """
+                    select 1
+                    from rbac_group_members m
+                    join rbac_groups g on g.id = m.group_id
+                    where m.tenant_id = %s
+                      and m.user_id = %s
+                      and g.slug = 'admins'
+                    """,
+                    (tenant_id, _REESTABLISH_ADMIN_USER),
+                )
+                assert cur.fetchone() is not None
+
+        assert _dogfood_crm_counts(tenant_id) == (3, 5, 3)
+    finally:
+        seed_dogfood(reset=True)
+
+
+def test_reestablish_dogfood_tenant_creates_pending_invitation_without_admin_user_id() -> None:
+    tenant_id, _ = _prepare_stale_dogfood_tenant()
+
+    try:
+        reestablish_dogfood_tenant(
+            auth0_org_id=_REESTABLISH_AUTH0_ORG,
+            admin_email=_REESTABLISH_ADMIN_EMAIL,
+            admin_user_id=None,
+            wipe=True,
+        )
+
+        with db.connect(admin=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select count(*)::int as n from tenant_users
+                    where tenant_id = %s and lower(email) = lower(%s)
+                    """,
+                    (tenant_id, _REESTABLISH_ADMIN_EMAIL),
+                )
+                assert cur.fetchone()["n"] == 0
+
+                cur.execute(
+                    """
+                    select id from rbac_groups
+                    where tenant_id = %s and slug = 'admins'
+                    """,
+                    (tenant_id,),
+                )
+                admins_group_row = cur.fetchone()
+                assert admins_group_row is not None
+                admins_group_id = admins_group_row["id"]
+
+                cur.execute(
+                    """
+                    select email, status, group_ids
+                    from tenant_invitations
+                    where tenant_id = %s
+                      and lower(email) = lower(%s)
+                      and status = 'pending'
+                    """,
+                    (tenant_id, _REESTABLISH_ADMIN_EMAIL),
+                )
+                invite_row = cur.fetchone()
+                assert invite_row is not None
+                group_ids = invite_row.get("group_ids") or []
+                assert str(admins_group_id) in {str(gid) for gid in group_ids}
+    finally:
+        seed_dogfood(reset=True)
 
 
 def test_enablement_edge_triggers_run_false() -> None:

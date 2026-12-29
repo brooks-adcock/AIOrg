@@ -12,6 +12,7 @@ SKIP_CHECKS=0
 VERIFY_ONLY=0
 INITIAL_DEPLOY=0
 SYNC_SECRETS=0
+REESTABLISH_DOGFOOD=0
 DEPLOY_STEPS="checks,infra,backend,schema,frontends,verify"
 
 AWS_ACCOUNT_ID="${AWS_ACCOUNT_ID:-371544405947}"
@@ -37,6 +38,8 @@ Options:
   --verify-only    Run devops/prod/verify.sh only
   --initial        Atomic alias update for API/Worker (:live) instead of CodeDeploy
   --sync-secrets   Resolve dl:// refs via devops/resolve_secrets.sh prod (local only)
+  --reestablish-dogfood
+                   Invoke migrate lambda with reestablish_dogfood payload after schema step
   --steps LIST     Comma-separated subset: checks,infra,backend,schema,frontends,verify
 EOF
 }
@@ -48,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --verify-only) VERIFY_ONLY=1; DEPLOY_STEPS="verify"; shift ;;
     --initial) INITIAL_DEPLOY=1; shift ;;
     --sync-secrets) SYNC_SECRETS=1; shift ;;
+    --reestablish-dogfood) REESTABLISH_DOGFOOD=1; shift ;;
     --steps)
       DEPLOY_STEPS="${2:-}"
       shift 2
@@ -184,13 +188,23 @@ _migrate_payload_retriable() {
 }
 
 invoke_migrate_lambda() {
-  local outfile invoke_result fn_error body attempt=1 max_attempts=15 delay=3
+  local outfile invoke_result fn_error body attempt=1 max_attempts=15 delay=3 payload
   outfile="$(mktemp)"
+  if [[ "$REESTABLISH_DOGFOOD" -eq 1 ]]; then
+    payload="$(jq -n \
+      --arg org_id "${DOGFOOD_AUTH0_ORG_ID:-}" \
+      --arg admin_email "${DOGFOOD_ADMIN_EMAIL:-${BACKOFFICE_STAFF_ALLOWLIST%%,*}}" \
+      --arg admin_user_id "${DOGFOOD_ADMIN_USER_ID:-}" \
+      '{reestablish_dogfood: true, dogfood_auth0_org_id: (if $org_id != "" then $org_id else null end), dogfood_admin_email: (if $admin_email != "" then $admin_email else null end), dogfood_admin_user_id: (if $admin_user_id != "" then $admin_user_id else null end)}')"
+  else
+    payload='{}'
+  fi
   while [[ "$attempt" -le "$max_attempts" ]]; do
     if ! invoke_result="$(aws lambda invoke \
       --region "$AWS_REGION" \
+      --cli-read-timeout 310 \
       --function-name "aiorg-migrate-lambda:live" \
-      --payload '{}' \
+      --payload "$payload" \
       --cli-binary-format raw-in-base64-out \
       "$outfile" \
       --output json 2>&1)"; then
@@ -203,6 +217,9 @@ invoke_migrate_lambda() {
     fn_error="$(jq -r '.FunctionError // empty' <<<"$invoke_result")"
     body="$(cat "$outfile" 2>/dev/null || true)"
     if [[ -z "$fn_error" ]] && ! jq -e '.ok == false or (.error != null and .error != "")' "$outfile" >/dev/null 2>&1; then
+      if [[ "$REESTABLISH_DOGFOOD" -eq 1 ]]; then
+        jq '.dogfood' "$outfile"
+      fi
       rm -f "$outfile"
       echo "migrate lambda ok"
       return 0

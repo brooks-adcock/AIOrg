@@ -104,7 +104,7 @@ def _enqueue_supervisor_pending(
           has_direct_change, run_after, first_marked_at
         ) values (
           %s, %s, %s, %s, 'pending', 'commit', true,
-          now() + make_interval(secs => %s),
+          now() + make_interval(secs => %s::double precision),
           now()
         )
         on conflict (tenant_id, agent_id) where (status = 'pending')
@@ -115,7 +115,7 @@ def _enqueue_supervisor_pending(
           error_message = null,
           run_after = least(
             greatest(agent_runs.run_after, excluded.run_after),
-            agent_runs.first_marked_at + make_interval(secs => %s)
+            agent_runs.first_marked_at + make_interval(secs => %s::double precision)
           )
         """,
         (

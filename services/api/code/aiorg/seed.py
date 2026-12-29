@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
-from aiorg import commit, crm, db
+from aiorg import blobs, commit, crm, db, secrets
 from aiorg.nodes import recompute_agent_dependencies
 from aiorg.crm import (
     ACCOUNT_SCHEMA_REF,
@@ -289,60 +291,377 @@ def materialize_demo_subgraph(
     }
 
 
+_TENANT_PURGE_DELETE_BEFORE_NULLING = (
+    "version_citations",
+    "version_sources",
+    "context_chunks",
+    "context_entity_links",
+    "external_object_links",
+    "connector_cursors",
+    "graph_node_positions",
+    "graph_edge_routes",
+    "node_flags",
+    "rbac_node_permissions",
+    "rbac_swimlane_permissions",
+    "rbac_group_members",
+    "rbac_groups",
+    "chat_messages",
+    "chat_threads",
+    "mcp_oauth_codes",
+    "mcp_oauth_grants",
+    "api_keys",
+    "tenant_sso_connections",
+    "tenant_invitations",
+    "tenant_users",
+    "agent_sessions",
+    "agent_surfaces",
+    "crm_contacts",
+    "crm_opportunities",
+    "crm_accounts",
+    "billing_ledger_entries",
+    "usage_events",
+)
+
+_TENANT_PURGE_DELETE_AFTER_NULLING = (
+    "context_versions",
+    "agent_runs",
+    "agent_version_outputs",
+    "agent_version_sources",
+    "agent_dependencies",
+    "blobs",
+    "agent_versions",
+    "agents",
+    "contexts",
+    "connector_connections",
+    "secret_vault_entries",
+)
+
+
+def _parse_storage_uri(uri: str) -> tuple[str, str] | None:
+    parsed = urlparse(uri)
+    if parsed.scheme != "s3" or not parsed.netloc or not parsed.path.lstrip("/"):
+        return None
+    return parsed.netloc, parsed.path.lstrip("/")
+
+
+def _resolve_dogfood_admin_email(admin_email: str | None) -> str:
+    if admin_email and admin_email.strip():
+        return admin_email.strip()
+    env_email = os.environ.get("DOGFOOD_ADMIN_EMAIL", "").strip()
+    if env_email:
+        return env_email
+    allowlist = os.environ.get("BACKOFFICE_STAFF_ALLOWLIST", "")
+    for part in allowlist.split(","):
+        candidate = part.strip()
+        if candidate and "@" in candidate:
+            return candidate
+    return "brooks@ceptionlabs.ai"
+
+
+def _best_effort_purge_tenant_storage(conn, *, tenant_id: UUID) -> None:
+    vault = secrets.get_secret_vault()
+    s3 = blobs._s3_client()
+    with conn.cursor() as cur:
+        cur.execute(
+            "select storage_uri from blobs where tenant_id = %s",
+            (tenant_id,),
+        )
+        for row in cur.fetchall():
+            uri = row.get("storage_uri")
+            if not uri:
+                continue
+            parsed = _parse_storage_uri(str(uri))
+            if parsed is None:
+                continue
+            bucket, key = parsed
+            try:
+                s3.delete_object(Bucket=bucket, Key=key)
+            except Exception:
+                log.debug("S3 delete skipped for %s", uri, exc_info=True)
+
+        cur.execute(
+            """
+            select secret_ref from connector_connections
+            where tenant_id = %s and secret_ref is not null
+            """,
+            (tenant_id,),
+        )
+        for row in cur.fetchall():
+            secret_ref = row.get("secret_ref")
+            if not secret_ref:
+                continue
+            try:
+                vault.delete_secret(
+                    conn, tenant_id=tenant_id, secret_ref=str(secret_ref)
+                )
+            except Exception:
+                log.debug(
+                    "vault delete skipped for secret_ref %s",
+                    secret_ref,
+                    exc_info=True,
+                )
+
+
+def _delete_tenant_scoped_rows(conn, *, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        for table in _TENANT_PURGE_DELETE_BEFORE_NULLING:
+            cur.execute(f"delete from {table} where tenant_id = %s", (tenant_id,))
+        cur.execute(
+            "update contexts set current_version_id = null where tenant_id = %s",
+            (tenant_id,),
+        )
+        cur.execute(
+            "update agents set active_version_id = null where tenant_id = %s",
+            (tenant_id,),
+        )
+        for table in _TENANT_PURGE_DELETE_AFTER_NULLING:
+            cur.execute(f"delete from {table} where tenant_id = %s", (tenant_id,))
+
+
+def _reset_dogfood_tenant_row(conn, *, tenant_id: UUID) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update tenants
+            set status = 'active',
+                name = 'AIOrg Dogfood',
+                purged_at = null,
+                flagged_for_deletion_at = null,
+                purge_scheduled_at = null,
+                token_balance = 0
+            where id = %s
+            """,
+            (tenant_id,),
+        )
+
+
+def _seed_dogfood_on_conn(
+    conn, *, force: bool = False, reset: bool = False
+) -> dict[str, Any]:
+    tenant_existed = False
+    with conn.cursor() as cur:
+        cur.execute("select id from tenants where slug = %s", (TENANT_SLUG,))
+        row = cur.fetchone()
+        if row:
+            tenant_id = row["id"]
+            tenant_existed = True
+            log.info("dogfood tenant exists (%s); ensuring subgraph", tenant_id)
+        else:
+            tenant_id = uuid7()
+            cur.execute(
+                """
+                insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
+                values (%s, %s, %s, %s, %s)
+                """,
+                (tenant_id, TENANT_SLUG, "AIOrg Dogfood", None, 5),
+            )
+            log.info("created dogfood tenant %s", tenant_id)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "select set_config('app.current_tenant_id', %s, true)",
+            (str(tenant_id),),
+        )
+
+    if reset and tenant_existed:
+        _wipe_dogfood_reset_state(conn, tenant_id=tenant_id)
+
+    populate_sample_data = (not tenant_existed) or reset or force
+    summary = materialize_demo_subgraph(
+        conn,
+        tenant_id=tenant_id,
+        tenant_slug=TENANT_SLUG,
+        populate_sample_data=populate_sample_data,
+        seed_sample_transcripts=False,
+    )
+
+    if populate_sample_data:
+        with conn.cursor() as cur:
+            cur.execute(
+                "delete from agent_runs where tenant_id = %s and status = 'pending'",
+                (tenant_id,),
+            )
+        _reset_dogfood_billing_grant(conn, tenant_id=tenant_id)
+    else:
+        _ensure_dogfood_seed_grant_if_missing(conn, tenant_id=tenant_id)
+
+    return summary
+
+
 def seed_dogfood(*, force: bool = False, reset: bool = False) -> dict[str, Any]:
     """Create or refresh the dogfood tenant subgraph. Safe to re-run.
 
     Uses ADMIN_DATABASE_URL (postgres) so tenant bootstrap is not blocked by RLS.
     """
     with db.connect(admin=True) as conn:
-        tenant_existed = False
-        with conn.cursor() as cur:
-            cur.execute("select id from tenants where slug = %s", (TENANT_SLUG,))
-            row = cur.fetchone()
-            if row:
-                tenant_id = row["id"]
-                tenant_existed = True
-                log.info("dogfood tenant exists (%s); ensuring subgraph", tenant_id)
-            else:
-                tenant_id = uuid7()
-                cur.execute(
-                    """
-                    insert into tenants (id, slug, name, monthly_token_budget, max_concurrent_runs)
-                    values (%s, %s, %s, %s, %s)
-                    """,
-                    (tenant_id, TENANT_SLUG, "AIOrg Dogfood", None, 5),
-                )
-                log.info("created dogfood tenant %s", tenant_id)
+        return _seed_dogfood_on_conn(conn, force=force, reset=reset)
 
+
+def reestablish_dogfood_tenant(
+    conn=None,
+    *,
+    auth0_org_id: str | None = None,
+    admin_email: str | None = None,
+    admin_user_id: str | None = None,
+    wipe: bool = True,
+) -> dict[str, Any]:
+    if conn is None:
+        with db.connect(admin=True) as conn:
+            return reestablish_dogfood_tenant(
+                conn,
+                auth0_org_id=auth0_org_id,
+                admin_email=admin_email,
+                admin_user_id=admin_user_id,
+                wipe=wipe,
+            )
+
+    effective_admin_email = _resolve_dogfood_admin_email(admin_email)
+    tenant_id: UUID | None = None
+    stored_auth0_org_id: str | None = None
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "select id, auth0_org_id from tenants where slug = %s",
+            (TENANT_SLUG,),
+        )
+        row = cur.fetchone()
+
+    if row:
+        tenant_id = row["id"]
+        stored_auth0_org_id = row.get("auth0_org_id")
         with conn.cursor() as cur:
             cur.execute(
                 "select set_config('app.current_tenant_id', %s, true)",
                 (str(tenant_id),),
             )
 
-        if reset and tenant_existed:
-            _wipe_dogfood_reset_state(conn, tenant_id=tenant_id)
-
-        populate_sample_data = (not tenant_existed) or reset or force
-        summary = materialize_demo_subgraph(
-            conn,
-            tenant_id=tenant_id,
-            tenant_slug=TENANT_SLUG,
-            populate_sample_data=populate_sample_data,
-            seed_sample_transcripts=False,
-        )
-
-        if populate_sample_data:
+        if wipe:
+            _best_effort_purge_tenant_storage(conn, tenant_id=tenant_id)
+            _delete_tenant_scoped_rows(conn, tenant_id=tenant_id)
+            _reset_dogfood_tenant_row(conn, tenant_id=tenant_id)
+        elif (
+            auth0_org_id
+            and stored_auth0_org_id
+            and stored_auth0_org_id != auth0_org_id
+        ):
             with conn.cursor() as cur:
                 cur.execute(
-                    "delete from agent_runs where tenant_id = %s and status = 'pending'",
+                    "delete from tenant_sso_connections where tenant_id = %s",
                     (tenant_id,),
                 )
-            _reset_dogfood_billing_grant(conn, tenant_id=tenant_id)
-        else:
-            _ensure_dogfood_seed_grant_if_missing(conn, tenant_id=tenant_id)
+                cur.execute(
+                    "delete from tenant_invitations where tenant_id = %s",
+                    (tenant_id,),
+                )
+                cur.execute(
+                    "delete from tenant_users where tenant_id = %s",
+                    (tenant_id,),
+                )
+                cur.execute(
+                    """
+                    delete from rbac_group_members
+                    where tenant_id = %s and user_id <> 'dev-admin'
+                    """,
+                    (tenant_id,),
+                )
 
-    return summary
+    seed_summary = _seed_dogfood_on_conn(conn, force=True, reset=wipe)
+    tenant_id = UUID(str(seed_summary["tenant_id"]))
+
+    final_auth0_org_id = stored_auth0_org_id
+    if auth0_org_id and auth0_org_id.strip():
+        final_auth0_org_id = auth0_org_id.strip()
+        with conn.cursor() as cur:
+            cur.execute(
+                "update tenants set auth0_org_id = %s where id = %s",
+                (final_auth0_org_id, tenant_id),
+            )
+
+    admins_group_id: UUID | None = None
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id from rbac_groups
+            where tenant_id = %s and slug = 'admins'
+            """,
+            (tenant_id,),
+        )
+        admins_row = cur.fetchone()
+        if admins_row:
+            admins_group_id = admins_row["id"]
+
+    admin_already_accepted = False
+    if admin_user_id and admin_user_id.strip():
+        clean_user_id = admin_user_id.strip()
+        if admins_group_id:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    insert into rbac_group_members (tenant_id, group_id, user_id)
+                    values (%s, %s, %s)
+                    on conflict (tenant_id, group_id, user_id) do nothing
+                    """,
+                    (tenant_id, admins_group_id, clean_user_id),
+                )
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    insert into tenant_users (
+                      tenant_id, user_id, email, status
+                    ) values (%s, %s, %s, 'active')
+                    on conflict (tenant_id, user_id) do update set
+                      email = excluded.email,
+                      status = 'active',
+                      updated_at = now()
+                    """,
+                    (tenant_id, clean_user_id, effective_admin_email.lower()),
+                )
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select status from tenant_users
+                    where tenant_id = %s and user_id = %s
+                    """,
+                    (tenant_id, clean_user_id),
+                )
+                user_row = cur.fetchone()
+                admin_already_accepted = bool(
+                    user_row and user_row.get("status") == "active"
+                )
+
+    if (
+        effective_admin_email
+        and admins_group_id
+        and not admin_already_accepted
+    ):
+        invite_email = effective_admin_email.strip().lower()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                delete from tenant_invitations
+                where tenant_id = %s and lower(email) = %s and status = 'pending'
+                """,
+                (tenant_id, invite_email),
+            )
+            cur.execute(
+                """
+                insert into tenant_invitations (
+                  id, tenant_id, email, group_ids, invited_by, status, expires_at
+                ) values (%s, %s, %s, %s, 'system', 'pending', now() + interval '30 days')
+                """,
+                (uuid7(), tenant_id, invite_email, [admins_group_id]),
+            )
+
+    return {
+        "tenant_id": str(tenant_id),
+        "tenant_slug": TENANT_SLUG,
+        "auth0_org_id": final_auth0_org_id,
+        "admin_email": effective_admin_email,
+        "admin_user_id": admin_user_id,
+        "wiped": bool(wipe),
+        "prospect_calls_context_id": seed_summary.get("prospect_calls_context_id"),
+        "embed_public_key": seed_summary.get("embed_public_key"),
+    }
 
 
 def _ensure_enablement(conn, tenant_id: UUID) -> UUID:
@@ -4061,9 +4380,27 @@ def _cli_main() -> None:
         help="Blueprint slug (b2b_saas_default or b2b_saas_demo)",
     )
     parser.add_argument("--reset", action="store_true", help="Reset transient runs and children")
+    parser.add_argument(
+        "--wipe",
+        action="store_true",
+        help="Wipe and reestablish the dogfood tenant",
+    )
+    parser.add_argument(
+        "--auth0-org-id",
+        default=None,
+        help="Auth0 organization id for dogfood reestablish",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
+    if args.wipe:
+        print(
+            reestablish_dogfood_tenant(
+                wipe=True,
+                auth0_org_id=args.auth0_org_id,
+            )
+        )
+        return
     if args.slug == TENANT_SLUG and args.blueprint == "b2b_saas_demo":
         print(seed_dogfood(reset=args.reset))
         return

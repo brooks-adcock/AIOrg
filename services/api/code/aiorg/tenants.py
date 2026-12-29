@@ -90,7 +90,7 @@ def provision_tenant(
             cur.execute(
                 f"""
                 select id, slug, name, status, auth0_org_id, token_balance, created_at
-                from {create_rpc}(%s, %s, %s, %s)
+                from {create_rpc}(%s::uuid, %s::text, %s::text, %s::text)
                 """,
                 (tenant_id, clean_slug, clean_name, auth0_org_id),
             )
@@ -134,7 +134,7 @@ def provision_tenant(
             cur.execute(
                 """
                 select token_balance, ledger_entry_id
-                from grant_tenant_starter_tokens(%s, %s::numeric, %s, %s, %s)
+                from grant_tenant_starter_tokens(%s::uuid, %s::numeric, %s::uuid, %s::text, %s::text)
                 """,
                 (
                     tenant_id,

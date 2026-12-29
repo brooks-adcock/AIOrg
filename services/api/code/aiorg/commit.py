@@ -406,7 +406,7 @@ def _mark_wave(
               %s, %s, %s, %s, 'pending',
               case when %s then 'commit' else 'upstream_wave' end,
               %s,
-              now() + make_interval(secs => %s),
+              now() + make_interval(secs => %s::double precision),
               now()
             )
             on conflict (tenant_id, agent_id) where (status = 'pending')
@@ -414,7 +414,7 @@ def _mark_wave(
               has_direct_change = agent_runs.has_direct_change or excluded.has_direct_change,
               run_after = least(
                 greatest(agent_runs.run_after, excluded.run_after),
-                agent_runs.first_marked_at + make_interval(secs => %s)
+                agent_runs.first_marked_at + make_interval(secs => %s::double precision)
               )
             """,
             (

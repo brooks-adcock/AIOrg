@@ -92,7 +92,7 @@ class PostgresTokenBucketLimiter:
     ) -> bool:
         with conn.cursor() as cur:
             cur.execute(
-                "select check_embed_rate_limit(%s, %s, %s) as allowed",
+                "select check_embed_rate_limit(%s::text, %s::double precision, %s::double precision) as allowed",
                 (key, rate_per_minute, burst_arg),
             )
             row = cur.fetchone()
