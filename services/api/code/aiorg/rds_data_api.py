@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -133,8 +134,12 @@ def _embed_pg_array_value_casts(
             continue
         if not isinstance(value, (list, tuple)) or not _is_scalar_pg_array(value):
             continue
+        pattern = re.compile(rf":{re.escape(name)}\b(?!\s*::)")
+        if not value:
+            # Untyped '{}' resolves to the target column's array type (uuid[], text[], etc.).
+            sql = pattern.sub("'{}'", sql)
+            continue
         cast = _pg_array_sql_type(value)
-        pattern = re.compile(rf":{re.escape(name)}(?!\s*::)")
         sql = pattern.sub(f":{name}::{cast}[]", sql)
     return sql
 
@@ -148,11 +153,14 @@ def _embed_pg_array_casts(
         value = value_for(name)
         if not isinstance(value, (list, tuple)):
             continue
-        cast = _pg_array_sql_type(value)
         pattern = re.compile(
             rf"\bany\s*\(\s*:{re.escape(name)}\s*\)",
             re.IGNORECASE,
         )
+        if not value:
+            sql = pattern.sub("any('{}')", sql)
+            continue
+        cast = _pg_array_sql_type(value)
         sql = pattern.sub(f"any(CAST(:{name} AS {cast}[]))", sql)
     return sql
 
@@ -250,6 +258,8 @@ def _translate_named_sql_and_params(
     for name in ordered_names:
         if name not in params:
             raise KeyError(name)
+        if not re.search(rf":{re.escape(name)}\b", translated):
+            continue
         value = params[name]
         parameters.append(
             _format_sql_parameter(
@@ -301,6 +311,8 @@ def translate_sql_and_params(
     parameters: list[dict[str, Any]] = []
     for idx, value in enumerate(values):
         name = f"p{idx}"
+        if not re.search(rf":{re.escape(name)}\b", translated):
+            continue
         parameters.append(
             _format_sql_parameter(
                 name,
@@ -415,6 +427,13 @@ class RdsDataApiCursor:
         return None
 
 
+@functools.lru_cache(maxsize=4)
+def _get_rds_data_client(region_name: str) -> Any:
+    import boto3
+
+    return boto3.client("rds-data", region_name=region_name)
+
+
 class RdsDataApiConnection:
     def __init__(
         self,
@@ -426,12 +445,7 @@ class RdsDataApiConnection:
         client: Any = None,
     ) -> None:
         if client is None:
-            import boto3
-
-            client = boto3.client(
-                "rds-data",
-                region_name=os.environ.get("AWS_REGION", "us-east-1"),
-            )
+            client = _get_rds_data_client(os.environ.get("AWS_REGION", "us-east-1"))
         self._client = client
         self._cluster_arn = cluster_arn
         self._secret_arn = secret_arn

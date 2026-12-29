@@ -7,11 +7,24 @@ export const selectClassName =
 
 export async function parseApiError(res: Response): Promise<string> {
   try {
-    const data = (await res.json()) as { detail?: string; error?: string }
-    return data.detail || data.error || `HTTP ${res.status}`
+    const contentType = res.headers.get('content-type') ?? ''
+    if (contentType.includes('application/json') || !contentType) {
+      const data = (await res.json()) as {
+        detail?: unknown
+        message?: unknown
+        error?: unknown
+      }
+      if (typeof data.detail === 'string' && data.detail.trim()) return data.detail
+      if (typeof data.message === 'string' && data.message.trim()) return data.message
+      if (typeof data.error === 'string' && data.error.trim()) return data.error
+    } else {
+      const text = (await res.text()).trim()
+      if (text) return text.slice(0, 300)
+    }
   } catch {
-    return `HTTP ${res.status}`
+    // Fall back to HTTP status below.
   }
+  return res.statusText ? `${res.status} ${res.statusText}` : `HTTP ${res.status}`
 }
 
 export function slugify(value: string): string {

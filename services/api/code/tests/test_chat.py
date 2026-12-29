@@ -757,18 +757,19 @@ def test_chat_stream_error_logs_exception_and_emits_sse_error(monkeypatch, caplo
         mode="dev_bypass",
     )
 
-    monkeypatch.setattr(chat_handler, "_ensure_thread_exists", lambda _auth, _tid: None)
+    monkeypatch.setattr(chat_handler.chat, "prepare_chat_turn", lambda **_kwargs: object())
 
-    def _boom(**_kwargs):
+    def _boom(_prepared):
         raise RuntimeError("simulated chat turn failure")
         yield  # pragma: no cover
 
-    monkeypatch.setattr(chat_handler.chat, "iter_chat_turn_events", _boom)
+    monkeypatch.setattr(chat_handler.chat, "stream_chat_turn", _boom)
 
     app = create_app()
     app.dependency_overrides[chat_handler.get_auth_context] = lambda: auth
     client = TestClient(app)
 
+    monkeypatch.setenv("APP_ENV", "dev")
     with caplog.at_level("ERROR", logger="handlers.chat"):
         res = client.post(
             f"/v1/chat/threads/{thread_id}/messages",
@@ -779,3 +780,151 @@ def test_chat_stream_error_logs_exception_and_emits_sse_error(monkeypatch, caplo
     events = _parse_sse_events(res.text)
     assert events == [{"type": "error", "detail": "simulated chat turn failure"}]
     assert any("chat stream error" in rec.getMessage() for rec in caplog.records)
+
+    # Production sanitizes unexpected exception messages behind a log reference ID.
+    caplog.clear()
+    monkeypatch.setenv("APP_ENV", "prod")
+    with caplog.at_level("ERROR", logger="handlers.chat"):
+        prod_res = client.post(
+            f"/v1/chat/threads/{thread_id}/messages",
+            json={"message": "hello", "stream": True},
+        )
+
+    assert prod_res.status_code == 200
+    prod_events = _parse_sse_events(prod_res.text)
+    assert len(prod_events) == 1
+    assert prod_events[0]["type"] == "error"
+    assert "simulated chat turn failure" not in prod_events[0]["detail"]
+    assert "ref " in prod_events[0]["detail"]
+
+
+def test_bedrock_parallel_tool_results_grouped_and_blank_text_omitted() -> None:
+    """Consecutive tool messages must merge into one Bedrock user turn with multiple toolResults."""
+    from aiorg.llm import _encode_bedrock_messages
+
+    encoded = _encode_bedrock_messages(
+        [
+            {"role": "user", "content": "Run two tools"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc-1", "name": "list_accounts", "arguments": {}},
+                    {"id": "tc-2", "name": "get_report", "arguments": {"report_slug": "pipeline"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tc-1", "content": '{"ok": true}'},
+            {"role": "tool", "tool_call_id": "tc-2", "content": ""},
+            {"role": "assistant", "content": "Done."},
+        ]
+    )
+
+    assert [m["role"] for m in encoded] == ["user", "assistant", "user", "assistant"]
+    # Assistant turn has no empty text block.
+    assert all("text" not in b or b["text"] for b in encoded[1]["content"])
+    assert [b["toolUse"]["toolUseId"] for b in encoded[1]["content"]] == ["tc-1", "tc-2"]
+    # Tool results grouped into ONE user message, and blank result defaulted to non-empty text.
+    tool_results = [b["toolResult"] for b in encoded[2]["content"]]
+    assert [r["toolUseId"] for r in tool_results] == ["tc-1", "tc-2"]
+    assert tool_results[1]["content"][0]["text"] == "ok"
+
+
+def test_append_history_after_tool_turn_produces_strict_alternating_bedrock_messages() -> None:
+    """Prior tool-calling assistant turns replay cleanly as text so Bedrock Converse stays valid."""
+    from aiorg.chat import append_history_to_llm_messages
+    from aiorg.llm import _encode_bedrock_messages
+
+    llm_messages: list[dict[str, Any]] = []
+    append_history_to_llm_messages(
+        llm_messages,
+        [
+            {"role": "user", "content": "Check pipeline"},
+            {
+                "role": "assistant",
+                "content": "Pipeline is $1.2M.",
+                "tool_calls": [
+                    {"name": "get_report", "ok": True, "summary": "get_report returned pipeline-forecast"}
+                ],
+            },
+        ],
+    )
+    llm_messages.append({"role": "user", "content": "And what about Acme?"})
+
+    encoded = _encode_bedrock_messages(llm_messages)
+    assert [m["role"] for m in encoded] == ["user", "assistant", "user"]
+    # No fabricated unsigned toolUse/toolResult blocks from history.
+    assert all("toolUse" not in b and "toolResult" not in b for m in encoded for b in m["content"])
+    assert "[Tools used:" in encoded[1]["content"][0]["text"]
+
+
+def test_bedrock_provider_rejects_unsupported_model() -> None:
+    import pytest
+    from aiorg.llm import BedrockConverseProvider, LlmRequest
+
+    provider = BedrockConverseProvider(region_name="us-west-2")
+    with pytest.raises(ValueError, match="not supported on Bedrock"):
+        provider.invoke(
+            LlmRequest(
+                model="gemini-2.5-pro",
+                system="You are helpful.",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        )
+
+
+def test_chat_blank_message_returns_400_and_failed_turn_leaves_no_orphan_user_row(
+    monkeypatch,
+) -> None:
+    app = create_app()
+    client = TestClient(app)
+
+    create_res = client.post("/v1/chat/threads", json={"model": "claude-sonnet-4-6"})
+    assert create_res.status_code == 201
+    thread_id = create_res.json()["id"]
+
+    blank_res = client.post(
+        f"/v1/chat/threads/{thread_id}/messages",
+        json={"message": "   ", "stream": True},
+    )
+    assert blank_res.status_code == 400
+
+    # Simulate an LLM provider crash mid-turn and confirm no orphaned user message is persisted.
+    class _FailingProvider:
+        def list_models(self):
+            return [{"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "provider": "test"}]
+
+        def invoke(self, _req):
+            raise RuntimeError("boom during invoke")
+
+    monkeypatch.setattr("aiorg.llm.get_llm_provider", lambda: _FailingProvider())
+
+    monkeypatch.setenv("APP_ENV", "dev")
+    fail_res = client.post(
+        f"/v1/chat/threads/{thread_id}/messages",
+        json={"message": "will fail", "stream": True},
+    )
+    assert fail_res.status_code == 200
+    events = _parse_sse_events(fail_res.text)
+    assert any(e.get("type") == "error" for e in events)
+
+    thread_after = client.get(f"/v1/chat/threads/{thread_id}").json()
+    assert thread_after["messages"] == []
+
+
+def test_ui_effects_accumulator_skips_invalidation_when_force_required() -> None:
+    from aiorg.chat.effects import UiEffectsAccumulator
+
+    acc = UiEffectsAccumulator()
+    cards = acc.record_tool_result(
+        tool_name="mutate_agent",
+        tool_arguments={"agent_id": "a-1", "name": "Risky"},
+        tool_result={
+            "force_required": True,
+            "applied": False,
+            "assessment": "worried",
+            "advice": "Too broad.",
+        },
+    )
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "sme_draft_review"
+    assert acc.to_dict() == {"invalidate_keys": [], "affected_node_ids": [], "navigate": None}

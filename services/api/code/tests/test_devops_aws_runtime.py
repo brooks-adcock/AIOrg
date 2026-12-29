@@ -235,6 +235,31 @@ class TestTranslateSqlAndParams:
         assert sql == "insert into chat_messages (referenced_thread_ids) values (:p0::uuid[])"
         assert params[0]["value"] == {"stringValue": "{}"}
 
+    def test_uncast_empty_array_inlines_untyped_literal(self) -> None:
+        sql, params = translate_sql_and_params(
+            "insert into t (ids, name) values (%s, %s)",
+            ([], "alpha"),
+        )
+        assert sql == "insert into t (ids, name) values ('{}', :p1)"
+        assert [p["name"] for p in params] == ["p1"]
+
+    def test_uncast_empty_array_in_any_inlines_untyped_literal(self) -> None:
+        sql, params = translate_sql_and_params(
+            "select id from t where id = any(%s)",
+            ([],),
+        )
+        assert sql == "select id from t where id = any('{}')"
+        assert params == []
+
+    def test_array_cast_word_boundary_does_not_corrupt_p10(self) -> None:
+        values = tuple(["a"] if i == 1 else f"v{i}" for i in range(11))
+        placeholders = ", ".join(["%s"] * 11)
+        sql, params = translate_sql_and_params(f"insert into t values ({placeholders})", values)
+        assert ":p1::text[]" in sql
+        assert ":p10::text[]" not in sql
+        assert ":p10" in sql
+        assert len(params) == 11
+
     @pytest.mark.parametrize(
         "value,expected_hint,expected_key",
         [
