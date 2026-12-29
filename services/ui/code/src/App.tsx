@@ -52,7 +52,7 @@ function initialAppView(): AppView {
 
 export default function App() {
   const queryClient = useQueryClient()
-  const { me, activeTenantSlug } = useAuth()
+  const { me, activeTenantSlug, activeUserId } = useAuth()
   const [activeView, setActiveView] = useState<AppView>(initialAppView)
   const isAdmin = me ? Boolean(me.is_admin ?? me.is_tenant_admin) : true
   const canManageSecrets = me ? Boolean(me.can_manage_secrets) : true
@@ -112,39 +112,44 @@ export default function App() {
       const keys = effects.invalidate_keys
       if (!keys?.length) return
 
+      const toInvalidate = new Set<string>()
       for (const key of keys) {
         switch (key) {
           case 'flags':
-            void queryClient.invalidateQueries({ queryKey: ['flags'] })
+            toInvalidate.add('flags')
             break
           case 'graph':
           case 'agents':
           case 'contexts':
-            void queryClient.invalidateQueries({ queryKey: ['graph'] })
-            void queryClient.invalidateQueries({ queryKey: ['flags'] })
+            toInvalidate.add('graph')
+            toInvalidate.add('flags')
             break
           case 'crm':
-            void queryClient.invalidateQueries({ queryKey: ['crm'] })
+            toInvalidate.add('crm')
             break
           case 'reports':
-            void queryClient.invalidateQueries({ queryKey: ['reports'] })
+            toInvalidate.add('reports')
             break
           case 'access':
           case 'rbac':
-            void queryClient.invalidateQueries({ queryKey: ['access'] })
-            void queryClient.invalidateQueries({ queryKey: ['rbac'] })
+            toInvalidate.add('access')
+            toInvalidate.add('rbac')
             break
           case 'secrets':
-            void queryClient.invalidateQueries({ queryKey: ['secrets'] })
+            toInvalidate.add('secrets')
             break
           case 'billing':
-            void queryClient.invalidateQueries({ queryKey: ['billing'] })
+            toInvalidate.add('billing')
             break
         }
       }
 
-      void queryClient.invalidateQueries({ queryKey: ['graph'] })
-      setDrawerRefreshNonce((n) => n + 1)
+      for (const queryKey of toInvalidate) {
+        void queryClient.invalidateQueries({ queryKey: [queryKey] })
+      }
+      if (toInvalidate.size > 0) {
+        setDrawerRefreshNonce((n) => n + 1)
+      }
     },
     [queryClient],
   )
@@ -277,6 +282,7 @@ export default function App() {
         onToggleChat={() => setChatOpen((prev) => !prev)}
         rightSidebar={
           <ChatSidebar
+            key={`${me?.tenant_id ?? activeTenantSlug}:${me?.user_id ?? activeUserId}`}
             open={chatOpen}
             onClose={() => setChatOpen(false)}
             uiContext={{

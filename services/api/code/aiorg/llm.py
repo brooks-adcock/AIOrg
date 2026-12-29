@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import uuid
@@ -259,6 +260,33 @@ def _tool_input_schema(tool: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "properties": {}}
 
 
+def _append_merged_anthropic_message(
+    encoded: list[dict[str, Any]],
+    role: str,
+    content: str | list[dict[str, Any]],
+) -> None:
+    if isinstance(content, str):
+        if not content:
+            return
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
+    else:
+        blocks = content
+        if not blocks:
+            return
+
+    if encoded and encoded[-1]["role"] == role:
+        prev_content = encoded[-1]["content"]
+        prev_blocks = (
+            [{"type": "text", "text": prev_content}]
+            if isinstance(prev_content, str)
+            else list(prev_content)
+        )
+        encoded[-1]["content"] = [*prev_blocks, *blocks]
+        return
+
+    encoded.append({"role": role, "content": content})
+
+
 def _encode_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     encoded: list[dict[str, Any]] = []
     index = 0
@@ -277,7 +305,7 @@ def _encode_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str,
                     },
                 )
                 index += 1
-            encoded.append({"role": "user", "content": tool_results})
+            _append_merged_anthropic_message(encoded, "user", tool_results)
             continue
         if role == "assistant" and message.get("tool_calls"):
             content_blocks: list[dict[str, Any]] = []
@@ -299,9 +327,9 @@ def _encode_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str,
                         "input": tool_call["arguments"],
                     },
                 )
-            encoded.append({"role": "assistant", "content": content_blocks})
+            _append_merged_anthropic_message(encoded, "assistant", content_blocks)
         else:
-            encoded.append({"role": role, "content": message.get("content", "")})
+            _append_merged_anthropic_message(encoded, role, message.get("content", ""))
         index += 1
     return encoded
 
@@ -389,17 +417,48 @@ def _encode_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, An
     return contents
 
 
+def _append_merged_bedrock_message(
+    encoded: list[dict[str, Any]],
+    role: str,
+    blocks: list[dict[str, Any]],
+) -> None:
+    if not blocks:
+        return
+    if encoded and encoded[-1]["role"] == role:
+        encoded[-1]["content"].extend(blocks)
+        return
+    encoded.append({"role": role, "content": list(blocks)})
+
+
 def _encode_bedrock_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     encoded: list[dict[str, Any]] = []
-    for message in messages:
+    index = 0
+    while index < len(messages):
+        message = messages[index]
         role = message.get("role", "user")
+        if role == "tool":
+            tool_results: list[dict[str, Any]] = []
+            while index < len(messages) and messages[index].get("role") == "tool":
+                tool_message = messages[index]
+                raw_text = str(tool_message.get("content", ""))
+                tool_results.append(
+                    {
+                        "toolResult": {
+                            "toolUseId": tool_message["tool_call_id"],
+                            "content": [{"text": raw_text if raw_text.strip() else "ok"}],
+                        },
+                    },
+                )
+                index += 1
+            _append_merged_bedrock_message(encoded, "user", tool_results)
+            continue
         if role == "assistant" and message.get("tool_calls"):
             content: list[dict[str, Any]] = []
             for raw_reasoning in message.get("bedrock_reasoning_blocks") or ():
                 if isinstance(raw_reasoning, dict) and "reasoningContent" in raw_reasoning:
                     content.append({"reasoningContent": raw_reasoning["reasoningContent"]})
-            text_content = message.get("content", "")
-            if text_content:
+            text_content = str(message.get("content") or "")
+            if text_content.strip():
                 content.append({"text": text_content})
             for tool_call in message["tool_calls"]:
                 content.append(
@@ -411,29 +470,12 @@ def _encode_bedrock_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
                         },
                     },
                 )
-            encoded.append({"role": "assistant", "content": content})
-            continue
-        if role == "tool":
-            encoded.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "toolResult": {
-                                "toolUseId": message["tool_call_id"],
-                                "content": [{"text": str(message.get("content", ""))}],
-                            },
-                        },
-                    ],
-                },
-            )
-            continue
-        encoded.append(
-            {
-                "role": role,
-                "content": [{"text": message.get("content", "")}],
-            },
-        )
+            _append_merged_bedrock_message(encoded, "assistant", content)
+        else:
+            text_content = str(message.get("content") or "")
+            if text_content.strip():
+                _append_merged_bedrock_message(encoded, role, [{"text": text_content}])
+        index += 1
     return encoded
 
 
@@ -738,16 +780,32 @@ class DirectApiRouterProvider:
         return provider.invoke(request)
 
 
+_BEDROCK_MODEL_PREFIXES = (
+    "us.",
+    "eu.",
+    "ap.",
+    "global.",
+    "anthropic.",
+    "amazon.",
+    "meta.",
+    "arn:aws:bedrock:",
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _get_bedrock_client(region_name: str) -> Any:
+    import boto3
+
+    return boto3.client("bedrock-runtime", region_name=region_name)
+
+
 class BedrockConverseProvider:
     def __init__(self, *, client: Any = None, region_name: str | None = None) -> None:
         if client is not None:
             self._client = client
         else:
-            import boto3
-
-            self._client = boto3.client(
-                "bedrock-runtime",
-                region_name=region_name or os.environ.get("AWS_REGION", "us-east-1"),
+            self._client = _get_bedrock_client(
+                region_name or os.environ.get("AWS_REGION", "us-east-1"),
             )
 
     def list_models(self) -> list[dict[str, str]]:
@@ -758,7 +816,16 @@ class BedrockConverseProvider:
         ]
 
     def invoke(self, request: LlmRequest) -> LlmResponse:
-        mapped_id = _map_bedrock_model(request.model)
+        model_map = _bedrock_model_map()
+        if request.model in model_map:
+            mapped_id = model_map[request.model]
+        elif request.model.startswith(_BEDROCK_MODEL_PREFIXES):
+            mapped_id = request.model
+        else:
+            supported = ", ".join(sorted(model_map))
+            raise ValueError(
+                f"Model '{request.model}' is not supported on Bedrock (available: {supported})",
+            )
         max_tokens = (
             request.max_tokens
             if request.max_tokens is not None
@@ -1331,60 +1398,14 @@ class _ProviderBackedLlmRuntime:
         )
 
 
-class LocalDeterministicLlmRuntime:
+class LocalDeterministicLlmRuntime(_ProviderBackedLlmRuntime):
     def __init__(self) -> None:
-        self._provider = LocalDeterministicProvider()
-
-    def list_models(self) -> list[dict[str, str]]:
-        return self._provider.list_models()
-
-    def coedit_agent(
-        self,
-        *,
-        agent_name: str,
-        current_prompt: str,
-        current_model: str,
-        current_allow_internet_access: bool,
-        template: dict[str, Any] | None = None,
-        instruction: str | None = None,
-    ) -> dict[str, Any]:
-        return coedit_agent(
-            agent_name=agent_name,
-            current_prompt=current_prompt,
-            current_model=current_model,
-            current_allow_internet_access=current_allow_internet_access,
-            template=template,
-            instruction=instruction,
-            provider=self._provider,
-        )
+        super().__init__(LocalDeterministicProvider())
 
 
-class BedrockConverseLlmRuntime:
+class BedrockConverseLlmRuntime(_ProviderBackedLlmRuntime):
     def __init__(self, *, client: Any = None, region_name: str | None = None) -> None:
-        self._provider = BedrockConverseProvider(client=client, region_name=region_name)
-
-    def list_models(self) -> list[dict[str, str]]:
-        return self._provider.list_models()
-
-    def coedit_agent(
-        self,
-        *,
-        agent_name: str,
-        current_prompt: str,
-        current_model: str,
-        current_allow_internet_access: bool,
-        template: dict[str, Any] | None = None,
-        instruction: str | None = None,
-    ) -> dict[str, Any]:
-        return coedit_agent(
-            agent_name=agent_name,
-            current_prompt=current_prompt,
-            current_model=current_model,
-            current_allow_internet_access=current_allow_internet_access,
-            template=template,
-            instruction=instruction,
-            provider=self._provider,
-        )
+        super().__init__(BedrockConverseProvider(client=client, region_name=region_name))
 
 
 def get_llm_runtime() -> LlmRuntime:

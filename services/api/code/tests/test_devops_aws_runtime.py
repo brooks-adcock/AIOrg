@@ -227,6 +227,39 @@ class TestTranslateSqlAndParams:
         assert "any(CAST(:p0 AS uuid[]))" in sql
         assert params[0]["value"]["stringValue"] == "{" + str(uid) + "}"
 
+    def test_empty_uuid_array_preserves_explicit_cast(self) -> None:
+        sql, params = translate_sql_and_params(
+            "insert into chat_messages (referenced_thread_ids) values (%s::uuid[])",
+            ([],),
+        )
+        assert sql == "insert into chat_messages (referenced_thread_ids) values (:p0::uuid[])"
+        assert params[0]["value"] == {"stringValue": "{}"}
+
+    def test_uncast_empty_array_inlines_untyped_literal(self) -> None:
+        sql, params = translate_sql_and_params(
+            "insert into t (ids, name) values (%s, %s)",
+            ([], "alpha"),
+        )
+        assert sql == "insert into t (ids, name) values ('{}', :p1)"
+        assert [p["name"] for p in params] == ["p1"]
+
+    def test_uncast_empty_array_in_any_inlines_untyped_literal(self) -> None:
+        sql, params = translate_sql_and_params(
+            "select id from t where id = any(%s)",
+            ([],),
+        )
+        assert sql == "select id from t where id = any('{}')"
+        assert params == []
+
+    def test_array_cast_word_boundary_does_not_corrupt_p10(self) -> None:
+        values = tuple(["a"] if i == 1 else f"v{i}" for i in range(11))
+        placeholders = ", ".join(["%s"] * 11)
+        sql, params = translate_sql_and_params(f"insert into t values ({placeholders})", values)
+        assert ":p1::text[]" in sql
+        assert ":p10::text[]" not in sql
+        assert ":p10" in sql
+        assert len(params) == 11
+
     @pytest.mark.parametrize(
         "value,expected_hint,expected_key",
         [
@@ -584,6 +617,67 @@ class TestRdsDataApiSqlParameterCasts:
         assert ":p0::text" in translated
         assert ":p1::double precision" in translated
         assert ":p2::double precision" in translated
+
+    def test_chat_user_message_insert_casts_empty_referenced_thread_ids(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from contextlib import contextmanager
+        from aiorg import chat, db, llm
+
+        tenant_id = uuid7()
+        thread_id = uuid7()
+        auth = _tenant_auth(tenant_id)
+
+        class ChatInsertCursor(FakeCursor):
+            def fetchone(self) -> dict[str, Any] | None:
+                return {
+                    "id": thread_id,
+                    "tenant_id": tenant_id,
+                    "user_id": auth.actor_id,
+                    "title": "New chat",
+                    "model": "claude-sonnet-4-6",
+                    "context_tokens": 0,
+                    "context_window_tokens": 128000,
+                }
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return []
+
+        conn = FakeConn()
+        conn._cursor = ChatInsertCursor(conn)
+
+        @contextmanager
+        def _fake_connect(*, tenant_id: Any = None, admin: bool = False):
+            yield conn
+
+        monkeypatch.setattr(db, "connect", _fake_connect)
+        monkeypatch.setattr(chat.usage_meter, "require_allowance", lambda *_a, **_kw: None)
+        monkeypatch.setattr(chat.usage_meter, "record", lambda *_a, **_kw: uuid7())
+        monkeypatch.setattr(chat.usage_meter, "record_compute", lambda *_a, **_kw: None)
+        monkeypatch.setattr(chat.mcp_tools, "list_mcp_tools", lambda _auth: [])
+
+        events = list(
+            chat.iter_chat_turn_events(
+                auth=auth,
+                thread_id=thread_id,
+                message="hello prod",
+                referenced_thread_ids=[],
+                provider=llm.LocalDeterministicProvider(),
+            )
+        )
+        assert any(e.get("type") == "done" for e in events)
+        user_inserts = [
+            (sql, params)
+            for sql, params in conn._cursor.statements
+            if "insert into chat_messages" in sql and "'user'" in sql
+        ]
+        assert len(user_inserts) == 1
+        sql, params = user_inserts[0]
+        translated, rds_params = translate_sql_and_params(sql, params)
+        assert ":p4::uuid[]" in translated
+        assert ":p4::text[]" not in translated
+        by_name = {p["name"]: p for p in rds_params}
+        assert by_name["p4"]["value"] == {"stringValue": "{}"}
 
 
 class TestGraphLayoutBatchSql:

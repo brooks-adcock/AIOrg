@@ -659,7 +659,11 @@ function handler(event) {
             timeout=Duration.seconds(60),
             memory_size=512,
             log_retention=logs.RetentionDays.THREE_MONTHS,
-            environment=common_lambda_env,
+            environment={
+                **common_lambda_env,
+                # Keep multi-tool chat turns inside API Gateway HTTP API's 30s ceiling.
+                "CHAT_TURN_BUDGET_SECONDS": "24",
+            },
         )
         api_live = _add_bootstrap_live_alias(api_lambda)
 
@@ -1115,7 +1119,8 @@ function handler(event) {
                 statistic="p99",
                 period=Duration.minutes(5),
             ),
-            threshold=5000,
+            # Bedrock chat turns normally take 5-15s; alarm at 20s before the 30s HTTP API limit.
+            threshold=20000,
             evaluation_periods=2,
             comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
             treat_missing_data=not_breaching,

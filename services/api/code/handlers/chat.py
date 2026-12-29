@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Literal
 from uuid import UUID
 
@@ -10,11 +11,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from aiorg import chat, db
-from aiorg import llm
+from aiorg import chat, db, llm
 from aiorg.auth import AuthContext, app_env, get_auth_context
-from aiorg.metering import AllowanceExceededError, usage_meter
+from aiorg.metering import AllowanceExceededError
+from aiorg.uuid7 import uuid7
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 
@@ -61,12 +63,6 @@ def _optional_deterministic_provider(
     if body.deterministic or (x_chat_deterministic or "").strip() in {"1", "true", "yes"}:
         return llm.LocalDeterministicProvider()
     return None
-
-
-def _ensure_thread_exists(auth: AuthContext, thread_id: UUID) -> None:
-    with db.connect(tenant_id=auth.tenant_id) as conn:
-        chat.get_thread(conn, auth=auth, thread_id=thread_id)
-        usage_meter.require_allowance(conn, tenant_id=auth.tenant_id)
 
 
 @router.get("/v1/chat/threads")
@@ -132,40 +128,42 @@ def post_thread_message_route(
     ref_ids = body.referenced_thread_ids or None
 
     try:
-        _ensure_thread_exists(auth, thread_id)
+        prepared = chat.prepare_chat_turn(
+            auth=auth,
+            thread_id=thread_id,
+            message=body.message,
+            model=body.model,
+            ui_context=body.ui_context,
+            referenced_thread_ids=ref_ids,
+            provider=provider,
+            simulate_saturation=body.simulate_saturation,
+        )
     except (LookupError, ValueError, PermissionError, AllowanceExceededError) as exc:
         raise _http_from_chat_error(exc) from exc
 
     if not body.stream:
         try:
-            return chat.run_chat_turn(
-                auth=auth,
-                thread_id=thread_id,
-                message=body.message,
-                model=body.model,
-                ui_context=body.ui_context,
-                referenced_thread_ids=ref_ids,
-                provider=provider,
-                simulate_saturation=body.simulate_saturation,
-            )
+            return chat.run_prepared_chat_turn(prepared)
         except (LookupError, ValueError, PermissionError, AllowanceExceededError) as exc:
             raise _http_from_chat_error(exc) from exc
 
     def event_generator():
         try:
-            for event in chat.iter_chat_turn_events(
-                auth=auth,
-                thread_id=thread_id,
-                message=body.message,
-                model=body.model,
-                ui_context=body.ui_context,
-                referenced_thread_ids=ref_ids,
-                provider=provider,
-                simulate_saturation=body.simulate_saturation,
-            ):
+            for event in chat.stream_chat_turn(prepared):
                 yield f"data: {json.dumps(event, default=str)}\n\n"
-        except Exception as exc:  # noqa: BLE001
+        except (LookupError, ValueError, PermissionError, AllowanceExceededError) as exc:
+            logger.warning("chat stream domain error for thread %s: %s", thread_id, exc)
             payload = {"type": "error", "detail": str(exc)}
+            yield f"data: {json.dumps(payload, default=str)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            error_id = uuid7().hex[:8]
+            logger.exception("chat stream error [%s] for thread %s", error_id, thread_id)
+            detail = (
+                f"Chat request failed (ref {error_id}). Please try again."
+                if app_env() in {"prod", "production"}
+                else str(exc)
+            )
+            payload = {"type": "error", "detail": detail}
             yield f"data: {json.dumps(payload, default=str)}\n\n"
 
     return StreamingResponse(
