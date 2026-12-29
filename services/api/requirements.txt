@@ -1,6 +1,6 @@
 fastapi==0.162.5
 uvicorn[standard]==0.37.0
-psycopg[binary]==3.2.9
+psycopg[binary]==3.3.11
 boto3==1.40.45
 zstandard==0.25.0
 httpx==0.28.1
