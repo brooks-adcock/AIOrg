@@ -26,6 +26,7 @@
   "touch_list": {
     "create": [
       "code_review.md",
+      "code_review_2.md",
       "services/db/migrations/015_async_chat_turns.sql",
       "services/api/code/aiorg/llm/__init__.py",
       "services/api/code/aiorg/llm/models.py",
@@ -35,6 +36,8 @@
       "services/api/code/aiorg/chat/turns_store.py",
       "services/api/code/tests/test_chat_async_turns.py",
       "services/api/code/tests/test_chat_events_and_streaming.py",
+      "services/api/code/tests/test_llm_streaming.py",
+      "services/api/code/tests/test_turn_event_buffer.py",
       "services/ui/code/src/components/chat/use-chat-turn-stream.ts",
       "services/ui/code/src/components/chat/chat-header.tsx",
       "services/ui/code/src/components/chat/chat-message-list.tsx",
@@ -51,8 +54,6 @@
       "docs/changes/26_12_29_async_chat/change_contract.json"
     ],
     "modify": [
-      "scripts/AGENTS.md",
-      "scripts/clear_dogfood.py",
       "services/db/Dockerfile.dev",
       "services/api/requirements.txt",
       "services/api/code/aiorg/platform_secrets.py",

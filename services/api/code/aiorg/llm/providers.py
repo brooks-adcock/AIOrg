@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import os
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -18,6 +20,7 @@ from aiorg.llm.models import (
     LlmStreamEvent,
     LlmToolCall,
     _ANTHROPIC_DEFAULT_MAX_TOKENS,
+    _anthropic_api_key,
     _bedrock_model_map,
     _build_anthropic_tools,
     _compute_cost,
@@ -25,6 +28,7 @@ from aiorg.llm.models import (
     _encode_anthropic_messages,
     _encode_bedrock_messages,
     _encode_gemini_contents,
+    _gemini_api_key,
     _model_spec,
     _sanitize_gemini_schema,
     _tool_input_schema,
@@ -32,34 +36,166 @@ from aiorg.llm.models import (
     anthropic_default_max_tokens,
 )
 
+logger = logging.getLogger(__name__)
+
 _BEDROCK_MODEL_PREFIXES = (
     "us.", "eu.", "ap.", "global.", "anthropic.", "amazon.", "meta.", "arn:aws:bedrock:",
 )
 
 
-def _converse_stream_block_index(container: dict[str, Any], event: dict[str, Any]) -> int:
-    return int(container.get("contentBlockIndex", event.get("contentBlockIndex", 0)))
-
-
-def _stream_ensure_text_block(blocks: dict[int, dict[str, Any]], index: int) -> None:
-    block = blocks.get(index)
-    if block is None or block.get("kind") != "text":
-        blocks[index] = {"kind": "text", "text_parts": []}
-
-
-def _stream_ensure_reasoning_block(
-    blocks: dict[int, dict[str, Any]], index: int,
-) -> dict[str, Any]:
-    block = blocks.get(index)
-    if block is None or block.get("kind") != "reasoningContent":
-        block = {
-            "kind": "reasoningContent",
-            "text_parts": [],
-            "signature_parts": [],
-            "redacted_content": None,
+def _anthropic_thinking_config(request: LlmRequest, max_tokens: int) -> dict[str, Any] | None:
+    if (
+        (request.tools or (request.metadata or {}).get("include_thinking"))
+        and request.output_schema is None
+        and request.temperature in (None, 1.0)
+        and max_tokens >= 2048
+    ):
+        return {
+            "type": "enabled",
+            "budget_tokens": min(4096, max(1024, max_tokens - 1024)),
         }
-        blocks[index] = block
-    return block
+    return None
+
+
+@dataclass
+class _TextBlock:
+    text_parts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _ReasoningBlock:
+    text_parts: list[str] = field(default_factory=list)
+    signature_parts: list[str] = field(default_factory=list)
+    redacted_parts: list[bytes] = field(default_factory=list)
+
+
+@dataclass
+class _ToolUseBlock:
+    tool_use_id: str
+    name: str
+    input_parts: list[str] = field(default_factory=list)
+
+
+class _ConverseStreamAssembler:
+    def __init__(self) -> None:
+        self._blocks: dict[int, _TextBlock | _ReasoningBlock | _ToolUseBlock] = {}
+        self._stop_reason: str | None = None
+        self._usage: dict[str, Any] = {}
+
+    def _text_block(self, index: int) -> _TextBlock:
+        block = self._blocks.get(index)
+        if not isinstance(block, _TextBlock):
+            block = _TextBlock()
+            self._blocks[index] = block
+        return block
+
+    def _reasoning_block(self, index: int) -> _ReasoningBlock:
+        block = self._blocks.get(index)
+        if not isinstance(block, _ReasoningBlock):
+            block = _ReasoningBlock()
+            self._blocks[index] = block
+        return block
+
+    def feed(self, event: dict[str, Any]) -> Iterator[LlmStreamEvent]:
+        if "contentBlockStart" in event:
+            start_payload = event.get("contentBlockStart") or {}
+            start = start_payload.get("start") or {}
+            index = int(start_payload.get("contentBlockIndex", 0))
+            if "toolUse" in start:
+                tool_start = start["toolUse"] or {}
+                self._blocks[index] = _ToolUseBlock(
+                    tool_use_id=str(tool_start.get("toolUseId") or ""),
+                    name=str(tool_start.get("name") or ""),
+                )
+            elif "reasoningContent" in start:
+                r_block = self._reasoning_block(index)
+                reasoning_start = start["reasoningContent"] or {}
+                if reasoning_start.get("redactedContent") is not None:
+                    r_block.redacted_parts.append(bytes(reasoning_start["redactedContent"]))
+        elif "contentBlockDelta" in event:
+            delta_payload = event.get("contentBlockDelta") or {}
+            delta = delta_payload.get("delta") or {}
+            index = int(delta_payload.get("contentBlockIndex", 0))
+            if "text" in delta:
+                chunk = str(delta.get("text") or "")
+                self._text_block(index).text_parts.append(chunk)
+                if chunk:
+                    yield LlmStreamEvent(kind="text_delta", text=chunk)
+            elif "reasoningContent" in delta:
+                reasoning_delta = delta["reasoningContent"] or {}
+                r_block = self._reasoning_block(index)
+                if "text" in reasoning_delta:
+                    chunk = str(reasoning_delta.get("text") or "")
+                    r_block.text_parts.append(chunk)
+                    if chunk:
+                        yield LlmStreamEvent(kind="thinking_delta", text=chunk)
+                if "signature" in reasoning_delta:
+                    r_block.signature_parts.append(
+                        str(reasoning_delta.get("signature") or ""),
+                    )
+                if reasoning_delta.get("redactedContent") is not None:
+                    r_block.redacted_parts.append(bytes(reasoning_delta["redactedContent"]))
+            elif "toolUse" in delta:
+                block = self._blocks.get(index)
+                if isinstance(block, _ToolUseBlock):
+                    raw_in = (delta["toolUse"] or {}).get("input")
+                    if raw_in is not None:
+                        block.input_parts.append(str(raw_in))
+        elif "messageStop" in event:
+            self._stop_reason = (event.get("messageStop") or {}).get("stopReason")
+        elif "metadata" in event:
+            meta_usage = (event.get("metadata") or {}).get("usage")
+            if isinstance(meta_usage, dict):
+                self._usage = meta_usage
+
+    def build_raw(self) -> dict[str, Any]:
+        content: list[dict[str, Any]] = []
+        for index in sorted(self._blocks):
+            block = self._blocks[index]
+            if isinstance(block, _TextBlock):
+                content.append({"text": "".join(block.text_parts)})
+            elif isinstance(block, _ReasoningBlock):
+                if block.redacted_parts:
+                    content.append({
+                        "reasoningContent": {
+                            "redactedContent": b"".join(block.redacted_parts),
+                        },
+                    })
+                else:
+                    text = "".join(block.text_parts)
+                    sig = "".join(block.signature_parts)
+                    if text or sig:
+                        reasoning_text: dict[str, Any] = {"text": text}
+                        if sig:
+                            reasoning_text["signature"] = sig
+                        content.append({
+                            "reasoningContent": {"reasoningText": reasoning_text},
+                        })
+            elif isinstance(block, _ToolUseBlock):
+                input_str = "".join(block.input_parts)
+                try:
+                    parsed_input = json.loads(input_str) if input_str.strip() else {}
+                except json.JSONDecodeError:
+                    logger.warning(
+                        "BedrockConverseProvider: malformed toolUse JSON for tool=%s id=%s",
+                        block.name,
+                        block.tool_use_id,
+                    )
+                    parsed_input = {}
+                if not isinstance(parsed_input, dict):
+                    parsed_input = {}
+                content.append({
+                    "toolUse": {
+                        "toolUseId": block.tool_use_id,
+                        "name": block.name,
+                        "input": parsed_input,
+                    },
+                })
+        return {
+            "output": {"message": {"role": "assistant", "content": content}},
+            "stopReason": self._stop_reason,
+            "usage": self._usage,
+        }
 
 
 class AnthropicProvider:
@@ -72,8 +208,6 @@ class AnthropicProvider:
     ) -> None:
         self._api_key = (api_key or "").strip()
         if not self._api_key:
-            from aiorg.llm.models import _anthropic_api_key
-
             self._api_key = (_anthropic_api_key() or "").strip()
         self._base_url = base_url.rstrip("/")
         self._client = client
@@ -123,15 +257,9 @@ class AnthropicProvider:
             "system": request.system,
             "messages": _encode_anthropic_messages(request.messages),
         }
-        enable_thinking = bool(
-            (request.tools or (request.metadata or {}).get("include_thinking"))
-            and request.output_schema is None
-            and request.temperature in (None, 1.0)
-            and max_tokens >= 2048
-        )
-        if enable_thinking:
-            budget_tokens = min(4096, max(1024, max_tokens - 1024))
-            body["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
+        thinking = _anthropic_thinking_config(request, max_tokens)
+        if thinking:
+            body["thinking"] = thinking
         elif request.temperature is not None:
             body["temperature"] = request.temperature
         anthropic_tools = _build_anthropic_tools(request)
@@ -204,8 +332,6 @@ class GeminiProvider:
     ) -> None:
         self._api_key = (api_key or "").strip()
         if not self._api_key:
-            from aiorg.llm.models import _gemini_api_key
-
             self._api_key = (_gemini_api_key() or "").strip()
         self._base_url = base_url.rstrip("/")
         self._client = client
@@ -362,16 +488,9 @@ class BedrockConverseProvider:
                     for tool in request.tools
                 ],
             }
-        if (
-            (request.tools or (request.metadata or {}).get("include_thinking"))
-            and request.output_schema is None
-            and request.temperature in (None, 1.0)
-            and max_tokens >= 2048
-        ):
-            budget_tokens = min(4096, max(1024, max_tokens - 1024))
-            converse_kwargs["additionalModelRequestFields"] = {
-                "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
-            }
+        thinking = _anthropic_thinking_config(request, max_tokens)
+        if thinking:
+            converse_kwargs["additionalModelRequestFields"] = {"thinking": thinking}
         return converse_kwargs
 
     def _response_from_converse_payload(
@@ -437,107 +556,17 @@ class BedrockConverseProvider:
             return
 
         stream_resp = self._client.converse_stream(**self._build_converse_kwargs(request))
-        blocks: dict[int, dict[str, Any]] = {}
-        stop_reason: str | None = None
-        usage: dict[str, Any] = {}
-        for event in stream_resp.get("stream") or ():
-            if not isinstance(event, dict):
-                continue
-            if "contentBlockStart" in event:
-                start_payload = event.get("contentBlockStart") or {}
-                start = start_payload.get("start") or {}
-                index = _converse_stream_block_index(start_payload, event)
-                if "toolUse" in start:
-                    tool_start = start["toolUse"] or {}
-                    blocks[index] = {
-                        "kind": "toolUse",
-                        "toolUseId": tool_start.get("toolUseId", ""),
-                        "name": tool_start.get("name", ""),
-                        "input_parts": [],
-                    }
-                elif "reasoningContent" in start:
-                    reasoning_start = start["reasoningContent"] or {}
-                    r_block = _stream_ensure_reasoning_block(blocks, index)
-                    if "redactedContent" in reasoning_start:
-                        r_block["redacted_content"] = reasoning_start["redactedContent"]
-                continue
-            if "contentBlockDelta" in event:
-                delta_payload = event.get("contentBlockDelta") or {}
-                delta = delta_payload.get("delta") or {}
-                index = _converse_stream_block_index(delta_payload, event)
-                if "text" in delta:
-                    _stream_ensure_text_block(blocks, index)
-                    chunk = str(delta.get("text") or "")
-                    blocks[index]["text_parts"].append(chunk)
-                    if chunk:
-                        yield LlmStreamEvent(kind="text_delta", text=chunk)
-                if "reasoningContent" in delta:
-                    reasoning_delta = delta["reasoningContent"] or {}
-                    r_block = _stream_ensure_reasoning_block(blocks, index)
-                    if "text" in reasoning_delta:
-                        chunk = str(reasoning_delta.get("text") or "")
-                        r_block["text_parts"].append(chunk)
-                        if chunk:
-                            yield LlmStreamEvent(kind="thinking_delta", text=chunk)
-                    if "signature" in reasoning_delta:
-                        r_block["signature_parts"].append(
-                            str(reasoning_delta.get("signature") or ""),
-                        )
-                    if "redactedContent" in reasoning_delta:
-                        r_block["redacted_content"] = reasoning_delta["redactedContent"]
-                if "toolUse" in delta:
-                    tool_delta = delta["toolUse"] or {}
-                    block = blocks.get(index)
-                    if block and block.get("kind") == "toolUse":
-                        block["input_parts"].append(str(tool_delta.get("input", "")))
-                continue
-            if "messageStop" in event:
-                stop_reason = (event.get("messageStop") or {}).get("stopReason")
-                continue
-            if "metadata" in event:
-                meta_usage = (event.get("metadata") or {}).get("usage")
-                if isinstance(meta_usage, dict):
-                    usage = meta_usage
-
-        content: list[dict[str, Any]] = []
-        for index in sorted(blocks.keys()):
-            block = blocks[index]
-            kind = block.get("kind")
-            if kind == "text":
-                content.append({"text": "".join(block.get("text_parts") or [])})
-            elif kind == "reasoningContent":
-                if block.get("redacted_content") is not None:
-                    content.append({"reasoningContent": {"redactedContent": block["redacted_content"]}})
-                else:
-                    reasoning_text: dict[str, Any] = {
-                        "text": "".join(block.get("text_parts") or []),
-                    }
-                    signature = "".join(block.get("signature_parts") or [])
-                    if signature:
-                        reasoning_text["signature"] = signature
-                    content.append({"reasoningContent": {"reasoningText": reasoning_text}})
-            elif kind == "toolUse":
-                input_str = "".join(block.get("input_parts") or [])
-                try:
-                    parsed_input = json.loads(input_str) if input_str.strip() else {}
-                except json.JSONDecodeError:
-                    parsed_input = {}
-                if not isinstance(parsed_input, dict):
-                    parsed_input = {}
-                content.append({
-                    "toolUse": {
-                        "toolUseId": block.get("toolUseId", ""),
-                        "name": block.get("name", ""),
-                        "input": parsed_input,
-                    },
-                })
-
-        raw = {
-            "output": {"message": {"role": "assistant", "content": content}},
-            "stopReason": stop_reason,
-            "usage": usage,
-        }
+        stream = stream_resp.get("stream")
+        assembler = _ConverseStreamAssembler()
+        try:
+            for event in stream or ():
+                if not isinstance(event, dict):
+                    continue
+                yield from assembler.feed(event)
+        finally:
+            if callable(getattr(stream, "close", None)):
+                stream.close()
         yield LlmStreamEvent(
             kind="response",
-            response=self._response_from_converse_payload(request, raw),
+            response=self._response_from_converse_payload(request, assembler.build_raw()),
         )

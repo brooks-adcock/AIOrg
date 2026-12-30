@@ -480,6 +480,8 @@ class TestAIOrgCdkStack:
         assert (out_dir / "migrations" / "001_init.sql").is_file()
         assert not (out_dir / "tests").exists()
         assert not (out_dir / ".DS_Store").exists()
+
+    def test_no_litellm_in_requirements_or_lambda_bundling(self) -> None:
         for rel in (
             "services/api/requirements.txt",
             "services/worker/requirements.txt",
