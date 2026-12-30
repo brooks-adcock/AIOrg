@@ -314,7 +314,7 @@ def bootstrap_worker_turn(
         user_text = str(user_msg.get("content") or "").strip()
         cur.execute(
             "select * from chat_messages where tenant_id = %s and thread_id = %s and id <> %s "
-            "and created_at <= %s order by created_at desc limit %s",
+            "and created_at <= %s::timestamptz order by created_at desc limit %s",
             (tenant_id, thread_id, user_msg["id"], user_msg["created_at"], HISTORY_MESSAGE_LIMIT),
         )
         history_rows = list(cur.fetchall() or [])
