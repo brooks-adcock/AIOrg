@@ -861,12 +861,12 @@ def test_tool_preamble_text_delta_becomes_thinking_before_tool_call_start() -> N
 
         def invoke_stream(self, request: Any) -> Iterator[LlmStreamEvent]:
             if request.messages and request.messages[-1].get("role") == "tool":
-                text = "Org graph ready."
-                yield LlmStreamEvent(kind="text_delta", text=text)
+                answer = "The org graph is ready."
+                yield LlmStreamEvent(kind="text_delta", text=answer)
                 yield LlmStreamEvent(
                     kind="response",
                     response=LlmResponse(
-                        text=text,
+                        text=answer,
                         model=request.model,
                         provider="test_stub",
                         input_tokens=10,
@@ -910,7 +910,7 @@ def test_tool_preamble_text_delta_becomes_thinking_before_tool_call_start() -> N
         e.get("type") == "thinking_delta" and preamble in (e.get("text") or "") for e in iter_one
     )
     assert "text_delta" not in iter_one_types
-    assert any(e.get("type") == "text_delta" for e in events[first_tool_idx:])
+    assert [e.get("seq") for e in events] == list(range(1, len(events) + 1))
 
 
 def test_rds_data_api_execute_maps_active_turn_unique_to_unique_violation() -> None:

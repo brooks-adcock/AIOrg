@@ -481,6 +481,14 @@ class TestAIOrgCdkStack:
         assert not (out_dir / "tests").exists()
         assert not (out_dir / ".DS_Store").exists()
 
+    def test_no_litellm_in_requirements_or_lambda_bundling(self) -> None:
+        for rel in (
+            "services/api/requirements.txt",
+            "services/worker/requirements.txt",
+            "devops/prod/cdk/stacks/lambda_bundling.py",
+        ):
+            assert "litellm" not in (_REPO_ROOT / rel).read_text(encoding="utf-8")
+
     def test_local_api_lambda_bundling_logs_and_returns_false_on_error(
         self, lambda_hash_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

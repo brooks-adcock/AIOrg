@@ -28,10 +28,10 @@ Browser (services/ui ChatSidebar + useChatTurnStream + @tanstack/react-query)
          ▼
       WorkerLambda (aiorg-worker-lambda, 15m timeout, 1024 MB) / Local Worker Loop
          ├── Atomically claims `'queued'` -> `'running'` turn (`claim_chat_turn_by_id` in SQS worker, or `claim_ready_chat_turns` in local worker)
-         ├── Runs shared `_run_turn_loop` over `LlmProvider.invoke_stream` (backed by `litellm.completion(..., stream=True)` +
-         │     `litellm.stream_chunk_builder` for Bedrock Converse, Anthropic, and Gemini; up to 25 tool iterations)
+         ├── Runs shared `_run_turn_loop` over `LlmProvider.invoke_stream` (backed by direct `boto3` `converse_stream` block reassembly
+         │     in `BedrockConverseProvider` and `_default_invoke_stream` in `AnthropicProvider` / `GeminiProvider` / `LocalDeterministicProvider`; up to 25 tool iterations)
          ├── Buffers text per iteration until tool-call presence is known (emitting `thinking_delta` on tool-call turns and `text_delta` on final answer)
-         ├── Coalesces token deltas (~120ms) & flushes immediately on tool/card/terminal boundaries:
+         ├── Coalesces adjacent token deltas (`thinking_delta` / `text_delta`) into a single `pending_events` list (~120ms window) & flushes immediately on tool/card/terminal boundaries:
          │     ├── Validates every event via `_prepare_event_json` (<240 KB AppSync guard in ALL environments; compacts `done.message` safely)
          │     ├── Multi-row `INSERT INTO chat_turn_events` + `last_seq` update (single source of truth)
          │     └── Publishes 5-event batches over persistent `httpx.Client` + cached `botocore.session.Session` to AppSync Events
@@ -94,29 +94,31 @@ Browser (services/ui ChatSidebar + useChatTurnStream + @tanstack/react-query)
 
 ## 3. Backend Components (`services/api` & `services/worker`)
 
-### 3.1 Modular `aiorg/llm/` Package Backed by `LiteLLM` (`<1,000` lines per file)
-Replace the 1,617-line `services/api/code/aiorg/llm.py` monolith with a clean `services/api/code/aiorg/llm/` package:
-- `aiorg/llm/__init__.py`: Public facade re-exporting `MODEL_CATALOG`, `BEDROCK_MODEL_IDS`, `LlmRequest`, `LlmResponse`, `LlmStreamEvent`, `LlmToolCall`, `LlmToolSpec`, `LlmProvider`, `AnthropicProvider`, `GeminiProvider`, `DirectApiRouterProvider`, `BedrockConverseProvider`, `LocalDeterministicProvider`, `assert_llm_config`, `get_llm_provider`, `get_llm_runtime`, `register_deterministic_structured_handler`.
-- `aiorg/llm/models.py`: Catalog constants, pricing table, `LlmRequest`, `LlmResponse`, `LlmStreamEvent`, `LlmToolCall`, `LlmToolSpec`, and cost/schema helpers.
-- `aiorg/llm/litellm_provider.py`: `BedrockConverseProvider`, `AnthropicProvider`, `GeminiProvider`, and `DirectApiRouterProvider` using **`litellm`** (`litellm.completion(..., stream=True)` + `litellm.stream_chunk_builder(chunks)`) for unified streaming and non-streaming invocations while preserving existing constructor signatures (`client=...` test seam for `FakeBedrockClient` and `httpx.MockTransport`), Bedrock `reasoningContent` (`text`, `signature`, `redactedContent`) round-tripping, and Langfuse trace metadata.
-- `aiorg/llm/deterministic.py`: `LocalDeterministicProvider` and deterministic structured output handlers for dogfood/CI/E2E runs.
-- `devops/prod/cdk/stacks/lambda_bundling.py`: Prunes unused `litellm/proxy` static admin assets when bundling so the unzipped Lambda package stays well below AWS Lambda's 250 MB limit.
+### 3.1 Modular `aiorg/llm/` Package Backed by Direct `boto3` Converse & `httpx` (`<1,000` lines per file, Zero `LiteLLM`)
+Replace the 1,617-line `services/api/code/aiorg/llm.py` monolith with a clean `services/api/code/aiorg/llm/` package without `litellm`:
+- `aiorg/llm/__init__.py`: Public facade re-exporting `MODEL_CATALOG`, `BEDROCK_MODEL_IDS`, `LlmRequest`, `LlmResponse`, `LlmStreamEvent`, `LlmToolCall`, `LlmProvider`, `AnthropicProvider`, `GeminiProvider`, `DirectApiRouterProvider`, `BedrockConverseProvider`, `LocalDeterministicProvider`, `assert_llm_config`, `get_llm_provider`, `get_llm_runtime`, `register_deterministic_structured_handler`.
+- `aiorg/llm/models.py`: Catalog constants, pricing table, `LlmRequest`, `LlmResponse`, `LlmStreamEvent`, `LlmToolCall`, and cost/schema/message-encoding helpers.
+- `aiorg/llm/providers.py` (replacing `litellm_provider.py`):
+  - `BedrockConverseProvider`: Uses `boto3` `converse` (`invoke`) and `converse_stream` (`invoke_stream`), accumulating content blocks by `contentBlockIndex` across `contentBlockStart` (`toolUse` and `reasoningContent` including `redactedContent`) and `contentBlockDelta` (`text`, `toolUse.input` JSON chunks, and `reasoningContent` `text`/`signature`/`redactedContent`), yielding live `LlmStreamEvent(kind="thinking_delta" | "text_delta")` events and passing the reconstructed Converse `raw` payload (`output.message.content`, `stopReason`, `usage`) to `self._response_from_converse_payload(request, raw)`.
+  - `AnthropicProvider` & `GeminiProvider`: Direct `httpx` `invoke()` and delegation of `invoke_stream()` to `_default_invoke_stream(self, request)`.
+- `aiorg/llm/deterministic.py`: `LocalDeterministicProvider` and deterministic structured-output handlers (~330 lines, with all `LiteLLM` stream-decoder shims deleted).
+- `services/api/requirements.txt`, `services/worker/requirements.txt`, & `devops/prod/cdk/stacks/lambda_bundling.py`: Remove `litellm` and the `litellm/proxy` + `hf_xet` bundling hacks so the unzipped Lambda bundle returns to `~57 MiB` with zero `litellm` cold-start or CVE overhead.
 
 ### 3.2 Shared Turn Engine (`aiorg/chat/turn.py`) & Split Store (`aiorg/chat/store.py` + `aiorg/chat/turns_store.py`)
 - **`aiorg/chat/store.py` (`~320` lines) & `aiorg/chat/turns_store.py` (`~340` lines):**
   - `store.py` owns thread & message CRUD (`TITLE_MAX_LEN = 80` used everywhere) and re-exports `turns_store.py` symbols for callers.
-  - `turns_store.py` owns `ChatTurnConflictError`, `create_queued_turn` (accepting an already-loaded `thread` or checking existence in one query), single-statement multi-row `append_turn_events` (`INSERT INTO chat_turn_events ... VALUES (...), (...)`), `list_turn_events_after`, `request_cancel_turn` (returning `(turn, newly_cancelled_event)` and publishing to AppSync when a `'queued'` turn transitions to `'cancelled'`), `fail_stale_turns_batch` (publishing terminal `error` events to AppSync for each timed-out turn), and `finalize_chat_turn_atomic` (combining `chat_messages` insert + `chat_threads` update + final `chat_turn_events` flush + `complete_chat_turn` in one `db.connect()` transaction).
+  - `turns_store.py` owns `ChatTurnConflictError`, `create_queued_turn` (accepting an already-loaded `thread` or checking existence in one query), single-statement multi-row `append_turn_events` (`INSERT INTO chat_turn_events ... VALUES (...), (...)`), `list_turn_events_after`, `request_cancel_turn` (publishing to AppSync via `db.after_commit` when a `'queued'` turn transitions to `'cancelled'`), `fail_stale_turns_batch` (publishing terminal `error` events to AppSync for each timed-out turn), and `finalize_chat_turn_atomic` (combining `chat_messages` insert + `chat_threads` update + final `chat_turn_events` flush + `complete_chat_turn` in one `db.connect()` transaction).
 - **`aiorg/rds_data_api.py`:**
   - In `RdsDataApiConnection._execute`, inspect `botocore.exceptions.ClientError` (`DatabaseErrorException` / `BadRequestException` with SQLSTATE `23505` or `"duplicate key value violates unique constraint"`) and raise `psycopg.errors.UniqueViolation` so `create_queued_turn` returns `409 Conflict` (not `500`) in AWS production.
 - **`aiorg/chat/turn.py` (`<750` lines):**
-  - Extract a single shared generator `_run_turn_loop(ctx: TurnExecutionContext, provider: llm.LlmProvider) -> Iterator[dict[str, Any]]` used by `stream_chat_turn`, `run_chat_turn`, and `execute_queued_chat_turn`.
+  - Extract a single shared generator `_run_turn_loop` used by `stream_chat_turn`, `run_chat_turn`, and `execute_queued_chat_turn`.
   - **Fix tool-preamble leak:** Buffer text chunks per LLM iteration; if `resp.tool_calls` is non-empty, emit buffered text as `thinking_delta` and append to `thinking_steps` before `tool_call_start`; only emit `text_delta` when `resp.tool_calls` is empty (final answer iteration).
-  - **Coalesced event sink + atomic completion + post-commit metering:** `execute_queued_chat_turn` batches rapid deltas (~120ms) into single-INSERT `append_turn_events` + 5-event `publish_turn_events` batches, commits finalization atomically via `finalize_chat_turn_atomic` with `db.after_commit` publishing `[ui_effects, usage_snapshot, done]`, and records `usage_meter.record` + `usage_meter.record_compute` in a separate post-commit transaction (catching/logging metering errors without flipping a completed turn to `'failed'`).
+  - **Coalesced single-buffer event sink + atomic completion + post-commit metering:** `execute_queued_chat_turn` maintains a single `pending_events: list[dict[str, Any]]` buffer. In `emit(event, *, flush_db=True)`, when `not flush_db` and `event.get("type") in {"thinking_delta", "text_delta"}` and `pending_events` ends with an unflushed event of the same `type`, `emit` appends `str(event.get("text") or "")` onto `pending_events[-1]["text"]` in place without incrementing `seq`, and still calls `flush_events(force=False)` so every 120ms (`_DELTA_CHECKPOINT_INTERVAL_SECONDS`) window flushes a coalesced multi-token event to `chat_turn_events` and AppSync Events. Turn completion commits atomically via `finalize_chat_turn_atomic` with `db.after_commit` publishing `[ui_effects, usage_snapshot, done]`, and records `usage_meter.record` + `usage_meter.record_compute` in a separate post-commit transaction (catching/logging metering errors without flipping a completed turn to `'failed'`).
 
 ### 3.3 Hardened AppSync Events Bus & Authorizer (`aiorg/chat/events_bus.py` & `lambda_handlers.py`)
 - **`events_bus.py`:**
   - Uses `is_prod_env()` from `aiorg.platform_secrets`.
-  - Caches a module-level `botocore.session.Session` and `httpx.Client(timeout=5.0, http2=False)` across `publish_turn_events` calls so worker turns reuse TCP+TLS connections.
+  - Caches a module-level `botocore.session.Session` and `httpx.Client(timeout=5.0)` across `publish_turn_events` calls so worker turns reuse TCP+TLS connections.
   - Returns `mode: "appsync_events"` when `APPSYNC_EVENTS_HTTP_DOMAIN` and `APPSYNC_EVENTS_REALTIME_DOMAIN` are set, and `mode: "poll"` otherwise (`mode: "sse"` is removed).
   - Runs `_prepare_event_json` on every emitted event in **all** environments; when `done.message` exceeds 200 KB, compacts `message["tool_calls"]` / `message["ui_cards"]` while keeping a valid `ChatMessage` schema (`id`, `role`, `content`, `model`, `created_at`, `"truncated": True`).
 - **`lambda_handlers.appsync_authorizer_handler`:**
@@ -128,7 +130,7 @@ Replace the 1,617-line `services/api/code/aiorg/llm.py` monolith with a clean `s
 - `POST /v1/chat/threads/{thread_id}/turns` -> `202 Accepted` (single thread lookup, no redundant queries)
 - `GET /v1/chat/threads/{thread_id}/turns/{turn_id}` -> `200 OK`
 - `GET /v1/chat/threads/{thread_id}/turns/{turn_id}/events?after_seq=0` -> `200 OK` (single catch-up & polling endpoint for both prod and local dev)
-- `POST /v1/chat/threads/{thread_id}/turns/{turn_id}/cancel` -> `200 OK` (delegating to `turns_store.cancel_turn_and_notify`)
+- `POST /v1/chat/threads/{thread_id}/turns/{turn_id}/cancel` -> `200 OK`
 - `GET /v1/chat/threads/{thread_id}/turns/{turn_id}/stream` is **deleted**.
 - Preserve `POST /v1/chat/threads/{thread_id}/messages` (`stream: false` and `stream: true`) unchanged.
 
@@ -143,5 +145,5 @@ Replace the 1,617-line `services/api/code/aiorg/llm.py` monolith with a clean `s
   - Two transports only: `subscribeViaAppSync` (`aws-amplify/data` `events.connect` + `channel.subscribe`, racing `sub.ready` against a 3,000ms timeout + `AbortSignal`) and `pollTurnEvents` (`GET .../events?after_seq=N`, surfacing a terminal `error` after 5 consecutive poll failures).
   - Deletes `streamTurnSse`, dead `streamChatTurn`, `parseSseBlock`, and the 50ms `setInterval` busy-wait.
 - **`use-chat-turn-stream.ts` + `chat-sidebar.tsx` (`<400` lines) + Subcomponents:**
-  - `use-chat-turn-stream.ts`: Pure reducer hook managing active turn streaming state (`streaming`, `cancelling`, `activeTurnId`, `thinkingSteps`, `streamingToolCalls`, `streamingCards`, `streamingText`, `contextUsage`), replay from `after_seq=0` on mid-turn reload, and immediate terminal handling when `cancelChatTurn` returns `status === 'cancelled'`.
+  - `use-chat-turn-stream.ts`: Pure reducer hook managing active turn streaming state (`streaming`, `cancelling`, `activeTurnId`, `thinkingSteps`, `streamingTools`, `streamingCards`, `streamingText`, `streamUsage`), replay from `after_seq=0` on mid-turn reload, and immediate terminal handling when `cancelChatTurn` returns `status === 'cancelled'`.
   - `chat-sidebar.tsx`: Uses `@tanstack/react-query` (`useQuery` / `useQueryClient`) for models, threads, and thread detail queries, and composes `ChatHeader` (`chat-header.tsx`), `ChatMessageList` (`chat-message-list.tsx`), and `ChatComposer` (`chat-composer.tsx`).

@@ -147,8 +147,6 @@ class LocalApiLambdaBundling:
                         ],
                         check=True,
                     )
-            shutil.rmtree(out_path / "litellm" / "proxy", ignore_errors=True)
-            shutil.rmtree(out_path / "hf_xet", ignore_errors=True)
             for cache_dir in list(out_path.rglob("__pycache__")):
                 shutil.rmtree(cache_dir, ignore_errors=True)
             copy_api_lambda_sources(self._repo_root, out_path)
@@ -177,7 +175,6 @@ def bundled_api_lambda_code(repo_root: Path) -> lambda_.Code:
                 "-c",
                 "grep -Ev '^pytest|^uvicorn|^#|^\\s*$' services/api/requirements.txt "
                 "| pip install -r /dev/stdin -t /asset-output && "
-                "rm -rf /asset-output/litellm/proxy /asset-output/hf_xet && "
                 "cp -au services/api/code/. /asset-output/ && "
                 "mkdir -p /asset-output/migrations && "
                 "cp -au services/db/migrations/. /asset-output/migrations/ && "

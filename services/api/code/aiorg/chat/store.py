@@ -320,6 +320,7 @@ from aiorg.chat.turns_store import (  # noqa: E402
     complete_chat_turn,
     create_queued_turn,
     fail_chat_turn,
+    fail_chat_turn_atomic,
     fail_stale_turns_batch,
     finalize_chat_turn_atomic,
     get_chat_turn,

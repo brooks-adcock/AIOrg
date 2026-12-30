@@ -23,7 +23,7 @@ from aiorg.chat.store import (
     append_turn_events,
     bootstrap_worker_turn,
     claim_chat_turn_by_id,
-    fail_chat_turn,
+    fail_chat_turn_atomic,
     fetch_thread_row,
     finalize_chat_turn_atomic,
     get_chat_turn_row_for_worker,
@@ -50,14 +50,12 @@ _FALLBACK_TEXT = (
     "Ask a follow-up to continue."
 )
 
-
 def _turn_budget_seconds() -> float | None:
     raw = os.environ.get("CHAT_TURN_BUDGET_SECONDS", "").strip()
     if raw:
         val = float(raw)
         return val if val > 0 else None
     return _PROD_DEFAULT_TURN_BUDGET_SECONDS if app_env() in {"prod", "production"} else None
-
 
 def _lambda_memory_gb(*, prod_default: Decimal, local_default: Decimal) -> Decimal:
     raw_mb = os.environ.get("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "").strip()
@@ -70,7 +68,6 @@ def _lambda_memory_gb(*, prod_default: Decimal, local_default: Decimal) -> Decim
             pass
     return prod_default if app_env() in {"prod", "production"} else local_default
 
-
 def _worker_turn_budget_seconds() -> float:
     raw = os.environ.get("CHAT_WORKER_TURN_BUDGET_SECONDS", "").strip()
     if raw:
@@ -78,21 +75,13 @@ def _worker_turn_budget_seconds() -> float:
         return val if val > 0 else _WORKER_DEFAULT_TURN_BUDGET_SECONDS
     return _WORKER_DEFAULT_TURN_BUDGET_SECONDS
 
-
-def _iter_provider_stream(
-    provider: Any,
-    request: llm.LlmRequest,
-) -> Iterator[llm.LlmStreamEvent]:
+def _iter_provider_stream(provider: Any, request: llm.LlmRequest) -> Iterator[llm.LlmStreamEvent]:
     inst = getattr(provider, "__dict__", {})
     if "invoke" in inst and "invoke_stream" not in inst:
         yield from llm._default_invoke_stream(provider, request)
         return
     stream_fn = getattr(provider, "invoke_stream", None)
-    if callable(stream_fn):
-        yield from stream_fn(request)
-    else:
-        yield from llm._default_invoke_stream(provider, request)
-
+    yield from (stream_fn(request) if callable(stream_fn) else llm._default_invoke_stream(provider, request))
 
 @dataclass(frozen=True)
 class PreparedChatTurn:
@@ -108,7 +97,6 @@ class PreparedChatTurn:
     ref_ids: list[UUID]
     simulate_saturation: bool
     started_at: float
-
 
 @dataclass
 class _TurnLoopState:
@@ -126,7 +114,6 @@ class _TurnLoopState:
     last_context_tokens: int = 0
     last_provider: str = "unknown"
 
-
 def _extract_provider_reasoning_blocks(raw: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     raw_payload = raw if isinstance(raw, dict) else {}
     thinking_blocks = [
@@ -139,15 +126,11 @@ def _extract_provider_reasoning_blocks(raw: Any) -> tuple[list[dict[str, Any]], 
     ]
     return thinking_blocks, bedrock_reasoning_blocks
 
-
-def _emit_preamble_as_thinking(
-    state: _TurnLoopState, preamble_text: str,
-) -> Iterator[dict[str, Any]]:
+def _emit_preamble_as_thinking(state: _TurnLoopState, preamble_text: str) -> Iterator[dict[str, Any]]:
     if not preamble_text:
         return
     state.thinking_steps.append({"text": preamble_text})
     yield {"type": "thinking_delta", "text": preamble_text}
-
 
 def _run_tool_iteration(
     state: _TurnLoopState,
@@ -204,7 +187,6 @@ def _run_tool_iteration(
             "content": json.dumps(tool_result, default=str),
         })
 
-
 def _run_turn_loop(
     state: _TurnLoopState,
     *,
@@ -237,6 +219,7 @@ def _run_turn_loop(
                 **({"references": [str(rid) for rid in ref_ids]} if ref_ids else {}),
             },
         )
+        can_stream_text = not req.tools
         iter_thinking_parts: list[str] = []
         iter_text_parts: list[str] = []
         resp: llm.LlmResponse | None = None
@@ -246,6 +229,8 @@ def _run_turn_loop(
                 yield {"type": "thinking_delta", "text": ev.text}
             elif ev.kind == "text_delta" and ev.text:
                 iter_text_parts.append(ev.text)
+                if can_stream_text:
+                    yield {"type": "text_delta", "text": ev.text}
             elif ev.kind == "response":
                 resp = ev.response
         if resp is None:
@@ -271,7 +256,7 @@ def _run_turn_loop(
         if iter_text_parts:
             chunk = "".join(iter_text_parts)
             state.final_text = chunk.strip()
-            if chunk:
+            if chunk and not can_stream_text:
                 yield {"type": "text_delta", "text": chunk}
         else:
             state.final_text = (resp.text or "").strip()
@@ -285,7 +270,6 @@ def _run_turn_loop(
             else "No response generated. Please try again."
         )
         yield {"type": "text_delta", "text": state.final_text}
-
 
 def _worker_usage_snapshot(
     *,
@@ -308,7 +292,6 @@ def _worker_usage_snapshot(
         "output_tokens": turn_output_tokens,
         "cost_usd": float(turn_cost_usd),
     }
-
 
 def _record_turn_usage(
     conn: Any,
@@ -352,7 +335,6 @@ def _record_turn_usage(
         conn, tenant_id=tenant_id, source_id=assistant_msg_id,
         duration_seconds=duration_seconds, memory_gb=memory_gb, metadata=compute_meta,
     )
-
 
 def prepare_chat_turn(
     *,
@@ -398,7 +380,6 @@ def prepare_chat_turn(
         tools=mcp_tools.list_mcp_tools(auth),
         ref_ids=ref_ids, simulate_saturation=simulate_saturation, started_at=turn_started,
     )
-
 
 def _persist_completed_turn(
     *,
@@ -476,7 +457,6 @@ def _persist_completed_turn(
         "output_tokens": turn_output_tokens, "cost_usd": turn_cost_usd,
     }), thread_dict(updated_thread)
 
-
 def stream_chat_turn(prepared: PreparedChatTurn) -> Iterator[dict[str, Any]]:
     state = _TurnLoopState(llm_messages=list(prepared.initial_messages))
     yield from _run_turn_loop(
@@ -508,7 +488,6 @@ def stream_chat_turn(prepared: PreparedChatTurn) -> Iterator[dict[str, Any]]:
     yield {"type": "usage_snapshot", "usage": usage_snapshot}
     yield {"type": "done", "message": serialized_assistant, "thread": serialized_thread}
 
-
 def iter_chat_turn_events(
     *, auth: AuthContext, thread_id: UUID, message: str, model: str | None = None,
     ui_context: dict[str, Any] | None = None, referenced_thread_ids: list[UUID] | None = None,
@@ -519,7 +498,6 @@ def iter_chat_turn_events(
         referenced_thread_ids=referenced_thread_ids, provider=provider,
         simulate_saturation=simulate_saturation,
     ))
-
 
 def run_prepared_chat_turn(prepared: PreparedChatTurn) -> dict[str, Any]:
     events = list(stream_chat_turn(prepared))
@@ -532,7 +510,6 @@ def run_prepared_chat_turn(prepared: PreparedChatTurn) -> dict[str, Any]:
         "usage": next((e["usage"] for e in events if e.get("type") == "usage_snapshot"), {}),
     }
 
-
 def run_chat_turn(
     *, auth: AuthContext, thread_id: UUID, message: str, model: str | None = None,
     ui_context: dict[str, Any] | None = None, referenced_thread_ids: list[UUID] | None = None,
@@ -543,7 +520,6 @@ def run_chat_turn(
         referenced_thread_ids=referenced_thread_ids, provider=provider,
         simulate_saturation=simulate_saturation,
     ))
-
 
 def confirm_draft(
     conn: Any, *, auth: AuthContext, thread_id: UUID, message_id: UUID, card_id: str, decision: str,
@@ -603,6 +579,62 @@ def confirm_draft(
         )
     return {"status": "committed", "card": card, "result": res, "ui_effects": ui_effects}
 
+class _TurnEventBuffer:
+    def __init__(
+        self, *, tenant_id: UUID, thread_id: UUID, turn_id: UUID, initial_seq: int = 0,
+        flush_interval_seconds: float = _DELTA_CHECKPOINT_INTERVAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        persist_fn: Callable[[list[dict[str, Any]]], None] | None = None,
+        publish_fn: Callable[[list[dict[str, Any]]], None] | None = None,
+    ) -> None:
+        self._tenant_id, self._thread_id, self._turn_id = tenant_id, thread_id, turn_id
+        self._seq, self._pending = int(initial_seq), []
+        self._flush_interval_seconds, self._clock = flush_interval_seconds, clock
+        self._last_flush_at = self._clock()
+        self._persist_fn = persist_fn or self._default_persist
+        self._publish_fn = publish_fn or self._default_publish
+
+    @property
+    def last_seq(self) -> int:
+        return self._seq
+
+    @property
+    def pending(self) -> list[dict[str, Any]]:
+        return self._pending
+
+    def _default_persist(self, batch: list[dict[str, Any]]) -> None:
+        with db.connect(tenant_id=self._tenant_id) as flush_conn:
+            append_turn_events(flush_conn, tenant_id=self._tenant_id, turn_id=self._turn_id, events=batch)
+
+    def _default_publish(self, batch: list[dict[str, Any]]) -> None:
+        events_bus.publish_turn_events(self._tenant_id, self._thread_id, batch)
+
+    def emit(self, event: dict[str, Any], *, force_flush: bool = False) -> None:
+        ev_type = event.get("type")
+        if (not force_flush and ev_type in {"thinking_delta", "text_delta"} and self._pending
+                and self._pending[-1].get("type") == ev_type):
+            self._pending[-1]["text"] = f"{self._pending[-1].get('text') or ''}{event.get('text') or ''}"
+        else:
+            self._seq += 1
+            self._pending.append({**event, "seq": self._seq, "turn_id": str(self._turn_id)})
+        self.flush(force=force_flush)
+
+    def flush(self, *, force: bool = False) -> list[dict[str, Any]]:
+        if not self._pending:
+            return []
+        if not force and (self._clock() - self._last_flush_at) < self._flush_interval_seconds:
+            return []
+        batch = list(self._pending)
+        self._pending.clear()
+        self._persist_fn(batch)
+        self._publish_fn(batch)
+        self._last_flush_at = self._clock()
+        return batch
+
+    def drain(self) -> list[dict[str, Any]]:
+        batch = list(self._pending)
+        self._pending.clear()
+        return batch
 
 def execute_queued_chat_turn(
     tenant_id: UUID,
@@ -625,37 +657,15 @@ def execute_queued_chat_turn(
                 return {"status": "noop", "turn_id": str(turn_id)}
     thread_id = UUID(str(turn_row["thread_id"]))
     auth = AuthContext.from_snapshot(turn_row.get("auth_snapshot") or {})
-    seq = int(turn_row.get("last_seq") or 0)
     started_at = time.monotonic()
-    pending_db_events: list[dict[str, Any]] = []
-    pending_publish_events: list[dict[str, Any]] = []
-    last_flush_at = time.monotonic()
+    buf = _TurnEventBuffer(
+        tenant_id=tenant_id, thread_id=thread_id, turn_id=turn_id,
+        initial_seq=int(turn_row.get("last_seq") or 0),
+    )
     state = _TurnLoopState(llm_messages=[])
     thread: dict[str, Any] = {}
     active_model = ""
     user_text = ""
-
-    def flush_events(*, force: bool = False) -> None:
-        nonlocal last_flush_at
-        if not pending_db_events:
-            return
-        if not force and (time.monotonic() - last_flush_at) < _DELTA_CHECKPOINT_INTERVAL_SECONDS:
-            return
-        batch_db, batch_pub = list(pending_db_events), list(pending_publish_events)
-        pending_db_events.clear()
-        pending_publish_events.clear()
-        with db.connect(tenant_id=tenant_id) as flush_conn:
-            append_turn_events(flush_conn, tenant_id=tenant_id, turn_id=turn_id, events=batch_db)
-        events_bus.publish_turn_events(tenant_id, thread_id, batch_pub)
-        last_flush_at = time.monotonic()
-
-    def emit(event: dict[str, Any], *, flush_db: bool = True) -> None:
-        nonlocal seq
-        seq += 1
-        ev = {**event, "seq": seq, "turn_id": str(turn_id)}
-        pending_db_events.append(ev)
-        pending_publish_events.append(ev)
-        flush_events(force=flush_db)
 
     def check_cancelled() -> bool:
         with db.connect(tenant_id=tenant_id) as cancel_conn:
@@ -680,8 +690,7 @@ def execute_queued_chat_turn(
             max_iterations=MAX_WORKER_TOOL_ITERATIONS, budget_s=_worker_turn_budget_seconds(),
             check_cancelled=check_cancelled,
         ):
-            emit(event, flush_db=event.get("type") in {"tool_call_start", "tool_call_result", "ui_card"})
-        flush_events(force=True)
+            buf.emit(event, force_flush=event.get("type") in {"tool_call_start", "tool_call_result", "ui_card"})
         ui_effects = state.effects_acc.to_dict()
         usage_snapshot = _worker_usage_snapshot(
             active_model=active_model, thread=thread, last_context_tokens=state.last_context_tokens,
@@ -703,24 +712,18 @@ def execute_queued_chat_turn(
                 ui_cards=state.ui_cards, ui_effects=ui_effects,
                 turn_input_tokens=state.turn_input_tokens, turn_output_tokens=state.turn_output_tokens,
                 turn_cost_usd=state.turn_cost_usd, new_context_tokens=usage_snapshot["context_tokens"],
-                context_window=usage_snapshot["context_window_tokens"], pending_events=list(pending_db_events),
-                last_seq=seq, usage_snapshot=usage_snapshot, cancelled=state.cancelled,
+                context_window=usage_snapshot["context_window_tokens"],
+                pending_events=buf.drain(), last_seq=buf.last_seq,
+                usage_snapshot=usage_snapshot, cancelled=state.cancelled,
             )
         try:
             with db.connect(tenant_id=tenant_id) as meter_conn:
                 _record_turn_usage(
-                    meter_conn,
-                    tenant_id=tenant_id,
-                    thread_id=thread_id,
-                    assistant_msg_id=assistant_msg_id,
-                    active_model=active_model,
-                    provider_name=state.last_provider,
-                    turn_input_tokens=state.turn_input_tokens,
-                    turn_output_tokens=state.turn_output_tokens,
-                    turn_cost_usd=state.turn_cost_usd,
-                    new_context_tokens=usage_snapshot["context_tokens"],
-                    sat_pct=usage_snapshot["saturation_pct"],
-                    duration_seconds=time.monotonic() - started_at,
+                    meter_conn, tenant_id=tenant_id, thread_id=thread_id, assistant_msg_id=assistant_msg_id,
+                    active_model=active_model, provider_name=state.last_provider,
+                    turn_input_tokens=state.turn_input_tokens, turn_output_tokens=state.turn_output_tokens,
+                    turn_cost_usd=state.turn_cost_usd, new_context_tokens=usage_snapshot["context_tokens"],
+                    sat_pct=usage_snapshot["saturation_pct"], duration_seconds=time.monotonic() - started_at,
                     memory_gb=_lambda_memory_gb(prod_default=Decimal("1.0"), local_default=Decimal("1.0")),
                     turn_id=turn_id,
                 )
@@ -737,11 +740,9 @@ def execute_queued_chat_turn(
             f"Chat turn failed (ref {error_ref})"
             if app_env() in {"prod", "production"} else str(exc)
         )
-        flush_events(force=True)
-        emit({"type": "error", "detail": detail}, flush_db=True)
-        flush_events(force=True)
         with db.connect(tenant_id=tenant_id) as conn:
-            fail_chat_turn(
-                conn, tenant_id=tenant_id, turn_id=turn_id, error_detail=detail, last_seq=seq,
+            fail_chat_turn_atomic(
+                conn, tenant_id=tenant_id, thread_id=thread_id, turn_id=turn_id, error_detail=detail,
+                pending_events=buf.drain(), last_seq=buf.last_seq,
             )
         return {"status": "failed", "turn_id": str(turn_id), "error": detail}

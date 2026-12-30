@@ -331,6 +331,28 @@ def bootstrap_worker_turn(
         llm_messages=llm_messages, user_text=user_text, ref_ids=ref_ids,
         tools=mcp_tools.list_mcp_tools(auth), simulate_saturation=simulate_saturation,
     )
+def _stamp_turn_events(
+    turn_id: UUID,
+    pending_events: list[dict[str, Any]],
+    terminal_events: list[dict[str, Any]],
+    *,
+    last_seq: int,
+) -> tuple[list[dict[str, Any]], int]:
+    seq = int(last_seq)
+    stamped: list[dict[str, Any]] = []
+    for ev in pending_events:
+        if int(ev.get("seq") or 0) > 0:
+            stamped.append({**ev, "turn_id": str(turn_id)})
+            seq = max(seq, int(ev["seq"]))
+        else:
+            seq += 1
+            stamped.append({**ev, "seq": seq, "turn_id": str(turn_id)})
+    for ev in terminal_events:
+        seq += 1
+        stamped.append({**ev, "seq": seq, "turn_id": str(turn_id)})
+    return stamped, seq
+
+
 def finalize_chat_turn_atomic(
     conn: Any, *, tenant_id: UUID, thread_id: UUID, turn_id: UUID, assistant_msg_id: UUID,
     final_status: str, next_title: Any, active_model: str, final_text: str,
@@ -370,7 +392,7 @@ def finalize_chat_turn_atomic(
         "cost_usd": turn_cost_usd,
     })
     updated_thread_dict = thread_dict(updated_thread)
-    terminal: list[dict[str, Any]] = list(pending_events)
+    terminal: list[dict[str, Any]] = []
     if ui_effects:
         terminal.append({"type": "ui_effects", "effects": ui_effects})
     terminal.append({"type": "usage_snapshot", "usage": usage_snapshot})
@@ -378,10 +400,7 @@ def finalize_chat_turn_atomic(
         "type": "done", "status": final_status, "cancelled": cancelled,
         "message": serialized_assistant, "thread": updated_thread_dict,
     })
-    seq, stamped = last_seq, []
-    for ev in terminal:
-        seq += 1
-        stamped.append({**ev, "seq": seq, "turn_id": str(turn_id)})
+    stamped, _ = _stamp_turn_events(turn_id, pending_events, terminal, last_seq=last_seq)
     final_seq = append_turn_events(conn, tenant_id=tenant_id, turn_id=turn_id, events=stamped)
     complete_chat_turn(
         conn, tenant_id=tenant_id, turn_id=turn_id, status=final_status,
@@ -391,3 +410,27 @@ def finalize_chat_turn_atomic(
         conn, lambda: events_bus.publish_turn_events(tenant_id, thread_id, stamped),
     )
     return serialized_assistant, updated_thread_dict, final_seq
+
+
+def fail_chat_turn_atomic(
+    conn: Any,
+    *,
+    tenant_id: UUID,
+    thread_id: UUID,
+    turn_id: UUID,
+    error_detail: str,
+    pending_events: list[dict[str, Any]] = (),
+    last_seq: int = 0,
+) -> int:
+    stamped, _ = _stamp_turn_events(
+        turn_id,
+        list(pending_events),
+        [{"type": "error", "detail": error_detail}],
+        last_seq=last_seq,
+    )
+    final_seq = append_turn_events(conn, tenant_id=tenant_id, turn_id=turn_id, events=stamped)
+    fail_chat_turn(
+        conn, tenant_id=tenant_id, turn_id=turn_id, error_detail=error_detail, last_seq=final_seq,
+    )
+    db.after_commit(conn, lambda: events_bus.publish_turn_events(tenant_id, thread_id, stamped))
+    return final_seq
