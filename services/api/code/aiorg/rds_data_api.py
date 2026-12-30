@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -21,6 +21,8 @@ from psycopg.types.json import Jsonb
 _ANY_PARAM_RE = re.compile(r"\bany\s*\(\s*:(\w+)\s*\)", re.IGNORECASE)
 _NAMED_PARAM_RE = re.compile(r"%\((\w+)\)s")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHORT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})$")
+_FRAC_SECONDS_RE = re.compile(r"\.(\d+)")
 
 _TRANSIENT_RDS_ERROR_CODES = frozenset(
     {
@@ -75,14 +77,29 @@ def use_rds_data_api() -> bool:
 def _format_timestamp_for_rds(value: datetime) -> str:
     """RDS Data API TIMESTAMP typeHint expects space-separated UTC without offset."""
     if value.tzinfo is not None:
-        from datetime import timezone
-
         value = value.astimezone(timezone.utc).replace(tzinfo=None)
     base = value.strftime("%Y-%m-%d %H:%M:%S")
     if value.microsecond:
         frac = f"{value.microsecond:06d}".rstrip("0")
         return f"{base}.{frac}"
     return base
+
+
+def _parse_rds_timestamp(raw: str, *, aware_utc: bool) -> datetime:
+    normalized = raw.strip()
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    else:
+        normalized = _SHORT_TZ_OFFSET_RE.sub(r"\1:00", normalized)
+    normalized = _FRAC_SECONDS_RE.sub(
+        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+        normalized,
+        count=1,
+    )
+    parsed = datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None and aware_utc:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _is_scalar_pg_array(value: list[Any] | tuple[Any, ...]) -> bool:
@@ -334,6 +351,10 @@ def _decode_field(field: dict[str, Any], *, type_name: str | None) -> Any:
             return UUID(raw)
         if type_name in {"numeric", "decimal"}:
             return Decimal(raw)
+        if type_name in {"timestamptz", "timestamp with time zone"}:
+            return _parse_rds_timestamp(raw, aware_utc=True)
+        if type_name in {"timestamp", "timestamp without time zone"}:
+            return _parse_rds_timestamp(raw, aware_utc=False)
         return raw
     if "longValue" in field:
         if type_name in {"numeric", "decimal"}:

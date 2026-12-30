@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -71,9 +72,10 @@ def _load_website_form_proxy() -> ModuleType:
 
 
 class FakeRdsClient:
-    def __init__(self) -> None:
+    def __init__(self, responses: dict[str, dict[str, Any]] | None = None) -> None:
         self.transaction_id = "tx-abc"
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._responses = responses or {}
 
     def begin_transaction(self, **kwargs: Any) -> dict[str, str]:
         self.calls.append(("begin_transaction", kwargs))
@@ -81,6 +83,10 @@ class FakeRdsClient:
 
     def execute_statement(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("execute_statement", kwargs))
+        sql = str(kwargs.get("sql") or "")
+        for needle, resp in self._responses.items():
+            if needle in sql:
+                return resp
         return {"records": [[{"booleanValue": True}]]}
 
     def commit_transaction(self, **kwargs: Any) -> dict[str, str]:
@@ -311,6 +317,57 @@ class TestDecodeRecords:
         assert len(rows) == 1
         assert rows[0]["id"] == UUID(str(uid))
         assert rows[0]["meta"] == {"ok": 1}
+
+    def test_timestamptz_and_timestamp_columns_roundtrip_as_timestamp_param(self) -> None:
+        rows = decode_records({
+            "columnMetadata": [
+                {"name": "created_at", "typeName": "timestamptz"},
+                {"name": "short_tz", "typeName": "timestamptz"},
+                {"name": "naive_ts", "typeName": "timestamp"},
+            ],
+            "records": [[
+                {"stringValue": "2026-12-30 00:41:48.12"},
+                {"stringValue": "2026-12-30 00:41:48.123456+00"},
+                {"stringValue": "2026-12-30 00:41:48"},
+            ]],
+        })
+        created = rows[0]["created_at"]
+        assert created == datetime(2026, 12, 30, 0, 41, 48, 120000, tzinfo=timezone.utc)
+        assert rows[0]["short_tz"] == datetime(2026, 12, 30, 0, 41, 48, 123456, tzinfo=timezone.utc)
+        assert rows[0]["naive_ts"] == datetime(2026, 12, 30, 0, 41, 48) and rows[0]["naive_ts"].tzinfo is None
+        sql, params = translate_sql_and_params(
+            "select * from chat_messages where created_at <= %s::timestamptz", (created,),
+        )
+        assert sql == "select * from chat_messages where created_at <= :p0::timestamptz"
+        assert params == [{"name": "p0", "value": {"stringValue": "2026-12-30 00:41:48.12"}, "typeHint": "TIMESTAMP"}]
+
+    def test_bootstrap_worker_turn_history_query_casts_timestamptz(self) -> None:
+        from aiorg.chat.turns_store import bootstrap_worker_turn
+        from aiorg.llm import LocalDeterministicProvider
+
+        tid, thread_id, msg_id = uuid7(), uuid7(), uuid7()
+        client = FakeRdsClient(responses={
+            "from chat_threads": {
+                "columnMetadata": [{"name": "id", "typeName": "uuid"}, {"name": "model", "typeName": "text"}],
+                "records": [[{"stringValue": str(thread_id)}, {"stringValue": "claude-sonnet-4-6"}]],
+            },
+            "where id = :p0": {
+                "columnMetadata": [
+                    {"name": "id", "typeName": "uuid"}, {"name": "content", "typeName": "text"},
+                    {"name": "created_at", "typeName": "timestamptz"},
+                ],
+                "records": [[{"stringValue": str(msg_id)}, {"stringValue": "hello"}, {"stringValue": "2026-12-30 00:41:48.123456"}]],
+            },
+        })
+        bootstrap_worker_turn(
+            RdsDataApiConnection("arn:cluster", "arn:secret", client=client),
+            tenant_id=tid, auth=_tenant_auth(tid), thread_id=thread_id,
+            turn_row={"user_message_id": msg_id, "model": "claude-sonnet-4-6"},
+            active_provider=LocalDeterministicProvider(),
+        )
+        hist = [c[1] for c in client.calls if c[0] == "execute_statement" and "created_at <=" in c[1]["sql"]]
+        assert len(hist) == 1 and "created_at <= :p3::timestamptz" in hist[0]["sql"]
+        assert next(p for p in hist[0]["parameters"] if p["name"] == "p3")["typeHint"] == "TIMESTAMP"
 
 
 class TestRdsDataApiConnection:
