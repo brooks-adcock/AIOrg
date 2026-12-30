@@ -1,4 +1,4 @@
-"""Direct API, Bedrock Converse, and LiteLLM streaming providers."""
+"""Direct API and Bedrock Converse providers."""
 
 from __future__ import annotations
 
@@ -11,13 +11,6 @@ from typing import Any
 
 import httpx
 
-from aiorg.llm.deterministic import (
-    _split_converse_reasoning_delta,
-    _unwrap_converse_stream_event,
-    bedrock_raw_from_stream_builder,
-    litellm_response_from_built,
-    yield_litellm_stream_deltas,
-)
 from aiorg.llm.models import (
     MODEL_CATALOG,
     LlmRequest,
@@ -40,34 +33,33 @@ from aiorg.llm.models import (
 )
 
 _BEDROCK_MODEL_PREFIXES = (
-    "us.",
-    "eu.",
-    "ap.",
-    "global.",
-    "anthropic.",
-    "amazon.",
-    "meta.",
-    "arn:aws:bedrock:",
+    "us.", "eu.", "ap.", "global.", "anthropic.", "amazon.", "meta.", "arn:aws:bedrock:",
 )
 
 
-def _stream_with_litellm(
-    request: LlmRequest,
-    completion_kwargs: dict[str, Any],
-    *,
-    provider: str,
-) -> Iterator[LlmStreamEvent]:
-    import litellm
+def _converse_stream_block_index(container: dict[str, Any], event: dict[str, Any]) -> int:
+    return int(container.get("contentBlockIndex", event.get("contentBlockIndex", 0)))
 
-    chunks: list[Any] = []
-    stream = litellm.completion(**completion_kwargs, stream=True)
-    yield from yield_litellm_stream_deltas(stream, chunks)
-    if chunks:
-        built = litellm.stream_chunk_builder(chunks)
-        yield LlmStreamEvent(
-            kind="response",
-            response=litellm_response_from_built(request, built, provider=provider),
-        )
+
+def _stream_ensure_text_block(blocks: dict[int, dict[str, Any]], index: int) -> None:
+    block = blocks.get(index)
+    if block is None or block.get("kind") != "text":
+        blocks[index] = {"kind": "text", "text_parts": []}
+
+
+def _stream_ensure_reasoning_block(
+    blocks: dict[int, dict[str, Any]], index: int,
+) -> dict[str, Any]:
+    block = blocks.get(index)
+    if block is None or block.get("kind") != "reasoningContent":
+        block = {
+            "kind": "reasoningContent",
+            "text_parts": [],
+            "signature_parts": [],
+            "redacted_content": None,
+        }
+        blocks[index] = block
+    return block
 
 
 class AnthropicProvider:
@@ -120,32 +112,6 @@ class AnthropicProvider:
 
     def list_models(self) -> list[dict[str, str]]:
         return [entry for entry in MODEL_CATALOG if entry["provider"] == "anthropic"]
-
-    def _litellm_completion_kwargs(self, request: LlmRequest) -> dict[str, Any]:
-        max_tokens = self._resolve_max_tokens(request.model, request.max_tokens)
-        kwargs: dict[str, Any] = {
-            "model": f"anthropic/{request.model}",
-            "max_tokens": max_tokens,
-            "messages": _encode_anthropic_messages(request.messages),
-            "api_key": self._api_key,
-        }
-        if request.system:
-            kwargs["system"] = request.system
-        enable_thinking = bool(
-            (request.tools or (request.metadata or {}).get("include_thinking"))
-            and request.output_schema is None
-            and request.temperature in (None, 1.0)
-            and max_tokens >= 2048
-        )
-        if enable_thinking:
-            budget_tokens = min(4096, max(1024, max_tokens - 1024))
-            kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
-        elif request.temperature is not None:
-            kwargs["temperature"] = request.temperature
-        anthropic_tools = _build_anthropic_tools(request)
-        if anthropic_tools:
-            kwargs["tools"] = anthropic_tools
-        return kwargs
 
     def invoke(self, request: LlmRequest) -> LlmResponse:
         if not self._api_key:
@@ -226,17 +192,7 @@ class AnthropicProvider:
         )
 
     def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
-        if self._client is not None:
-            yield from _default_invoke_stream(self, request)
-            return
-        if not self._api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not configured")
-        yield from _stream_with_litellm(
-            request,
-            self._litellm_completion_kwargs(request),
-            provider="anthropic",
-        )
-
+        yield from _default_invoke_stream(self, request)
 
 class GeminiProvider:
     def __init__(
@@ -261,27 +217,6 @@ class GeminiProvider:
 
     def list_models(self) -> list[dict[str, str]]:
         return [entry for entry in MODEL_CATALOG if entry["provider"] == "google"]
-
-    def _litellm_completion_kwargs(self, request: LlmRequest) -> dict[str, Any]:
-        contents = _encode_gemini_contents(request.messages)
-        messages: list[dict[str, Any]] = []
-        if request.system:
-            messages.append({"role": "system", "content": request.system})
-        for item in contents:
-            role = item.get("role", "user")
-            parts = item.get("parts") or []
-            text_parts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p]
-            messages.append({"role": role, "content": "".join(text_parts) or str(parts)})
-        kwargs: dict[str, Any] = {
-            "model": f"gemini/{request.model}",
-            "messages": messages,
-            "api_key": self._api_key,
-        }
-        if request.max_tokens is not None:
-            kwargs["max_tokens"] = request.max_tokens
-        if request.temperature is not None:
-            kwargs["temperature"] = request.temperature
-        return kwargs
 
     def invoke(self, request: LlmRequest) -> LlmResponse:
         if not self._api_key:
@@ -371,24 +306,12 @@ class GeminiProvider:
         )
 
     def invoke_stream(self, request: LlmRequest) -> Iterator[LlmStreamEvent]:
-        if self._client is not None:
-            yield from _default_invoke_stream(self, request)
-            return
-        if not self._api_key:
-            raise RuntimeError("GEMINI_API_KEY is not configured")
-        yield from _stream_with_litellm(
-            request,
-            self._litellm_completion_kwargs(request),
-            provider="google",
-        )
-
+        yield from _default_invoke_stream(self, request)
 
 @functools.lru_cache(maxsize=4)
 def _get_bedrock_client(region_name: str) -> Any:
     import boto3
-
     return boto3.client("bedrock-runtime", region_name=region_name)
-
 
 class BedrockConverseProvider:
     def __init__(self, *, client: Any = None, region_name: str | None = None) -> None:
@@ -410,9 +333,7 @@ class BedrockConverseProvider:
             mapped_id = request.model
         else:
             supported = ", ".join(sorted(model_map))
-            raise ValueError(
-                f"Model '{request.model}' is not supported on Bedrock (available: {supported})",
-            )
+            raise ValueError(f"Model '{request.model}' is not supported on Bedrock (available: {supported})")
         max_tokens = (
             request.max_tokens
             if request.max_tokens is not None
@@ -486,11 +407,7 @@ class BedrockConverseProvider:
         input_tokens = int(usage.get("inputTokens") or 0)
         output_tokens = int(usage.get("outputTokens") or 0)
         spec = _model_spec(request.model)
-        langfuse_trace_id = (
-            str(uuid.uuid4())
-            if os.environ.get("LANGFUSE_PUBLIC_KEY", "").strip()
-            else None
-        )
+        langfuse_trace_id = str(uuid.uuid4()) if os.environ.get("LANGFUSE_PUBLIC_KEY", "").strip() else None
         return LlmResponse(
             text=text,
             model=request.model,
@@ -519,51 +436,107 @@ class BedrockConverseProvider:
             yield from _default_invoke_stream(self, request)
             return
 
-        import litellm
-        from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
-
-        converse_kwargs = self._build_converse_kwargs(request)
-        stream_resp = self._client.converse_stream(**converse_kwargs)
-        decoder = AWSEventStreamDecoder(model=converse_kwargs["modelId"])
-        chunks: list[Any] = []
+        stream_resp = self._client.converse_stream(**self._build_converse_kwargs(request))
+        blocks: dict[int, dict[str, Any]] = {}
         stop_reason: str | None = None
         usage: dict[str, Any] = {}
-
         for event in stream_resp.get("stream") or ():
             if not isinstance(event, dict):
                 continue
-            chunk_data, meta_usage = _unwrap_converse_stream_event(event)
-            if meta_usage is not None:
-                usage = meta_usage
+            if "contentBlockStart" in event:
+                start_payload = event.get("contentBlockStart") or {}
+                start = start_payload.get("start") or {}
+                index = _converse_stream_block_index(start_payload, event)
+                if "toolUse" in start:
+                    tool_start = start["toolUse"] or {}
+                    blocks[index] = {
+                        "kind": "toolUse",
+                        "toolUseId": tool_start.get("toolUseId", ""),
+                        "name": tool_start.get("name", ""),
+                        "input_parts": [],
+                    }
+                elif "reasoningContent" in start:
+                    reasoning_start = start["reasoningContent"] or {}
+                    r_block = _stream_ensure_reasoning_block(blocks, index)
+                    if "redactedContent" in reasoning_start:
+                        r_block["redacted_content"] = reasoning_start["redactedContent"]
                 continue
-            if chunk_data is None:
+            if "contentBlockDelta" in event:
+                delta_payload = event.get("contentBlockDelta") or {}
+                delta = delta_payload.get("delta") or {}
+                index = _converse_stream_block_index(delta_payload, event)
+                if "text" in delta:
+                    _stream_ensure_text_block(blocks, index)
+                    chunk = str(delta.get("text") or "")
+                    blocks[index]["text_parts"].append(chunk)
+                    if chunk:
+                        yield LlmStreamEvent(kind="text_delta", text=chunk)
+                if "reasoningContent" in delta:
+                    reasoning_delta = delta["reasoningContent"] or {}
+                    r_block = _stream_ensure_reasoning_block(blocks, index)
+                    if "text" in reasoning_delta:
+                        chunk = str(reasoning_delta.get("text") or "")
+                        r_block["text_parts"].append(chunk)
+                        if chunk:
+                            yield LlmStreamEvent(kind="thinking_delta", text=chunk)
+                    if "signature" in reasoning_delta:
+                        r_block["signature_parts"].append(
+                            str(reasoning_delta.get("signature") or ""),
+                        )
+                    if "redactedContent" in reasoning_delta:
+                        r_block["redacted_content"] = reasoning_delta["redactedContent"]
+                if "toolUse" in delta:
+                    tool_delta = delta["toolUse"] or {}
+                    block = blocks.get(index)
+                    if block and block.get("kind") == "toolUse":
+                        block["input_parts"].append(str(tool_delta.get("input", "")))
                 continue
-            if "stopReason" in chunk_data:
-                stop_reason = str(chunk_data.get("stopReason") or "") or stop_reason
-            for piece in _split_converse_reasoning_delta(chunk_data):
-                model_stream_chunk = decoder.converse_chunk_parser(piece)
-                chunks.append(model_stream_chunk)
-                delta = model_stream_chunk.choices[0].delta
-                reasoning = getattr(delta, "reasoning_content", None)
-                if reasoning:
-                    yield LlmStreamEvent(kind="thinking_delta", text=reasoning)
-                content_delta = getattr(delta, "content", None)
-                if content_delta:
-                    yield LlmStreamEvent(kind="text_delta", text=content_delta)
+            if "messageStop" in event:
+                stop_reason = (event.get("messageStop") or {}).get("stopReason")
+                continue
+            if "metadata" in event:
+                meta_usage = (event.get("metadata") or {}).get("usage")
+                if isinstance(meta_usage, dict):
+                    usage = meta_usage
 
-        if chunks:
-            built = litellm.stream_chunk_builder(chunks)
-            raw = bedrock_raw_from_stream_builder(
-                built,
-                stop_reason=stop_reason,
-                usage=usage,
-            )
-        else:
-            raw = {
-                "output": {"message": {"role": "assistant", "content": []}},
-                "stopReason": stop_reason,
-                "usage": usage,
-            }
+        content: list[dict[str, Any]] = []
+        for index in sorted(blocks.keys()):
+            block = blocks[index]
+            kind = block.get("kind")
+            if kind == "text":
+                content.append({"text": "".join(block.get("text_parts") or [])})
+            elif kind == "reasoningContent":
+                if block.get("redacted_content") is not None:
+                    content.append({"reasoningContent": {"redactedContent": block["redacted_content"]}})
+                else:
+                    reasoning_text: dict[str, Any] = {
+                        "text": "".join(block.get("text_parts") or []),
+                    }
+                    signature = "".join(block.get("signature_parts") or [])
+                    if signature:
+                        reasoning_text["signature"] = signature
+                    content.append({"reasoningContent": {"reasoningText": reasoning_text}})
+            elif kind == "toolUse":
+                input_str = "".join(block.get("input_parts") or [])
+                try:
+                    parsed_input = json.loads(input_str) if input_str.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_input = {}
+                if not isinstance(parsed_input, dict):
+                    parsed_input = {}
+                content.append({
+                    "toolUse": {
+                        "toolUseId": block.get("toolUseId", ""),
+                        "name": block.get("name", ""),
+                        "input": parsed_input,
+                    },
+                })
+
+        raw = {
+            "output": {"message": {"role": "assistant", "content": content}},
+            "stopReason": stop_reason,
+            "usage": usage,
+        }
         yield LlmStreamEvent(
             kind="response",
             response=self._response_from_converse_payload(request, raw),

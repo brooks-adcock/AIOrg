@@ -902,9 +902,9 @@ def test_bedrock_converse_stream_reassembles_reasoning_signature_text_and_tools(
             },
         },
         {
-            "contentBlockDelta": {
+            "contentBlockStart": {
                 "contentBlockIndex": 1,
-                "delta": {"reasoningContent": {"redactedContent": b"redacted-bytes"}},
+                "start": {"reasoningContent": {"redactedContent": b"redacted-bytes"}},
             },
         },
         {
@@ -992,6 +992,7 @@ def test_bedrock_converse_stream_reassembles_reasoning_signature_text_and_tools(
     reasoning_text_block = bedrock_blocks[0]["reasoningContent"]["reasoningText"]
     assert reasoning_text_block["text"] == "Step 1. Step 2."
     assert reasoning_text_block["signature"] == "sig_part_1_part_2"
-    assert (
-        bedrock_blocks[1]["reasoningContent"]["redactedContent"] == b"redacted-bytes"
-    )
+    assert bedrock_blocks[1]["reasoningContent"]["redactedContent"] == b"redacted-bytes"
+    llm_pkg = _REPO_ROOT / "services/api/code/aiorg/llm"
+    assert not (llm_pkg / "litellm_provider.py").exists()
+    assert not any("litellm" in p.read_text(encoding="utf-8") for p in llm_pkg.rglob("*.py"))

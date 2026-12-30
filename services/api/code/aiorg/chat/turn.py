@@ -627,8 +627,7 @@ def execute_queued_chat_turn(
     auth = AuthContext.from_snapshot(turn_row.get("auth_snapshot") or {})
     seq = int(turn_row.get("last_seq") or 0)
     started_at = time.monotonic()
-    pending_db_events: list[dict[str, Any]] = []
-    pending_publish_events: list[dict[str, Any]] = []
+    pending_events: list[dict[str, Any]] = []
     last_flush_at = time.monotonic()
     state = _TurnLoopState(llm_messages=[])
     thread: dict[str, Any] = {}
@@ -637,24 +636,32 @@ def execute_queued_chat_turn(
 
     def flush_events(*, force: bool = False) -> None:
         nonlocal last_flush_at
-        if not pending_db_events:
+        if not pending_events:
             return
         if not force and (time.monotonic() - last_flush_at) < _DELTA_CHECKPOINT_INTERVAL_SECONDS:
             return
-        batch_db, batch_pub = list(pending_db_events), list(pending_publish_events)
-        pending_db_events.clear()
-        pending_publish_events.clear()
+        batch = list(pending_events)
+        pending_events.clear()
         with db.connect(tenant_id=tenant_id) as flush_conn:
-            append_turn_events(flush_conn, tenant_id=tenant_id, turn_id=turn_id, events=batch_db)
-        events_bus.publish_turn_events(tenant_id, thread_id, batch_pub)
+            append_turn_events(flush_conn, tenant_id=tenant_id, turn_id=turn_id, events=batch)
+        events_bus.publish_turn_events(tenant_id, thread_id, batch)
         last_flush_at = time.monotonic()
 
     def emit(event: dict[str, Any], *, flush_db: bool = True) -> None:
         nonlocal seq
-        seq += 1
-        ev = {**event, "seq": seq, "turn_id": str(turn_id)}
-        pending_db_events.append(ev)
-        pending_publish_events.append(ev)
+        ev_type = event.get("type")
+        if (
+            not flush_db
+            and ev_type in {"thinking_delta", "text_delta"}
+            and pending_events
+            and pending_events[-1].get("type") == ev_type
+        ):
+            pending_events[-1]["text"] = (
+                f"{pending_events[-1].get('text', '')}{event.get('text', '')}"
+            )
+        else:
+            seq += 1
+            pending_events.append({**event, "seq": seq, "turn_id": str(turn_id)})
         flush_events(force=flush_db)
 
     def check_cancelled() -> bool:
@@ -703,7 +710,7 @@ def execute_queued_chat_turn(
                 ui_cards=state.ui_cards, ui_effects=ui_effects,
                 turn_input_tokens=state.turn_input_tokens, turn_output_tokens=state.turn_output_tokens,
                 turn_cost_usd=state.turn_cost_usd, new_context_tokens=usage_snapshot["context_tokens"],
-                context_window=usage_snapshot["context_window_tokens"], pending_events=list(pending_db_events),
+                context_window=usage_snapshot["context_window_tokens"], pending_events=list(pending_events),
                 last_seq=seq, usage_snapshot=usage_snapshot, cancelled=state.cancelled,
             )
         try:

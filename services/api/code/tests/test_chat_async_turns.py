@@ -842,6 +842,10 @@ def test_async_chat_turn_guards_conflict_isolation_readonly_and_allowance(
 
 def test_tool_preamble_text_delta_becomes_thinking_before_tool_call_start() -> None:
     preamble = "Let me inspect the org graph first."
+    think_a, think_b = "Think A. ", "Think B."
+    text_parts = ("Org ", "graph ", "ready.")
+    final_answer = "".join(text_parts)
+    final_thinking = f"{think_a}{think_b}"
     seed = seed_dogfood()
     tenant_id = UUID(seed["tenant_id"])
     client = TestClient(create_app())
@@ -861,12 +865,15 @@ def test_tool_preamble_text_delta_becomes_thinking_before_tool_call_start() -> N
 
         def invoke_stream(self, request: Any) -> Iterator[LlmStreamEvent]:
             if request.messages and request.messages[-1].get("role") == "tool":
-                text = "Org graph ready."
-                yield LlmStreamEvent(kind="text_delta", text=text)
+                yield LlmStreamEvent(kind="thinking_delta", text=think_a)
+                yield LlmStreamEvent(kind="thinking_delta", text=think_b)
+                for piece in text_parts:
+                    yield LlmStreamEvent(kind="text_delta", text=piece)
                 yield LlmStreamEvent(
                     kind="response",
                     response=LlmResponse(
-                        text=text,
+                        text=final_answer,
+                        thinking=final_thinking,
                         model=request.model,
                         provider="test_stub",
                         input_tokens=10,
@@ -910,7 +917,13 @@ def test_tool_preamble_text_delta_becomes_thinking_before_tool_call_start() -> N
         e.get("type") == "thinking_delta" and preamble in (e.get("text") or "") for e in iter_one
     )
     assert "text_delta" not in iter_one_types
-    assert any(e.get("type") == "text_delta" for e in events[first_tool_idx:])
+    post_tool = events[first_tool_idx:]
+    post_thinking = [e for e in post_tool if e.get("type") == "thinking_delta"]
+    post_text = [e for e in post_tool if e.get("type") == "text_delta"]
+    assert len(post_thinking) == 1 and post_thinking[0].get("text") == final_thinking
+    assert len(post_text) == 1 and post_text[0].get("text") == final_answer
+    assert post_text[0].get("text") != "Org graph graph ready.ready."
+    assert [e.get("seq") for e in events] == list(range(1, len(events) + 1))
 
 
 def test_rds_data_api_execute_maps_active_turn_unique_to_unique_violation() -> None:

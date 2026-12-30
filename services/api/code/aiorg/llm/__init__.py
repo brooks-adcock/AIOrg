@@ -11,7 +11,7 @@ from aiorg.llm.deterministic import (
 )
 from collections.abc import Iterator
 
-from aiorg.llm.litellm_provider import (
+from aiorg.llm.providers import (
     AnthropicProvider,
     BedrockConverseProvider,
     GeminiProvider,
